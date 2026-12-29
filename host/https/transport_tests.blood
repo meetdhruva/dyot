@@ -22,7 +22,7 @@ test "curl command pins endpoints and excludes inherited context" {
         assert !command.args.contains("--location") && !command.args.contains("-L")
         assert command.args.contains("--proxy") && command.args.contains("--noproxy")
         assert command.args.contains("=https")
-        assert command.args.contains("120") && command.args.contains("2097152")
+        assert command.args.contains("$CURL_REQUEST_TIMEOUT_SECONDS") && command.args.contains("${inference.MAX_RESPONSE_BYTES}")
         for argument in command.args { assert !argument.contains(FAKE_KEY) && !argument.contains("source-content") }
         let endpoint = if route == .OpenCodeGo { "https://opencode.ai/inference/go/openai/v1/chat/completions" } else { "https://api.anthropic.com/v1/messages" }
         assert command.args.contains(endpoint)
@@ -34,11 +34,11 @@ test "private curl config carries only selected authorization and exact escaped 
     let go = encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, body)?
     assert go.contains("Authorization: Bearer $FAKE_KEY")
     assert go.contains("x-opencode-session: $FAKE_SESSION")
-    assert go.contains("User-Agent: Dyot/0.1.0-dev")
+    assert go.contains("User-Agent: Dyot/${identity.VERSION}")
     assert !go.contains("x-api-key") && !go.contains("anthropic-version")
     let anthropic = encode_config(.Anthropic, FAKE_KEY, FAKE_SESSION, body)?
     assert anthropic.contains("x-api-key: $FAKE_KEY")
-    assert anthropic.contains("anthropic-version: 2026-10-21")
+    assert anthropic.contains("anthropic-version: $ANTHROPIC_VERSION")
     assert !anthropic.contains("Authorization:") && !anthropic.contains("x-opencode-session")
     assert quote_config("a\n\r\t\\\"λ")? == "\"a\\n\\r\\t\\\\\\\"λ\""
     assert (try quote_config("bad\u{0}")).is_err()
@@ -89,7 +89,8 @@ test "fake child exchanges private input without inheriting stderr" {
 
 test "oversized fake response stops the child" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let child = fake_child("cat >/dev/null; printf '%2097157s' ''; sleep 30")?
+        let overflow_bytes = inference.MAX_RESPONSE_BYTES + STATUS_SUFFIX_BYTES + 1
+        let child = fake_child("cat >/dev/null; printf '%${overflow_bytes}s' ''; sleep 30")?
         let pid = child.pid()
         assert (try exchange(move child, "offline input", FAKE_KEY)) is .Err(Error.ResponseLimit)
         assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()

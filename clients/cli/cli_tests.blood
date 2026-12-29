@@ -7,7 +7,7 @@ test "help version run and acp expose explicit options" {
     assert parse([])?.mode == .Help
     assert parse(["--help"])?.mode == .Help
     assert parse(["--version"])?.mode == .Version
-    assert HELP.contains("0.0.26") && HELP.contains("not sandboxed") && HELP.contains("Example")
+    assert help().contains("0.0.26") && help().contains("not sandboxed") && help().contains("Example")
     let options = parse(run_args())?
     assert options.mode == .Run
     assert options.root == "/work/demo" && options.file == "rules.blood"
@@ -128,9 +128,9 @@ test "hosted selections preserve the explicit provider for every model command" 
     let verify = parse(verify_args())?
     assert verify.provider.is_empty() && verify.key_fd == -1
     assert parse([])?.key_fd == -1
-    assert HELP.contains("deepseek-v4.1-flash") && HELP.contains("claude-haiku-5-5")
-    assert HELP.contains("ACP v1 read-only") && HELP.contains("may charge")
-    assert HELP.contains("trusted launcher") && HELP.contains("fallback")
+    assert help().contains("deepseek-v4.1-flash") && help().contains("claude-haiku-5-5")
+    assert help().contains("ACP v1 read-only") && help().contains("may charge")
+    assert help().contains("trusted launcher") && help().contains("fallback")
 }
 
 test "hosted descriptors accept exactly the bounded decimal range" {

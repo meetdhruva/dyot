@@ -1,5 +1,9 @@
 namespace terminal
 
+priv const FAILURE_NAME_BYTES: u64 = 96
+priv const NAMES_PER_GROUP: u64 = 4
+priv const MAX_REVIEW_FIELD_BYTES: u64 = 65536
+
 @derive(std.Show)
 pub struct Refused {
     message: str
@@ -38,7 +42,7 @@ priv fn read_line() -> Line needs { std.sys.Stdio } fails { std.sys.IoError, Ref
             let text = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw }
             return Line { text, ended: true }
         }
-        if bytes.len() == 4096 { fail Refused { message: "input line exceeds 4096 bytes" } }
+        if bytes.len() == runtime.MAX_TASK_BYTES { fail Refused { message: "input line exceeds ${runtime.MAX_TASK_BYTES} bytes" } }
         bytes.push_byte(byte)
     }
 }
@@ -76,13 +80,13 @@ priv fn failure_group(label: str, names: Vec<str>) -> str {
     if names.is_empty() { return "" }
     let message = "\n$label (${names.len()})"
     for index in 0..names.len() {
-        if index == 4 {
+        if index == NAMES_PER_GROUP {
             message.push("\n  ${names.len() - index} more")
             break
         }
-        let name = escape_prefix(names[index], 96)
+        let name = escape_prefix(names[index], FAILURE_NAME_BYTES)
         message.push("\n  \"$name\"")
-        if names[index].len() > 96 { message.push(" (truncated)") }
+        if names[index].len() > FAILURE_NAME_BYTES { message.push(" (truncated)") }
     }
     message
 }
@@ -99,7 +103,7 @@ priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } 
 }
 
 pub fn ask_task() -> str needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
-    print_line("Describe the task on one line (up to 4096 bytes).")?
+    print_line("Describe the task on one line (up to ${runtime.MAX_TASK_BYTES} bytes).")?
     let line = read_line()?
     if !line.ended || line.text.trim().is_empty() {
         fail Refused { message: "a nonempty task line is required" }
@@ -115,7 +119,7 @@ pub fn ask_task() -> str needs { std.sys.Stdio } fails { std.sys.IoError, Refuse
 pub fn approve(review: Review) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
     let total = 0u64
     for length in [review.file.len(), review.output.len(), review.tests.len(), review.compiler.len(), review.scratch.len(), review.summary.len(), review.find.len(), review.replacement.len(), review.model.len()] {
-        if length > 65536 { fail Refused { message: "review field exceeds 65536 bytes" } }
+        if length > MAX_REVIEW_FIELD_BYTES { fail Refused { message: "review field exceeds ${MAX_REVIEW_FIELD_BYTES} bytes" } }
         total += length
     }
     if total > 131072 { fail Refused { message: "review exceeds 131072 bytes" } }

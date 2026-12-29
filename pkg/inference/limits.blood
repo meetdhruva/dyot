@@ -1,0 +1,5 @@
+namespace inference
+
+pub const MAX_REQUEST_BYTES: u64 = 262144
+pub const MAX_RESPONSE_BYTES: u64 = 2097152
+pub const MAX_MODEL_ID_BYTES: u64 = 256

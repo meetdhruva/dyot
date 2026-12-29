@@ -1,5 +1,5 @@
 Package {
     name: "runtime"
     caps: []
-    deps: [Dep { name: "domain", caps: [] }]
+    deps: [Dep { name: "identity", caps: [] }, Dep { name: "inference", caps: [] }, Dep { name: "domain", caps: [] }]
 }

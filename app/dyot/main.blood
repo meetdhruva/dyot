@@ -77,11 +77,11 @@ priv fn run(options: dyotcli.Options) -> u8
     fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot }
 {
     if options.mode == .Help {
-        print_result(dyotcli.HELP)?
+        print_result(dyotcli.help())?
         return 0
     }
     if options.mode == .Version {
-        print_result("dyot 0.1.0-dev")?
+        print_result("dyot ${identity.VERSION}")?
         return 0
     }
     validate_paths(options)?

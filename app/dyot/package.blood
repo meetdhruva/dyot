@@ -5,6 +5,8 @@ Package {
     caps: [.Env, .Stdio, .Fs, .Process, .Scheduler, .Net, .Clock, .Random]
     ffi: Ffi {}
     deps: [
+        Dep { name: "identity", caps: [] }
+        Dep { name: "inference", caps: [] }
         Dep { name: "cli", caps: [] }
         Dep { name: "terminal", caps: [.Stdio] }
         Dep { name: "runtime", caps: [] }

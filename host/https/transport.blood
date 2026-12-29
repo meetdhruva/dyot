@@ -3,13 +3,21 @@ namespace inferencehttp
 @derive(Copy, Eq, Show)
 pub enum Error { InvalidInput, SpawnFailed, IoFailed, Cancelled, Timeout, ResponseLimit, HttpStatus(u64), MalformedResponse, CredentialReflection }
 
-priv const MAX_RESPONSE_BYTES: u64 = 2097152
-priv const MAX_REQUEST_BYTES: u64 = 262144
-priv const TIMEOUT_NS: u64 = 125000000000
+priv const CURL_REQUEST_TIMEOUT_SECONDS: u64 = 120
+priv const CURL_CONNECT_TIMEOUT_SECONDS: u64 = 10
+priv const PROCESS_REAP_MARGIN_NS: u64 = 5000000000
+priv const NANOS_PER_SECOND: u64 = 1000000000
+priv const TIMEOUT_NS: u64 = CURL_REQUEST_TIMEOUT_SECONDS * NANOS_PER_SECOND + PROCESS_REAP_MARGIN_NS
 priv const READ_SLICE_NS: u64 = 10000000
+priv const WRITE_BACKOFF_NS: u64 = 1000000
+priv const MAX_SESSION_ID_BYTES: u64 = 128
+priv const STATUS_CODE_DIGITS: u64 = 3
+priv const STATUS_SUFFIX_BYTES: u64 = STATUS_CODE_DIGITS + 1
+priv const HTTP_SUCCESS_STATUS: u64 = 200
+priv const ANTHROPIC_VERSION: str = "2026-10-21"
 
 priv fn valid_key(key: str) -> bool {
-    if key.is_empty() || key.len() > 4096 { return false }
+    if key.is_empty() || key.len() > inference.MAX_CREDENTIAL_BYTES { return false }
     for byte in std.bytes.of_str(key) {
         if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 95 && byte != 46 { return false }
     }
@@ -17,7 +25,7 @@ priv fn valid_key(key: str) -> bool {
 }
 
 priv fn valid_session(session_id: str) -> bool {
-    if session_id.is_empty() || session_id.len() > 128 { return false }
+    if session_id.is_empty() || session_id.len() > MAX_SESSION_ID_BYTES { return false }
     for byte in std.bytes.of_str(session_id) {
         if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 95 { return false }
     }
@@ -33,12 +41,12 @@ priv fn quote_config(value: str) -> str fails { Error } {
 }
 
 priv fn encode_config(route: hosted.Route, key: str, session_id: str, body: str) -> str fails { Error } {
-    if !valid_key(key) || !valid_session(session_id) || body.is_empty() || body.len() > MAX_REQUEST_BYTES { fail Error.InvalidInput }
+    if !valid_key(key) || !valid_session(session_id) || body.is_empty() || body.len() > inference.MAX_REQUEST_BYTES { fail Error.InvalidInput }
     if body.contains(key) { fail Error.CredentialReflection }
-    let document = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: 64, surrogates: .Reject }) catch { std.json.Bad { .. } => fail Error.InvalidInput }
+    let document = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: hosted.MAX_JSON_DEPTH, surrogates: .Reject }) catch { std.json.Bad { .. } => fail Error.InvalidInput }
     if !document.root().is_object() { fail Error.InvalidInput }
     if document.encode().contains(key) { fail Error.CredentialReflection }
-    let config = "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\nheader = \"User-Agent: Dyot/0.1.0-dev\"\n"
+    let config = "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\nheader = \"User-Agent: Dyot/${identity.VERSION}\"\n"
     match route {
         .OpenCodeGo => {
             config.push("header = ${quote_config("Authorization: Bearer $key")?}\n")
@@ -46,7 +54,7 @@ priv fn encode_config(route: hosted.Route, key: str, session_id: str, body: str)
         },
         .Anthropic => {
             config.push("header = ${quote_config("x-api-key: $key")?}\n")
-            config.push("header = \"anthropic-version: 2026-10-21\"\n")
+            config.push("header = \"anthropic-version: $ANTHROPIC_VERSION\"\n")
         }
     }
     config.push("data-raw = ${quote_config(body)?}\n")
@@ -62,7 +70,7 @@ priv fn curl_command(route: hosted.Route) -> std.sys.Command {
     command.cwd = "/"
     command.env = .Some([])
     command.timeout_ns = TIMEOUT_NS
-    command.args = ["-q", "--silent", "--no-show-error", "--config", "-", "--proxy", "", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--connect-timeout", "10", "--max-time", "120", "--max-filesize", "2097152", "--request", "POST", "--url", endpoint.clone(), "--write-out", "\n%{http_code}"]
+    command.args = ["-q", "--silent", "--no-show-error", "--config", "-", "--proxy", "", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--connect-timeout", "$CURL_CONNECT_TIMEOUT_SECONDS", "--max-time", "$CURL_REQUEST_TIMEOUT_SECONDS", "--max-filesize", "${inference.MAX_RESPONSE_BYTES}", "--request", "POST", "--url", endpoint.clone(), "--write-out", "\n%{http_code}"]
     move command
 }
 
@@ -73,18 +81,18 @@ priv fn check_budget(started_ns: u64) needs { std.sys.Clock } fails { Error } {
 
 priv fn decode_response(response: str, key: str) -> str fails { Error } {
     if response.contains(key) { fail Error.CredentialReflection }
-    if response.len() < 4 || response.byte(response.len() - 4) != 10 { fail Error.MalformedResponse }
-    for index in response.len() - 3..response.len() {
+    if response.len() < STATUS_SUFFIX_BYTES || response.byte(response.len() - STATUS_SUFFIX_BYTES) != 10 { fail Error.MalformedResponse }
+    for index in response.len() - STATUS_CODE_DIGITS..response.len() {
         if !std.text.is_ascii_digit(response.byte(index)) { fail Error.MalformedResponse }
     }
-    let status = std.num.parse_u64(response[response.len() - 3..response.len()]) catch {
+    let status = std.num.parse_u64(response[response.len() - STATUS_CODE_DIGITS..response.len()]) catch {
         std.Malformed | std.Overflow => fail Error.MalformedResponse
     }
-    if status != 200 { fail Error.HttpStatus(status) }
-    let body = response[0..response.len() - 4].clone()
-    if body.len() > MAX_RESPONSE_BYTES { fail Error.ResponseLimit }
+    if status != HTTP_SUCCESS_STATUS { fail Error.HttpStatus(status) }
+    let body = response[0..response.len() - STATUS_SUFFIX_BYTES].clone()
+    if body.len() > inference.MAX_RESPONSE_BYTES { fail Error.ResponseLimit }
     if body.is_empty() { fail Error.MalformedResponse }
-    let document = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: 64, surrogates: .Reject }) catch { std.json.Bad { .. } => fail Error.MalformedResponse }
+    let document = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: hosted.MAX_JSON_DEPTH, surrogates: .Reject }) catch { std.json.Bad { .. } => fail Error.MalformedResponse }
     if !document.root().is_object() { fail Error.MalformedResponse }
     if document.encode().contains(key) { fail Error.CredentialReflection }
     body
@@ -105,7 +113,7 @@ priv fn exchange(move child: std.sys.IoChild, config: str, key: str) -> str
         }
         sent += count
         if count == 0 {
-            std.tasks.sleep(std.time.Duration { ns: 1000000 }) catch { std.tasks.Cancelled { .. } => fail Error.Cancelled }
+            std.tasks.sleep(std.time.Duration { ns: WRITE_BACKOFF_NS.to_i64() }) catch { std.tasks.Cancelled { .. } => fail Error.Cancelled }
         }
     }
     child.close_stdin()
@@ -116,7 +124,7 @@ priv fn exchange(move child: std.sys.IoChild, config: str, key: str) -> str
             std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .TimedOut, .. } => { continue },
             std.sys.IoError { .. } => { if std.tasks.scope_cancelled() { fail Error.Cancelled }; fail Error.IoFailed }
         }
-        if bytes.len() > MAX_RESPONSE_BYTES + 4 { fail Error.ResponseLimit }
+        if bytes.len() > inference.MAX_RESPONSE_BYTES + STATUS_SUFFIX_BYTES { fail Error.ResponseLimit }
         if count == 0 { break }
     }
     loop {

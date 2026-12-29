@@ -20,8 +20,6 @@ pub struct Options {
     output: str
 }
 
-pub const HELP: str = "Dyot   /   Blood repairs   /   Development build\n\nChoose a hosted provider explicitly\n  OpenCode Go    deepseek-v4.1-flash\n  Anthropic      claude-haiku-5-5\n\nWork in the terminal TUI\n  dyot edit --root DIR --file FILE.blood --provider opencode-go --key-fd 3\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood [--prompt TEXT]\n  dyot edit --root DIR --file FILE.blood --provider anthropic --key-fd 3\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood [--prompt TEXT]\n\nReview a proposal at the command line\n  dyot run --root DIR --file FILE.blood --provider opencode-go --key-fd 3\n           --prompt TEXT\n  dyot verify --root DIR --file FILE.blood --tests FILE_tests.blood\n              --compiler PATH --scratch DIR --output NEW.blood\n\nStart an ACP v1 read-only stdio session\n  dyot acp --root DIR --file FILE.blood --provider opencode-go --key-fd 3\n\nUse --provider anthropic with --key-fd N on run, edit or acp for Haiku.\nEach command or ACP session uses one provider. A request sends the task,\nthe entire selected source file, its name and the repair instructions.\nProvider requests may charge your account. No fallback or automatic retry.\nHosted requests use /usr/bin/curl and ask for at most 768 output tokens.\n\nHave a trusted launcher pipe one token to descriptor 3 and close its end.\n--key-fd N selects a pipe numbered 3 through 1023. The 4096-byte limit\nincludes an optional final newline. Never put a key in a command argument.\nDyot reads the pipe once and leaves standard input available for the client.\n\nrun prints one JSON proposal or explanation. The proposal includes the\noriginal source. Keep it private. Inspect the exact edit before approval.\nverify reads reviewed JSON from stdin. This command authorizes testing\nand creating the output in --scratch. edit asks for approval in the TUI.\nAn omitted --prompt in edit opens a task prompt.\n\nBoth commands run a separate, trusted regression suite on the original\nand the change. A failing suite must pass before the output is created.\nExisting files remain unchanged. Scratch copies are retained.\nIf the same suite fails, stderr names new failures first, then tests\nthat still fail, with the location of each trial. No automatic retry.\nUse trusted inputs and Blood 0.0.26. Code is not sandboxed.\n\nacp offers one read-only, proposal-only session with an empty MCP server\nlist. With fs.readTextFile, editor and disk must match before and after\ninference. Otherwise review the saved file for unsaved changes.\nverify, --help and --version accept no provider or credential flags.\nUse --help alone for this text or --version alone for the build version.\n\nOptional local Ollama route\n  dyot run --root DIR --file FILE.blood --model NAME [--port N] --prompt TEXT\n  dyot edit --root DIR --file FILE.blood --model NAME [--port N]\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood [--prompt TEXT]\n  dyot acp --root DIR --file FILE.blood --model NAME [--port N]\nLocal models contact a trusted loopback server on port 11434 by default.\nModel names use name:tag. Cloud model names are refused. Never combine\n--model or --port with --provider or --key-fd.\n\nUse absolute physical paths for directories and the compiler. Read inputs\nunder --root. Use --scratch with mode 0700 outside --root for both trials\nand the new file. Filenames must be distinct, simple ASCII names.\nSource limit 16384 bytes. Task limit 4096 bytes. Each flag appears once.\n\nExample with a launcher-provisioned pipe\n  dyot run --root /work/demo --file rules.blood --provider opencode-go --key-fd 3 --prompt 'Fix the due date boundary'\n"
-
 priv fn has_controls(value: str) -> bool {
     for character in value.chars() {
         if character < 32 || (character >= 127 && character <= 159) { return true }
@@ -39,7 +37,7 @@ priv fn is_absolute(value: str) -> bool {
 }
 
 priv fn is_filename(value: str, regression: bool) -> bool {
-    if value.len() > 255 || !value.ends_with(".blood") || value.len() <= 6 { return false }
+    if value.len() > runtime.MAX_FILENAME_BYTES || !value.ends_with(".blood") || value.len() <= 6 { return false }
     if !std.text.is_ascii_alnum(value.byte(0)) { return false }
     for byte in std.bytes.of_str(value) {
         if !std.text.is_ascii_alnum(byte) && byte != 95 && byte != 45 && byte != 46 { return false }
@@ -82,7 +80,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
 }
 
 pub fn parse(args: [str]) -> Options fails { Invalid } {
-    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", key_fd: -1, port: 11434, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
+    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
     if args.is_empty() { return move options }
     options.mode = match args[0] {
         "--help" => .Help,
@@ -116,10 +114,10 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             },
             "--key-fd" => {
                 for byte in std.bytes.of_str(value) {
-                    if !std.text.is_ascii_digit(byte) { fail Invalid { message: "--key-fd must be a decimal descriptor from 3 through 1023." } }
+                    if !std.text.is_ascii_digit(byte) { fail Invalid { message: "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}." } }
                 }
-                let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail Invalid { message: "--key-fd must be a decimal descriptor from 3 through 1023." } } }
-                if descriptor < 3 || descriptor > 1023 { fail Invalid { message: "--key-fd must be a decimal descriptor from 3 through 1023." } }
+                let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail Invalid { message: "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}." } } }
+                if descriptor < inference.MIN_KEY_FD.to_u64() || descriptor > inference.MAX_KEY_FD.to_u64() { fail Invalid { message: "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}." } }
                 options.key_fd = descriptor.to_i32()
             },
             "--port" => {
@@ -156,7 +154,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             if !is_model(options.model) { fail Invalid { message: "--model must be a safe local Ollama model name. Cloud models are refused." } }
         }
     }
-    if options.prompt.len() > 4096 { fail Invalid { message: "--prompt must contain at most 4096 bytes." } }
+    if options.prompt.len() > runtime.MAX_TASK_BYTES { fail Invalid { message: "--prompt must contain at most ${runtime.MAX_TASK_BYTES} bytes." } }
     if options.mode is .Verify | .Edit {
         if !is_absolute(options.compiler) || options.compiler == "/" || !is_absolute(options.scratch) { fail Invalid { message: "--compiler and --scratch must be absolute physical paths without aliases or control characters." } }
         if !is_filename(options.tests, true) { fail Invalid { message: "--tests must be a portable regression filename ending in _tests.blood." } }

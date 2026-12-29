@@ -1,5 +1,7 @@
 namespace hosted
 
+pub const MAX_JSON_DEPTH: u64 = 64
+
 @derive(Copy, std.Eq, std.Show)
 pub enum Route { OpenCodeGo, Anthropic }
 
@@ -21,7 +23,7 @@ pub fn model(route: Route) -> str {
 }
 
 fn validate_value(cursor: std.json.Cursor, depth: u64) fails { Error, std.json.Bad } {
-    if depth > 64 { fail Error.Limit }
+    if depth > MAX_JSON_DEPTH { fail Error.Limit }
     match cursor.kind()? {
         .Object => {
             let fields = cursor
@@ -51,8 +53,8 @@ fn validate_json(body: str) fails { Error, std.json.Bad } {
 }
 
 pub fn encode_request(route: Route, system_prompt: str, request: str, schema: str) -> str fails { Error } {
-    if system_prompt.len() > 262144 || request.len() > 262144 || schema.len() > 262144 { fail .Limit }
-    if system_prompt.len() + request.len() + schema.len() > 262144 { fail .Limit }
+    if system_prompt.len() > inference.MAX_REQUEST_BYTES || request.len() > inference.MAX_REQUEST_BYTES || schema.len() > inference.MAX_REQUEST_BYTES { fail .Limit }
+    if system_prompt.len() + request.len() + schema.len() > inference.MAX_REQUEST_BYTES { fail .Limit }
     try {
         validate_json(schema)?
         if std.json.Cursor.new(std.bytes.of_str(schema)).kind()? != .Object { fail Error.InvalidRequest }
@@ -136,7 +138,7 @@ fn decode_messages(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad }
 }
 
 pub fn decode_reply(route: Route, body: str) -> Reply fails { Error } {
-    if body.len() > 2097152 { fail .Limit }
+    if body.len() > inference.MAX_RESPONSE_BYTES { fail .Limit }
     try {
         validate_json(body)?
         let root = std.json.Cursor.new(std.bytes.of_str(body))

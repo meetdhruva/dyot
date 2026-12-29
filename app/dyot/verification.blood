@@ -28,11 +28,11 @@ priv fn stage_path(directory: str) -> str {
 priv fn explain_trial(version: TrialVersion, directory: str, error: bloodchecks.CheckError) -> str {
     let subject = match version { .Original => "original", .Candidate => "candidate" }
     let reason = match error {
-        .InvalidReport => "Check that the source and suite compile with Blood 0.0.26.",
+        .InvalidReport => "Check that the source and suite compile with Blood ${identity.BLOOD_VERSION}.",
         .NoTests => "Add named tests to the regression suite.",
         .SpawnFailed => "Check the compiler path and execute permission.",
         .TimedOut => "The test process exceeded the time limit.",
-        .OutputLimit => "The test report exceeded 1 MiB.",
+        .OutputLimit => "The test report exceeded ${bloodchecks.MAX_REPORT_BYTES / 1048576} MiB.",
         .IncompleteRun => "Run every selected test to completion without cache reuse.",
         .SuiteMismatch | .DuplicateTest => "Check the suite path and test names.",
         .InvalidInput | .UnexpectedStatus => "Check the compiler and suite arguments."

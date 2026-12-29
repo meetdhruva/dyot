@@ -1,1 +1,1 @@
-Package { name: "hosted", caps: [] }
+Package { name: "hosted", caps: [], deps: [Dep { name: "inference", caps: [] }] }

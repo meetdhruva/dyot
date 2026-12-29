@@ -1,1 +1,1 @@
-Package { name: "cli", caps: [] }
+Package { name: "cli", caps: [], deps: [Dep { name: "identity", caps: [] }, Dep { name: "runtime", caps: [] }, Dep { name: "inference", caps: [] }] }
