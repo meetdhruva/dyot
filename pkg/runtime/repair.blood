@@ -58,9 +58,13 @@ pub fn suggest_matching(file: str, instruction: str, expected: Option<str>) -> P
     }
     let request = encode_task(task)?
     let reply = Model.complete(request)?
-    let proposal = propose(task, reply)?
-    if Source.read(file)? != task.source { reject("source changed while the model was running")? }
-    move proposal
+    try {
+        let proposal = propose(task, reply)?
+        if Source.read(file)? != task.source { reject("source changed while the model was running")? }
+        move proposal
+    } catch {
+        Rejected { message } => fail Rejected { message: "$message. Model reported ${reply.prompt_tokens} input and ${reply.output_tokens} output tokens." }
+    }
 }
 
 priv fn assess_tests(evidence: Evidence) -> domain.EvidenceState fails { Rejected } {

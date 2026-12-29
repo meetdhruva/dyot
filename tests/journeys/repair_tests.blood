@@ -27,6 +27,23 @@ layer Boundary: runtime.Model {
     }
 }
 
+layer Unmatched: runtime.Model {
+    fn complete(request: str) -> runtime.Completion {
+        runtime.Completion {
+            model: "test"
+            content: r#"{"summary":"private reply","find":"unseen span","replacement":"private replacement"}"#
+            prompt_tokens: 437
+            output_tokens: 23
+        }
+    }
+}
+
+layer Unavailable: runtime.Model {
+    fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
+        fail runtime.Rejected { message: "request timed out" }
+    }
+}
+
 layer Matched: runtime.Verifier {
     fn compare(experiment: runtime.Experiment) -> runtime.Evidence {
         assert experiment.baseline == ORIGINAL
@@ -89,6 +106,20 @@ test "a proposal crosses the review boundary and yields a verified separate file
         assert receipt.output == "fixed.blood"
         assert receipt.evidence.failed_before == 1
         assert receipt.evidence.passed_after == 1
+    }
+}
+
+test "a rejected edit retains reported usage without exposing the model reply" {
+    provide { Fixed, Unmatched } {
+        let .Err(reason) = try runtime.suggest("rules.blood", "Correct the boundary") else { assert false; return }
+        assert reason.message == "edit does not match the source. Model reported 437 input and 23 output tokens."
+    }
+}
+
+test "a missing completion has no inferred token count" {
+    provide { Fixed, Unavailable } {
+        let .Err(reason) = try runtime.suggest("rules.blood", "Correct the boundary") else { assert false; return }
+        assert reason.message == "request timed out"
     }
 }
 
