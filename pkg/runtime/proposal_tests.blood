@@ -1,0 +1,87 @@
+namespace runtime
+
+priv fn example_task() -> Task {
+    Task { instruction: "Fix the boundary", file: "example.blood", source: "pub fn allowed(v: u64) -> bool { v <= 1 }\n" }
+}
+
+priv fn completion(content: str) -> Completion {
+    Completion { model: "offline", content: content.clone(), prompt_tokens: 51, output_tokens: 12 }
+}
+
+priv fn proposed_change() -> Proposal fails { Rejected } {
+    propose(example_task(), completion(r#"{"summary":"Exclude the boundary","find":"v <= 1","replacement":"v < 1"}"#))?
+}
+
+test "one edit preserves unrelated bytes and round trips through JSON" {
+    let encoded = encode_task(example_task())?
+    assert encoded.contains("Fix the boundary")
+    let proposal = proposed_change()?
+    let received = read_proposal(std.json.encode(proposal))?
+    assert received.status == "proposed"
+    assert received.baseline == example_task().source
+    assert received.prompt_tokens == 51 && received.output_tokens == 12
+    assert apply_edit(received)? == "pub fn allowed(v: u64) -> bool { v < 1 }\n"
+}
+
+test "explanation has no executable edit" {
+    let explanation = propose(example_task(), completion(r#"{"summary":"Already correct","find":"","replacement":""}"#))?
+    assert explanation.status == "explanation"
+    assert (try apply_edit(explanation)).is_err()
+}
+
+test "ambiguous or malformed JSON cannot select a change" {
+    let task = example_task()
+    for raw in [
+        r#"{"summary":"a","find":"v","replacement":"x","command":"run"}"#,
+        r#"{"summary":"a","find":"1","find":"2"}"#,
+        r#"{"summary":"a","find":"1","replacement":"2","find":"2"}"#,
+        r#"{"summary":"a","find":"1","replacement":"2"} {}"#,
+        r#"{"summary":"a","find":"1","replacement":false}"#,
+        r#"{"summary":"a","find":"1","replacement":"\ud800"}"#,
+        r#"{"summary":"","find":"1","replacement":"2"}"#,
+        r#"{"summary":"a","find":"1","replacement":"\u001b"}"#,
+        r#"{"summary":"a","find":"","replacement":"2"}"#
+    ] {
+        assert (try propose(task, completion(raw))).is_err()
+    }
+    let json = std.json.encode(proposed_change()?)
+    assert (try read_proposal(json.replace("\"prompt_tokens\":51", "\"prompt_tokens\":-1"))).is_err()
+    assert (try read_proposal(json.replace("\"file\":", "\"file\":\"a\",\"file\":"))).is_err()
+}
+
+test "ambiguous overlapping absent and unchanged snippets are refused" {
+    let edit = proposed_change()?
+    edit.baseline = "aaaa"
+    for find in ["", "b", "a", "aaa", "aa"] {
+        edit.find = find.clone()
+        assert (try apply_edit(edit)).is_err()
+    }
+    edit.find = edit.baseline.clone()
+    edit.replacement = edit.baseline.clone()
+    assert (try apply_edit(edit)).is_err()
+    edit.replacement = "  "
+    assert (try apply_edit(edit)).is_err()
+}
+
+test "match offsets preserve whole UTF8 code points and line endings" {
+    let edit = proposed_change()?
+    edit.baseline = "値 = λλ\r\n"
+    edit.find = "λλ"
+    edit.replacement = "π"
+    assert apply_edit(edit)? == "値 = π\r\n"
+    edit.find = "λ"
+    assert (try apply_edit(edit)).is_err()
+}
+
+test "source and prompt budgets apply before dispatch" {
+    let task = example_task()
+    task.instruction = " "
+    assert (try encode_task(task)).is_err()
+    task.instruction = "1234567890"
+    while task.instruction.len() <= 4096 { task.instruction.push(task.instruction.clone()) }
+    assert (try encode_task(task)).is_err()
+    let edit = proposed_change()?
+    edit.replacement = task.instruction.clone()
+    while edit.replacement.len() < MAX_SOURCE_BYTES - 16 { edit.replacement.push("x") }
+    assert (try apply_edit(edit)).is_err()
+}
