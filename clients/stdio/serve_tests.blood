@@ -1,5 +1,16 @@
 namespace acpstdio
 
+layer BufferedInput: std.sys.Poll {
+    fn open() -> std.sys.Poller { std.sys.test_poller() }
+    fn register(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) {}
+    fn modify(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) {}
+    fn deregister(mut poller: std.sys.Poller, fd: i32) {}
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 {
+        if timeout_ns.is_none() { 1 } else { 0 }
+    }
+    fn close(mut poller: std.sys.Poller) {}
+}
+
 layer Echo: Prompt {
     fn run(blocks: Vec<acp.Block>) -> str {
         let answer = ""
@@ -59,10 +70,10 @@ test "invalid UTF-8 record clears frame" {
 }
 
 test "stdio serves a prompt and frames every output" {
-    provide { std.sys.Stdio.Capture, Echo } {
+    provide { std.sys.Stdio.Capture, BufferedInput, std.tasks.PoolTasks, Echo } {
         std.sys.Stdio.Capture.feed_text(seed())
         std.sys.Stdio.Capture.feed_text(prompt_record())
-        serve("/tmp/project")?
+        serve_cancellable("/tmp/project")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.ends_with("\n")
         assert output.contains("hello λ")
@@ -77,9 +88,9 @@ test "stdio serves a prompt and frames every output" {
 }
 
 test "stdio refuses a different root" {
-    provide { std.sys.Stdio.Capture, Echo } {
+    provide { std.sys.Stdio.Capture, BufferedInput, std.tasks.PoolTasks, Echo } {
         std.sys.Stdio.Capture.feed_text(seed())
-        serve("/tmp/other")?
+        serve_cancellable("/tmp/other")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("cwd does not match the preauthorized root")
         assert !output.contains("\"sessionId\":\"session-1\"")
@@ -87,10 +98,10 @@ test "stdio refuses a different root" {
 }
 
 test "stdio reports callback failure without success" {
-    provide { std.sys.Stdio.Capture, Broken } {
+    provide { std.sys.Stdio.Capture, BufferedInput, std.tasks.PoolTasks, Broken } {
         std.sys.Stdio.Capture.feed_text(seed())
         std.sys.Stdio.Capture.feed_text(prompt_record())
-        serve("/tmp/project")?
+        serve_cancellable("/tmp/project")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("Provider unavailable")
         assert output.contains("-32603")
@@ -99,9 +110,9 @@ test "stdio reports callback failure without success" {
 }
 
 test "malformed and incomplete records report errors" {
-    provide { std.sys.Stdio.Capture, Echo } {
+    provide { std.sys.Stdio.Capture, BufferedInput, std.tasks.PoolTasks, Echo } {
         std.sys.Stdio.Capture.feed_text("{bad}\n{}")
-        serve("/tmp/project")?
+        serve_cancellable("/tmp/project")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("Parse error")
         assert output.contains("Incomplete NDJSON record at EOF")
