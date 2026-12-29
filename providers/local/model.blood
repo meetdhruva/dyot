@@ -1,0 +1,168 @@
+namespace localmodel
+
+pub const DEFAULT_PORT: u16 = 11434
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    InvalidRequest
+    MalformedReply
+    Limit
+    Timeout
+    Server { message: str }
+}
+
+pub struct Reply {
+    model: str
+    content: str
+    terminal: bool
+    done_reason: str
+    prompt_tokens: u64
+    output_tokens: u64
+}
+
+pub struct Request {
+    model: str
+    system_prompt: str
+    request: str
+    schema: str = ""
+}
+
+pub fn encode_request(input: Request) -> str fails { Error } {
+    if input.model.is_empty() || input.model.len() > 256 || input.system_prompt.len() + input.request.len() + input.schema.len() > 262144 { fail .InvalidRequest }
+    if input.model.lower().contains("cloud") { fail .InvalidRequest }
+    for character in input.model.chars() {
+        let digit = character >= 48 && character <= 57
+        let letter = (character >= 65 && character <= 90) || (character >= 97 && character <= 122)
+        let separator = character == '.' || character == '_' || character == ':' || character == '-'
+        if !digit && !letter && !separator { fail .InvalidRequest }
+    }
+    let body = "{\"model\":${std.json.encode(input.model)},\"messages\":[{\"role\":\"system\",\"content\":${std.json.encode(input.system_prompt)}},{\"role\":\"user\",\"content\":${std.json.encode(input.request)}}],\"stream\":false,\"think\":false,\"options\":{\"temperature\":0,\"num_predict\":2048}"
+    if !input.schema.is_empty() {
+        let cursor = std.json.Cursor.new(std.bytes.of_str(input.schema))
+        try { cursor.skip_value()? } catch { std.json.Bad { .. } => fail .InvalidRequest }
+        if !cursor.at_end() { fail .InvalidRequest }
+        if !input.schema.trim().starts_with("{") { fail .InvalidRequest }
+        body.push(",\"format\":${input.schema}")
+    }
+    body.push("}")
+    body
+}
+
+pub fn decode_reply(body: str) -> Reply fails { Error } {
+    if body.len() > 2097152 { fail .Limit }
+    try {
+        let validation = std.json.Cursor.new(std.bytes.of_str(body))
+        validation.skip_value()?
+        if !validation.at_end() { fail Error.MalformedReply }
+        let root = std.json.Cursor.new(std.bytes.of_str(body))
+        if root.opt_str("error")? is .Some(message) { fail Error.Server { message } }
+        let terminal = root.field("done")?.as_bool()?
+        if !terminal { fail Error.MalformedReply }
+        let reason = root.field("done_reason")?.as_str()?
+        if reason != "stop" { fail Error.MalformedReply }
+        let message = root.field("message")?
+        if message.field("role")?.as_str()? != "assistant" { fail Error.MalformedReply }
+        if message.opt_field("tool_calls")? is .Some(_) { fail Error.MalformedReply }
+        Reply {
+            model: root.field("model")?.as_str()?
+            content: message.field("content")?.as_str()?
+            terminal
+            done_reason: reason
+            prompt_tokens: root.field("prompt_eval_count")?.as_u64()?
+            output_tokens: root.field("eval_count")?.as_u64()?
+        }
+    } catch { std.json.Bad { .. } => fail Error.MalformedReply, _ => ? }
+}
+
+fn pause(start_ns: u64) needs { std.sys.Clock } fails { Error } {
+    if std.sys.Clock.now() - start_ns >= 120000000000 { fail .Timeout }
+    std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+}
+
+pub fn chat(port: u16, input: Request) -> Reply needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if port == 0 { fail Error.InvalidRequest }
+    let body = encode_request(input)?
+    let wire = "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let start_ns = std.sys.Clock.now()
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(wire)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        if std.sys.Clock.now() - start_ns >= 120000000000 { fail Error.Timeout }
+        let n = try { std.sys.Net.send_from(fd, tx, sent)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
+        sent = sent + n
+        if n == 0 { pause(start_ns)? }
+    }
+    let rx = std.bytes.Bytes.new()
+    loop {
+        pause(start_ns)?
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 8192)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => continue, _ => ? }
+        if rx.len() > 2113536 { fail Error.Limit }
+        if n == 0 { break }
+    }
+    let response = try { rx.to_str()? } catch { std.Malformed { .. } => fail Error.MalformedReply }
+    let reply = decode_http(response)?
+    if reply.model != input.model { fail Error.MalformedReply }
+    reply
+}
+
+pub fn decode_http(response: str) -> Reply fails { Error } {
+    if response.len() > 2113536 { fail .Limit }
+    let split = try { response.find("\r\n\r\n")? } catch { std.NotFound { .. } => fail Error.MalformedReply }
+    if split > 16384 { fail .Limit }
+    let headers = response[0..split].clone()
+    let body = response[split + 4..response.len()]
+    if !headers.starts_with("HTTP/1.1 200 ") && !headers.starts_with("HTTP/1.0 200 ") { fail Error.Server { message: "HTTP request rejected" } }
+    let chunked = false
+    let length: Option<u64> = .None
+    for line in headers.split("\r\n") {
+        let lower = line.lower()
+        if lower.starts_with("transfer-encoding:") {
+            if lower.trim() != "transfer-encoding: chunked" { fail Error.MalformedReply }
+            chunked = true
+        }
+        if lower.starts_with("content-length:") {
+            if length.is_some() { fail Error.MalformedReply }
+            let value = lower[15..lower.len()].trim()
+            length = .Some(try { std.num.parse_u64(value)? } catch { std.Malformed { .. } | std.Overflow { .. } => fail Error.MalformedReply })
+        }
+    }
+    if chunked {
+        if length.is_some() { fail Error.MalformedReply }
+        return decode_reply(decode_chunks(body)?)?
+    }
+    if length is .Some(n) { if n != body.len() { fail Error.MalformedReply } }
+    decode_reply(body)?
+}
+
+fn decode_chunks(body: str) -> str fails { Error } {
+    let output = ""
+    let at: u64 = 0
+    loop {
+        let end = try { body.find_from("\r\n", at)? } catch { std.NotFound { .. } => fail Error.MalformedReply }
+        if end - at > 16 { fail Error.MalformedReply }
+        let count: u64 = 0
+        for digit in body[at..end].chars() {
+            let value = if digit >= 48 && digit <= 57 { digit - 48 } else if digit >= 97 && digit <= 102 { digit - 87 } else if digit >= 65 && digit <= 70 { digit - 55 } else { fail Error.MalformedReply }
+            if count > 2097152 { fail Error.Limit }
+            count = count * 16 + value.to_u64()
+        }
+        if end == at { fail Error.MalformedReply }
+        at = end + 2
+        if count == 0 {
+            if body[at..body.len()] != "\r\n" { fail Error.MalformedReply }
+            break
+        }
+        if count > 2097152 || at + count + 2 > body.len() { fail Error.MalformedReply }
+        if !body.is_char_boundary(at + count) { fail Error.MalformedReply }
+        output.push(body[at..at + count])
+        at = at + count
+        if body.byte(at) != 13 || body.byte(at + 1) != 10 { fail Error.MalformedReply }
+        at = at + 2
+        if output.len() > 2097152 { fail Error.Limit }
+    }
+    output
+}

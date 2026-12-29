@@ -3,5 +3,6 @@ Workspace {
     members: [
         "pkg/domain"
         "clients/acp"
+        "providers/local"
     ]
 }
