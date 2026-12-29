@@ -6,8 +6,14 @@ pub struct PromptError { message: str }
 @derive(Copy)
 pub struct InvalidRoot {}
 
+pub struct SelectedFile {
+    path: str
+    saved: str
+}
+
 pub shareable service Prompt {
-    fn run(blocks: Vec<acp.Block>) -> str fails { PromptError }
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile fails { PromptError }
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str fails { PromptError }
 }
 
 pub enum Frame { Line(str), InvalidUtf8, TooLarge }

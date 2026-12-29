@@ -143,3 +143,40 @@ test "output text is escaped JSON" {
     let .Some(content) = update.get("content") else { assert false; return }
     assert get_string(content, "text") == .Some("hello\n\"world\"")
 }
+
+test "only an advertised editor read permits a request for the active session" {
+    let adapter = opened()
+    start_prompt(mut adapter)
+    assert adapter.request_read("/project/demo.blood").is_none()
+    let capable = Adapter.new()
+    capable.accept(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true}}}}"#)
+    assert capable.reads_enabled
+    assert capable.request_read("/project/demo.blood").is_none()
+    capable.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/project","mcpServers":[]}}"#)
+    capable.open_session("s1")
+    start_prompt(mut capable)
+    let .Some(request) = capable.request_read("/project/demo.blood") else { assert false; return }
+    assert request == r#"{"jsonrpc":"2.0","id":"dyot-read-1","method":"fs/read_text_file","params":{"sessionId":"s1","path":"/project/demo.blood"}}"#
+    assert capable.request_read("/project/demo.blood").is_none()
+    assert capable.accept(r#"{"jsonrpc":"2.0","id":1,"result":{"content":"late"}}"#) is .Ignore
+    assert capable.accept(r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"current"}}"#) is .EditorRead(.Some("current"))
+    assert capable.accept(r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"again"}}"#) is .Ignore
+}
+
+test "abandoned reads cannot complete another prompt" {
+    let adapter = opened()
+    adapter.reads_enabled = true
+    start_prompt(mut adapter)
+    adapter.request_read("/project/demo.blood")
+    adapter.complete_prompt("s1", .Cancelled)
+    start_prompt(mut adapter)
+    adapter.request_read("/project/demo.blood")
+    assert adapter.accept(r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"late"}}"#) is .Ignore
+    assert adapter.accept(r#"{"jsonrpc":"2.0","id":"dyot-read-2","error":{"code":-32000,"message":"hidden"}}"#) is .EditorRead(.None)
+    adapter.request_read("/project/demo.blood")
+    assert adapter.accept(r#"{"jsonrpc":"2.0","id":"dyot-read-3","result":{"content":"one","content":"two"}}"#) is .EditorRead(.None)
+    adapter.request_read("/project/demo.blood")
+    assert adapter.accept(r#"{"jsonrpc":"2.0","id":"dyot-read-4","result":{"content":"one"},"error":null}"#) is .EditorRead(.None)
+    adapter.request_read("/project/demo.blood")
+    assert adapter.accept(r#"{"jsonrpc":"2.0","id":"dyot-read-5","result":{}}"#) is .EditorRead(.None)
+}

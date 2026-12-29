@@ -43,3 +43,22 @@ pub fn has_value(node: std.json.DocNode, key: str) -> bool {
     let .Some(value) = node.get(key) else { return false }
     !value.is_null()
 }
+
+pub fn can_read_files(params: std.json.DocNode) -> bool {
+    let .Some(capabilities) = params.get("clientCapabilities") else { return false }
+    let .Some(fs) = capabilities.get("fs") else { return false }
+    let .Some(flag) = fs.get("readTextFile") else { return false }
+    flag.as_bool() == .Some(true)
+}
+
+pub fn unique_fields(node: std.json.DocNode) -> bool {
+    if !node.is_object() || node.len() > 64 { return false }
+    let keys: Vec<str> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if keys.contains(key) { return false }
+        keys.push(key)
+    }
+    true
+}

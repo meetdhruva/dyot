@@ -21,7 +21,7 @@ test "a resource link can select only the preauthorized source" {
 
 test "an editor proposal remains one copyable JSON object inside the code block" {
     provide { EditorSource, EditorModel, Editor("/project", "example.blood") } {
-        let text = acpstdio.Prompt.run([.Text("Update the value")])?
+        let text = acpstdio.Prompt.run([.Text("Update the value")], .None)?
         let parts = text.split("```")
         assert parts.len() == 3
         assert parts[0].contains("**Before** `\"1\"`")
@@ -57,7 +57,7 @@ test "editor explanations keep line breaks and directional controls inside the J
     proposal.summary = "line\n```\u{202e}\u{2066}line"
     proposal.find = ""
     proposal.replacement = ""
-    let text = render_proposal(proposal)
+    let text = render_proposal(proposal, false)
     assert !text.contains("dyot verify")
     assert !text.contains("**After**")
     assert !text.contains("\u{202e}")
@@ -69,6 +69,19 @@ test "editor explanations keep line breaks and directional controls inside the J
 
 layer EditorSource: runtime.Source {
     fn read(file: str) -> str { "pub const VALUE: u64 = 1" }
+}
+
+test "an editor can only compare the approved file and inference rejects a stale selection" {
+    provide { EditorSource, EditorModel, Editor("/project", "example.blood") } {
+        let blocks: Vec<acp.Block> = [.Text("Update the value")]
+        let file = acpstdio.Prompt.select(blocks)?
+        assert file.path == "/project/example.blood"
+        assert file.saved == "pub const VALUE: u64 = 1"
+        assert (try acpstdio.Prompt.run(blocks, .Some("older contents"))).is_err()
+        assert acpstdio.Prompt.run(blocks, .Some(file.saved))?.contains("matched at both checks")
+        let link = acp.Block.ResourceLink { uri: "file:///project/other.blood", name: "other", source_json: "{}" }
+        assert (try acpstdio.Prompt.select([.Text("fix"), link])).is_err()
+    }
 }
 
 layer EditorModel: runtime.Model {

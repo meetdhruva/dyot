@@ -55,7 +55,7 @@ priv fn preview_value(value: str, start: u64) -> str {
     "$prefix`${escape_markdown_json(std.json.encode(value[start..end].clone()))}`$suffix"
 }
 
-priv fn render_proposal(proposal: runtime.Proposal) -> str {
+priv fn render_proposal(proposal: runtime.Proposal, editor_checked: bool) -> str {
     let changed = proposal.status == "proposed"
     let heading = if changed { "Proposed edit" } else { "Explanation only" }
     let text = "**$heading** for ${preview_value(proposal.file, 0)}. No files changed."
@@ -66,18 +66,30 @@ priv fn render_proposal(proposal: runtime.Proposal) -> str {
     }
     text.push("\n\n**Model summary** ${preview_value(proposal.summary, 0)}")
     text.push("\n\n${preview_value(proposal.model, 0)} used ${proposal.prompt_tokens} input and ${proposal.output_tokens} output tokens.")
-    text.push("\n\nBased on the saved file. Check for unsaved edits.")
+    if editor_checked {
+        text.push("\n\nThe editor and saved file matched at both checks.")
+    } else {
+        text.push("\n\nBased on the saved file. Check for unsaved edits.")
+    }
     if changed { text.push(" Review the entire JSON before using `dyot verify`.") }
     text.push("\n\n```json\n${escape_markdown_json(std.json.encode(proposal))}\n```")
     text
 }
 
 layer Editor(root: str, file: str): acpstdio.Prompt needs { runtime.Source, runtime.Model } {
-    fn run(blocks: Vec<acp.Block>) -> str fails { acpstdio.PromptError } {
-        let instruction = prompt_text(blocks, root, file)?
-        let proposal = runtime.suggest(file, instruction) catch {
+    fn select(blocks: Vec<acp.Block>) -> acpstdio.SelectedFile fails { acpstdio.PromptError } {
+        let _ = prompt_text(blocks, root, file)?
+        let saved = runtime.Source.read(file) catch {
             runtime.Rejected { message } => fail acpstdio.PromptError { message }
         }
-        render_proposal(proposal)
+        acpstdio.SelectedFile { path: std.path.join(root, file), saved }
+    }
+
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str fails { acpstdio.PromptError } {
+        let instruction = prompt_text(blocks, root, file)?
+        let proposal = runtime.suggest_matching(file, instruction, expected) catch {
+            runtime.Rejected { message } => fail acpstdio.PromptError { message }
+        }
+        render_proposal(proposal, expected.is_some())
     }
 }

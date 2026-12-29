@@ -48,7 +48,14 @@ pub struct Receipt {
 }
 
 pub fn suggest(file: str, instruction: str) -> Proposal needs { Source, Model } fails { Rejected } {
+    suggest_matching(file, instruction, .None)?
+}
+
+pub fn suggest_matching(file: str, instruction: str, expected: Option<str>) -> Proposal needs { Source, Model } fails { Rejected } {
     let task = Task { instruction: instruction.clone(), file: file.clone(), source: Source.read(file)? }
+    if expected is .Some(saved) {
+        if task.source != saved { reject("source changed before the model request. Check the saved file and try again")? }
+    }
     let request = encode_task(task)?
     let reply = Model.complete(request)?
     let proposal = propose(task, reply)?

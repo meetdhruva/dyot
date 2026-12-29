@@ -5,7 +5,7 @@ pub enum Block { Text(str), ResourceLink { uri: str, name: str, source_json: str
 pub enum Event {
     Reply(str), NewSession { id: Id, cwd: str },
     Prompt { id: Id, session_id: str, blocks: Vec<Block> },
-    Cancel { session_id: str }, Ignore
+    Cancel { session_id: str }, EditorRead(Option<str>), Ignore
 }
 
 @derive(Copy, Eq, Show)
@@ -25,9 +25,31 @@ pub struct Adapter {
     phase: Phase = .Uninitialized,
     session_id: str = "",
     pending_id: Option<Id> = .None
+    reads_enabled: bool = false
+    read_sequence: u64 = 0
+    pending_read: Option<Id> = .None
 }
 
 pub fn Adapter.new() -> Adapter { Adapter {} }
+
+pub fn Adapter.request_read(mut adapter: Adapter, path: str) -> Option<str> {
+    if !adapter.reads_enabled || adapter.phase != .Prompting || adapter.pending_read.is_some() || !path.starts_with("/") { return .None }
+    adapter.read_sequence += 1
+    let id = Id.Text("dyot-read-${adapter.read_sequence}")
+    adapter.pending_read = .Some(id.clone())
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":${std.json.encode(adapter.session_id)},\"path\":${std.json.encode(path)}}}")
+}
+
+priv fn read_response(mut adapter: Adapter, node: std.json.DocNode, id: Option<Id>) -> Event {
+    if id.is_none() || id != adapter.pending_read { return .Ignore }
+    adapter.pending_read = .None
+    if get_string(node, "jsonrpc") != .Some("2.0") || !unique_fields(node) || node.get("error").is_some() {
+        return .EditorRead(.None)
+    }
+    let .Some(result) = node.get("result") else { return .EditorRead(.None) }
+    if !unique_fields(result) { return .EditorRead(.None) }
+    .EditorRead(get_string(result, "content"))
+}
 
 pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
     if line.len() > 4194304 { return .Reply(encode_error(.None, -32600, "Message exceeds 4 MiB")) }
@@ -39,6 +61,9 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
     let id: Option<Id> = .None
     if node.get("id") is .Some(value) {
         id = read_id(value)
+        if node.get("method").is_none() && (node.get("result").is_some() || node.get("error").is_some() || (id.is_some() && id == adapter.pending_read)) {
+            return read_response(mut adapter, node, id)
+        }
         if id.is_none() { return .Reply(encode_error(.None, -32600, "Request ID must be an integer or string")) }
     }
     if get_string(node, "jsonrpc") != .Some("2.0") { return .Reply(encode_error(id, -32600, "Expected JSON-RPC 2.0")) }
@@ -64,6 +89,7 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
         if adapter.phase != .Uninitialized { return .Reply(encode_error(id, -32600, "Already initialized")) }
         let .Some(version) = params.get("protocolVersion") else { return .Reply(encode_error(id, -32602, "Missing protocolVersion")) }
         if version.as_u64().is_none() { return .Reply(encode_error(id, -32602, "Invalid protocolVersion")) }
+        adapter.reads_enabled = can_read_files(params)
         adapter.phase = .Ready
         let .Some(request_id) = id else { return .Ignore }
         return .Reply(encode_result(request_id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{}},\"authMethods\":[],\"agentInfo\":{\"name\":\"dyot\",\"version\":\"0.1.0-dev\"}}"))
@@ -131,6 +157,7 @@ pub fn Adapter.complete_prompt(mut adapter: Adapter, session_id: str, reason: St
     if session_id != adapter.session_id || (adapter.phase != .Prompting && adapter.phase != .Cancelling) { return .None }
     let .Some(id) = adapter.pending_id.clone() else { return .None }
     let stop = if adapter.phase == .Cancelling { StopReason.Cancelled } else { reason }
+    adapter.pending_read = .None
     adapter.pending_id = .None
     adapter.phase = .Idle
     .Some(encode_result(id, "{\"stopReason\":${std.json.encode(stop.wire())}}"))
@@ -140,6 +167,7 @@ pub fn Adapter.fail_prompt(mut adapter: Adapter, session_id: str, message: str) 
     if adapter.phase == .Cancelling { return adapter.complete_prompt(session_id, .Cancelled) }
     if session_id != adapter.session_id || adapter.phase != .Prompting { return .None }
     let .Some(id) = adapter.pending_id.clone() else { return .None }
+    adapter.pending_read = .None
     adapter.pending_id = .None
     adapter.phase = .Idle
     .Some(encode_error(.Some(id), -32603, message))
