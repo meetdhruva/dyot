@@ -9,6 +9,7 @@ Package {
         Dep { name: "inference", caps: [] }
         Dep { name: "cli", caps: [] }
         Dep { name: "terminal", caps: [.Stdio] }
+        Dep { name: "domain", caps: [] }
         Dep { name: "runtime", caps: [] }
         Dep { name: "acp", caps: [] }
         Dep { name: "acpstdio", caps: [] }

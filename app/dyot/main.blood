@@ -46,7 +46,12 @@ priv fn review(options: dyotcli.Options, proposal: runtime.Proposal) -> u8
         output: options.output.clone()
     }
     provide { Regression(options.compiler, options.scratch), Outputs(options.scratch) } {
-        let receipt = runtime.verify(selection, proposal, approved)?
+        let receipt = runtime.verify(selection, proposal, approved) catch {
+            runtime.RegressionRefusal { assessment, baseline_directory, candidate_directory } => {
+                fail runtime.Rejected { message: explain_regression(assessment, baseline_directory, candidate_directory) }
+            },
+            _ => ?
+        }
         receipt.output = std.path.join(options.scratch, receipt.output)
         print_result(std.json.encode(receipt))?
     }

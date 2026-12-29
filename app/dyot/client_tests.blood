@@ -10,11 +10,11 @@ test "only failed lookups can promise the task was never sent" {
 }
 
 test "a rejected test report identifies the version and scratch copy" {
-    let message = explain_trial(.Candidate, "/private/example/.candidate-7-1", .InvalidReport)
+    let message = explain_trial(.Candidate { baseline_directory: "/private/other" }, "/private/example/.candidate-7-1", .InvalidReport)
     assert message.contains("candidate in --scratch/.candidate-7-1")
     assert message.contains("compile with Blood")
     assert !message.contains("private")
-    let empty = explain_trial(.Original, "/trials/.candidate-8-0", .NoTests)
+    let empty = explain_regression(.MissingTests, "/trials/.candidate-8-0", .None)
     assert empty.contains("original in --scratch/.candidate-8-0")
     assert empty.contains("Add named tests")
 }

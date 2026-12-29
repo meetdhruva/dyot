@@ -4,21 +4,7 @@ pub const MAX_REPORT_BYTES: u64 = 1048576
 priv const TRIAL_TIMEOUT_NS: u64 = 15000000000
 
 @derive(Copy, Eq, Show)
-pub enum CheckError { InvalidInput, InvalidReport, IncompleteRun, UnexpectedStatus, NoTests, SuiteMismatch, DuplicateTest, TimedOut, OutputLimit, SpawnFailed }
-
-pub struct Trial {
-    priv names: Vec<str>
-    priv failures: Vec<str>
-}
-
-pub fn Trial.failure_count(trial: Trial) -> u64 { trial.failures.len() }
-
-pub enum Comparison {
-    AlreadyPassing
-    DifferentTests
-    Failed { new_failures: Vec<str>, still_failing: Vec<str> }
-    Repaired { tests: Vec<str> }
-}
+pub enum CheckError { InvalidInput, InvalidReport, IncompleteRun, UnexpectedStatus, NoTests, SuiteMismatch, TimedOut, OutputLimit, SpawnFailed }
 
 @derive(std.Json)
 priv struct Observation { engine: str, stop: str, ran: u64, budget_reached: bool }
@@ -49,7 +35,7 @@ priv fn valid_suite(suite: str) -> bool {
     !suite.is_empty() && suite.ends_with("_tests.blood") && !suite.contains("/") && !suite.contains("\\") && !suite.starts_with("-") && !suite.contains("\u{0}")
 }
 
-pub fn run_trial(compiler: str, stage: str, suite: str) -> Trial needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
+pub fn run_trial(compiler: str, stage: str, suite: str) -> Vec<domain.TestResult> needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
     if !compiler.starts_with("/") || !stage.starts_with("/") || compiler.contains("\u{0}") || stage.contains("\u{0}") || !valid_suite(suite) { fail .InvalidInput }
     let command = std.sys.command(compiler)
     command.cwd = stage.clone()
@@ -65,44 +51,27 @@ pub fn run_trial(compiler: str, stage: str, suite: str) -> Trial needs { std.sys
     parse_trial(text, status, suite)?
 }
 
-priv fn parse_trial(text: str, status: u64, suite: str) -> Trial fails { CheckError } {
+priv fn parse_trial(text: str, status: u64, suite: str) -> Vec<domain.TestResult> fails { CheckError } {
     let report = std.json.decode<Report>(text) catch { std.json.Bad { .. } => { fail .InvalidReport } }
     if !valid_suite(suite) || report.route != "query-v2" || report.requested_engine != "vm" || report.listing || report.listed != 0 { fail .InvalidReport }
     let count = report.choices.len()
-    if count == 0 { fail .NoTests }
+    if count == 0 && report.refused > 0 && report.picked == 0 && report.executed == 0 { fail .NoTests }
     if report.picked != count || report.executed != count || report.cached != 0 || report.skipped != 0 || report.refused != 0 || report.omitted != 0 { fail .IncompleteRun }
-    let names = Vec.new<str>()
-    let failures = Vec.new<str>()
+    let results = Vec.new<domain.TestResult>()
+    let failed: u64 = 0
     for choice in report.choices {
         if choice.path != suite { fail .SuiteMismatch }
-        if choice.name.is_empty() || names.contains(choice.name) { fail .DuplicateTest }
         if choice.cached || !choice.refusal.is_empty() || choice.observation.engine != "vm" || choice.observation.ran == 0 || choice.observation.budget_reached { fail .IncompleteRun }
-        match choice.observation.stop {
-            "Complete" => {},
-            "Failed" => failures.push(choice.name.clone()),
+        let passed = match choice.observation.stop {
+            "Complete" => true,
+            "Failed" => false,
             _ => { fail .IncompleteRun }
         }
-        names.push(choice.name.clone())
+        if !passed { failed += 1 }
+        results.push(domain.TestResult { name: choice.name.clone(), passed })
     }
-    let failed = failures.len()
     if report.passed != count - failed || report.failed != failed { fail .InvalidReport }
     let expected_status: u64 = if failed > 0 { 1 } else { 0 }
     if status != expected_status || report.exit_code != status || report.ok != (failed == 0) { fail .UnexpectedStatus }
-    Trial { names: move names, failures: move failures }
-}
-
-pub fn compare_trials(before: Trial, after: Trial) -> Comparison {
-    if before.failures.is_empty() { return .AlreadyPassing }
-    if before.names.len() != after.names.len() { return .DifferentTests }
-    for name in after.names {
-        if !before.names.contains(name) { return .DifferentTests }
-    }
-    if after.failures.is_empty() { return .Repaired { tests: after.names.clone() } }
-    let new_failures = Vec.new<str>()
-    let still_failing = Vec.new<str>()
-    for name in after.failures {
-        if before.failures.contains(name) { still_failing.push(name.clone()) }
-        else { new_failures.push(name.clone()) }
-    }
-    .Failed { new_failures: move new_failures, still_failing: move still_failing }
+    move results
 }
