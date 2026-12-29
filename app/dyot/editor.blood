@@ -20,14 +20,64 @@ priv fn prompt_text(blocks: Vec<acp.Block>, root: str, file: str) -> str fails {
     instruction
 }
 
+priv fn escape_markdown_json(json: str) -> str {
+    let escaped = ""
+    let digits = "0123456789abcdef"
+    for scalar in json.chars() {
+        let direction = scalar == 1564 || scalar == 8206 || scalar == 8207 || (scalar >= 8234 && scalar <= 8238) || (scalar >= 8294 && scalar <= 8297)
+        if scalar == 96 || (scalar >= 127 && scalar <= 159) || scalar == 8232 || scalar == 8233 || direction {
+            escaped.push("\\u")
+            for divisor in [4096u32, 256u32, 16u32, 1u32] {
+                let at = ((scalar / divisor) % 16).to_u64()
+                escaped.push(digits[at..at + 1])
+            }
+        } else {
+            std.text.push_scalar(mut escaped, scalar)
+        }
+    }
+    escaped
+}
+
+priv fn preview_start(before: str, after: str) -> u64 {
+    let shared: u64 = 0
+    while shared < before.len() && shared < after.len() && before.byte(shared) == after.byte(shared) { shared += 1 }
+    if shared <= 100 || (before.len() <= 160 && after.len() <= 160) { return 0 }
+    let at = shared - 40
+    while !std.text.is_char_boundary(before, at) { at -= 1 }
+    at
+}
+
+priv fn preview_value(value: str, start: u64) -> str {
+    let end = if value.len() > start + 160 { start + 160 } else { value.len() }
+    while !std.text.is_char_boundary(value, end) { end -= 1 }
+    let prefix = if start == 0 { "" } else { "... " }
+    let suffix = if end == value.len() { "" } else { " ... (truncated)" }
+    "$prefix`${escape_markdown_json(std.json.encode(value[start..end].clone()))}`$suffix"
+}
+
+priv fn render_proposal(proposal: runtime.Proposal) -> str {
+    let changed = proposal.status == "proposed"
+    let heading = if changed { "Proposed edit" } else { "Explanation only" }
+    let text = "**$heading** for ${preview_value(proposal.file, 0)}. No files changed."
+    if changed {
+        let start = preview_start(proposal.find, proposal.replacement)
+        text.push("\n\n**Before** ${preview_value(proposal.find, start)}")
+        text.push("\n\n**After** ${preview_value(proposal.replacement, start)}")
+    }
+    text.push("\n\n**Model summary** ${preview_value(proposal.summary, 0)}")
+    text.push("\n\n${preview_value(proposal.model, 0)} used ${proposal.prompt_tokens} input and ${proposal.output_tokens} output tokens.")
+    text.push("\n\nBased on the saved file. Check for unsaved edits.")
+    if changed { text.push(" Review the entire JSON before using `dyot verify`.") }
+    text.push("\n\n```json\n${escape_markdown_json(std.json.encode(proposal))}\n```")
+    text
+}
+
 layer Editor(root: str, file: str): acpstdio.Prompt needs { runtime.Source, runtime.Model } {
     fn run(blocks: Vec<acp.Block>) -> str fails { acpstdio.PromptError } {
         let instruction = prompt_text(blocks, root, file)?
         let proposal = runtime.suggest(file, instruction) catch {
             runtime.Rejected { message } => fail acpstdio.PromptError { message }
         }
-        let json = std.json.encode(proposal).replace("`", "\\u0060")
-        let heading = if proposal.status == "proposed" { "Proposed edit. Review the JSON before using dyot verify." } else { "Explanation only." }
-        "$heading No files changed.\n\n```json\n$json\n```"
+        render_proposal(proposal)
     }
 }

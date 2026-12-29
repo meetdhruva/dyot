@@ -24,11 +24,47 @@ test "an editor proposal remains one copyable JSON object inside the code block"
         let text = acpstdio.Prompt.run([.Text("Update the value")])?
         let parts = text.split("```")
         assert parts.len() == 3
+        assert parts[0].contains("**Before** `\"1\"`")
+        assert parts[0].contains("**After** `\"2\"`")
+        assert parts[0].contains("10 input and 2 output tokens")
+        assert parts[0].contains("Check for unsaved edits")
+        assert parts[0].contains("Keep \\u0060\\u0060\\u0060 inside the summary")
         assert parts[1].starts_with("json\n")
         let proposal = runtime.read_proposal(parts[1][5..parts[1].len()].clone())?
         assert proposal.summary == "Keep ``` inside the summary"
         assert runtime.apply_edit(proposal)? == "pub const VALUE: u64 = 2"
     }
+}
+
+test "a long preview shows the change without splitting a character" {
+    let prefix = ""
+    for _ in 0..120 { prefix.push("界") }
+    let before = "${prefix}1$prefix"
+    let after = "${prefix}2$prefix"
+    let start = preview_start(before, after)
+    assert start > 0
+    assert preview_value(before, start).contains("界1界")
+    assert preview_value(after, start).contains("界2界")
+    assert preview_value(before, start).ends_with("(truncated)")
+    assert preview_value("", 0) == "`\"\"`"
+}
+
+test "editor explanations keep line breaks and directional controls inside the JSON" {
+    let proposal = provide { EditorSource, EditorModel } {
+        runtime.suggest("example.blood", "Update the value")?
+    }
+    proposal.status = "explanation"
+    proposal.summary = "line\n```\u{202e}\u{2066}line"
+    proposal.find = ""
+    proposal.replacement = ""
+    let text = render_proposal(proposal)
+    assert !text.contains("dyot verify")
+    assert !text.contains("**After**")
+    assert !text.contains("\u{202e}")
+    let parts = text.split("```")
+    assert parts.len() == 3
+    let decoded = runtime.read_proposal(parts[1][5..parts[1].len()].clone())?
+    assert decoded.summary == proposal.summary
 }
 
 layer EditorSource: runtime.Source {
