@@ -1,0 +1,125 @@
+namespace terminal
+
+priv fn example_review() -> Review {
+    Review {
+        file: "example.blood"
+        output: "corrected.blood"
+        summary: "Repair the result"
+        find: "return 1\n"
+        replacement: "return 2\n"
+        model: "example"
+        prompt_tokens: 12
+        output_tokens: 3
+    }
+}
+
+test "task reads one line and preserves approval input" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("Repair the result\nyes\n")
+        assert ask_task()? == "Repair the result"
+        assert std.sys.Stdio.Capture.stdin_left() == 4
+        assert approve(example_review())?
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("- \"return 1\\n\"")
+        assert output.contains("+ \"return 2\\n\"")
+        assert output.contains("12 prompt tokens, 3 output tokens")
+        assert output.contains("Never overwrite")
+    }
+}
+
+test "approval requires exact affirmative line and declines EOF" {
+    for answer in ["", "yes", "YES\n", " yes\n", "yes \n", "no\n", "\n"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(answer)
+            assert !approve(example_review())?
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("yes\r\n")
+        assert approve(example_review())?
+    }
+}
+
+test "tasks reject empty control invalid and oversized lines" {
+    for text in ["\n", "  \n", "task\u{1b}[31m\n", "task\u{202e}\n", "task"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(text)
+            let refused: Option<str> = try ask_task()
+            assert refused.is_none()
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed([255u8, 10u8])
+        let invalid: Option<str> = try ask_task()
+        assert invalid.is_none()
+    }
+    let large = ""
+    for _ in 0..4097 { large.push("x") }
+    large.push("\n")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(large)
+        let oversized: Option<str> = try ask_task()
+        assert oversized.is_none()
+    }
+}
+
+test "preview escapes terminal controls directional text and whitespace" {
+    assert safe_text("a b\t\r\n\\\"\u{1b}\u{202e}") == "a b\\t\\r\\n\\\\\\\"\\x1B\\xE2\\x80\\xAE"
+    let review = Review {
+        file: "\u{1b}[31m"
+        output: "out"
+        summary: "\u{202e}"
+        find: "a b\n"
+        replacement: "a\tb\n"
+        model: "model"
+        prompt_tokens: 0
+        output_tokens: 0
+    }
+    provide { std.sys.Stdio.Capture } {
+        assert !approve(review)?
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert !output.contains("\u{1b}")
+        assert !output.contains("\u{202e}")
+        assert output.contains("\\x1B[31m")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "pure byte escaping preserves visible edit bytes" {
+    assert safe_text(" x\t\r\n\\\"\u{1b}\u{202e}") == " x\\t\\r\\n\\\\\\\"\\x1B\\xE2\\x80\\xAE"
+    assert safe_text("plain text") == "plain text"
+    assert safe_text("\\x20") == "\\\\x20"
+}
+
+test "task accepts the 4096 byte boundary" {
+    let task = ""
+    for _ in 0..4096 { task.push("x") }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("${task}\nyes\n")
+        assert ask_task()? == task
+        assert std.sys.Stdio.Capture.stdin_left() == 4
+    }
+}
+
+test "review bounds refuse before printing or consuming input" {
+    let large = ""
+    for _ in 0..65537 { large.push("x") }
+    let review = Review {
+        file: large
+        output: "output"
+        summary: "summary"
+        find: "old"
+        replacement: "new"
+        model: "model"
+        prompt_tokens: 0
+        output_tokens: 0
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        let refused: Option<bool> = try approve(review)
+        assert refused.is_none()
+        assert std.sys.Stdio.Capture.stdin_left() == 4
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}

@@ -1,0 +1,145 @@
+namespace acp
+
+fn reply(event: Event) -> str {
+    match event { .Reply(json) => json.clone(), _ => "" }
+}
+
+fn initialized() -> Adapter {
+    let adapter = Adapter.new()
+    adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")
+    adapter
+}
+
+fn opened() -> Adapter {
+    let adapter = initialized()
+    adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/project\",\"mcpServers\":[]}}")
+    adapter.open_session("s1")
+    adapter
+}
+
+fn start_prompt(mut adapter: Adapter) -> Event {
+    adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":\"turn-1\",\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello\"}]}}")
+}
+
+test "malformed input has parse error" {
+    let adapter = Adapter.new()
+    assert reply(adapter.accept("{")).contains("-32700")
+    assert adapter.phase == .Uninitialized
+    assert reply(adapter.accept("[]")).contains("-32600")
+    assert reply(adapter.accept("{} {}")).contains("-32700")
+}
+
+test "initialize negotiates v1 and preserves IDs" {
+    let adapter = Adapter.new()
+    let json = reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2}}"))
+    assert json.contains("\"id\":9007199254740993")
+    assert json.contains("\"protocolVersion\":1")
+    assert json.contains("\"authMethods\":[]")
+    assert adapter.phase == .Ready
+    assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")).contains("Already initialized")
+}
+
+test "state order and initialization notifications" {
+    let adapter = Adapter.new()
+    assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{}}")).contains("Initialize first")
+    adapter.accept("{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")
+    assert adapter.phase == .Uninitialized
+    assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")).contains("-32600")
+}
+
+test "session opening requires runtime confirmation" {
+    let adapter = initialized()
+    match adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/project\",\"mcpServers\":[]}}") {
+        .NewSession { id, cwd } => { assert id == .Text("open"); assert cwd == "/tmp/project" },
+        _ => assert false
+    }
+    assert adapter.phase == .Opening
+    assert adapter.open_session("").is_none()
+    assert adapter.reject_session("Directory does not exist") == .Some("{\"jsonrpc\":\"2.0\",\"id\":\"open\",\"error\":{\"code\":-32602,\"message\":\"Directory does not exist\"}}")
+    assert adapter.phase == .Ready
+    assert adapter.reject_session("again").is_none()
+}
+
+test "invalid cwd and unsupported descriptors are rejected" {
+    let adapter = initialized()
+    for params in ["{}", "{\"cwd\":\"relative\",\"mcpServers\":[]}", "{\"cwd\":\"/tmp\"}", "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"server\"}]}", "{\"cwd\":\"/tmp\",\"mcpServers\":[],\"additionalDirectories\":[\"/other\"]}", "{\"cwd\":\"/tmp\",\"mcpServers\":[],\"systemPrompt\":\"injected\"}"] {
+        assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":$params}")).contains("-32602")
+        assert adapter.phase == .Ready
+    }
+}
+
+test "prompt blocks preserve order and link source" {
+    let adapter = opened()
+    match adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"read\"},{\"type\":\"resource_link\",\"name\":\"source\",\"title\":\"My file\",\"uri\":\"file:///tmp/project/a.txt\"}]}}") {
+        .Prompt { id, session_id, blocks } => {
+            assert id == .Number("3")
+            assert session_id == "s1"
+            assert blocks.len() == 2
+            match blocks[0] { .Text(text) => assert text == "read", _ => assert false }
+            match blocks[1] {
+                .ResourceLink { uri, name, source_json } => {
+                    assert uri == "file:///tmp/project/a.txt"
+                    assert name == "source"
+                    assert source_json.contains("My file")
+                },
+                _ => assert false
+            }
+        },
+        _ => assert false
+    }
+    assert adapter.phase == .Prompting
+}
+
+test "prompt rejects unknown sessions remote links and optional content" {
+    let adapter = opened()
+    assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"unknown\",\"prompt\":[]}}")).contains("Unknown session")
+    for block in ["{\"type\":\"image\"}", "{\"type\":\"resource_link\",\"name\":\"remote\",\"uri\":\"https://example.com/a\"}", "{\"type\":\"text\"}"] {
+        assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s1\",\"prompt\":[$block]}}")).contains("-32602")
+        assert adapter.phase == .Idle
+    }
+}
+
+test "prompt completion is exactly once" {
+    let adapter = opened()
+    start_prompt(mut adapter)
+    assert reply(start_prompt(mut adapter)).contains("idle")
+    assert adapter.complete_prompt("wrong", .EndTurn).is_none()
+    assert adapter.complete_prompt("s1", .EndTurn) == .Some("{\"jsonrpc\":\"2.0\",\"id\":\"turn-1\",\"result\":{\"stopReason\":\"end_turn\"}}")
+    assert adapter.complete_prompt("s1", .EndTurn).is_none()
+    assert adapter.phase == .Idle
+}
+
+test "cancellation notification forces cancelled completion" {
+    let adapter = opened()
+    start_prompt(mut adapter)
+    adapter.accept("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"unknown\"}}")
+    assert adapter.phase == .Prompting
+    match adapter.accept("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"s1\"}}") {
+        .Cancel { session_id } => assert session_id == "s1", _ => assert false
+    }
+    assert adapter.phase == .Cancelling
+    let .Some(json) = adapter.fail_prompt("s1", "interrupted") else { assert false; return }
+    assert json.contains("\"stopReason\":\"cancelled\"")
+    assert adapter.phase == .Idle
+}
+
+test "runtime failures and authentication are visible errors" {
+    let adapter = opened()
+    assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"authenticate\",\"params\":{\"methodId\":\"token\"}}")).contains("-32601")
+    start_prompt(mut adapter)
+    let .Some(json) = adapter.fail_prompt("s1", "Provider unavailable") else { assert false; return }
+    assert json.contains("-32603")
+    assert json.contains("Provider unavailable")
+    assert adapter.phase == .Idle
+}
+
+test "output text is escaped JSON" {
+    let json = encode_text_update("s\"1", "hello\n\"world\"")
+    let doc = std.json.Doc.parse(json)?
+    let .Some(params) = doc.root().get("params") else { assert false; return }
+    assert get_string(params, "sessionId") == .Some("s\"1")
+    let .Some(update) = params.get("update") else { assert false; return }
+    assert get_string(update, "sessionUpdate") == .Some("agent_message_chunk")
+    let .Some(content) = update.get("content") else { assert false; return }
+    assert get_string(content, "text") == .Some("hello\n\"world\"")
+}

@@ -1,0 +1,54 @@
+namespace dyot
+
+layer Sources(root: str): runtime.Source needs { std.os.Libc } {
+    fn read(file: str) -> str fails { runtime.Rejected } {
+        localfiles.read_source(root, file, runtime.MAX_SOURCE_BYTES) catch {
+            localfiles.Refused { message } => fail runtime.Rejected { message },
+            std.Malformed => fail runtime.Rejected { message: "file must contain valid UTF-8" },
+            std.os.Errno { .. } => fail runtime.Rejected { message: "cannot open selected source or test file" }
+        }
+    }
+}
+
+layer Outputs(scratch: str): runtime.Output needs { std.os.Libc } {
+    fn create(file: str, source: str) -> str fails { runtime.Rejected } {
+        localfiles.create_output(scratch, file, source, runtime.MAX_SOURCE_BYTES) catch {
+            localfiles.Refused { .. } | std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "could not confirm output" }
+        }
+    }
+}
+
+priv fn validate_paths(options: dyotcli.Options) needs { std.os.Libc } fails { runtime.Rejected } {
+    try {
+        localfiles.validate_root(options.root)?
+        if options.mode is .Verify | .Edit {
+            localfiles.validate_root(options.scratch)?
+            let source = std.os.physical_path(options.root)?.lower()
+            let scratch = std.os.physical_path(options.scratch)?.lower()
+            if scratch == source || scratch.starts_with("$source/") {
+                fail runtime.Rejected { message: "choose a scratch directory outside the source root" }
+            }
+            let mode = std.sys.stat_mode(std.os.lstat(options.scratch)?).to_u32()
+            if (mode & 63) != 0 { fail runtime.Rejected { message: "choose a private scratch directory with mode 0700" } }
+            if std.os.physical_path(options.compiler)? != options.compiler {
+                fail runtime.Rejected { message: "provide the physical path to the Blood compiler" }
+            }
+            let compiler_mode = std.sys.stat_mode(std.os.lstat(options.compiler)?).to_u32()
+            if (compiler_mode & 61440) != 32768 || (compiler_mode & 73) == 0 {
+                fail runtime.Rejected { message: "expected a Blood compiler executable" }
+            }
+            let output = std.path.join(options.scratch, options.output)
+            let exists = try {
+                let _ = std.os.lstat(output)?
+                true
+            } catch {
+                std.os.Errno { code } => if code == std.os.ENOENT { false } else { fail std.os.Errno { code } }
+            }
+            if exists { fail runtime.Rejected { message: "output already exists. Choose an unused filename" } }
+        }
+    } catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "check the physical root, scratch directory and compiler path" },
+        _ => ?
+    }
+}

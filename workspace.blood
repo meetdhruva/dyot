@@ -1,0 +1,16 @@
+Workspace {
+    toolchain: "0.0.26"
+    members: [
+        "pkg/domain"
+        "clients/acp"
+        "providers/local"
+        "host/local"
+        "host/checks"
+        "pkg/runtime"
+        "clients/stdio"
+        "clients/tui"
+        "clients/cli"
+        "tests/journeys"
+        "app/dyot"
+    ]
+}

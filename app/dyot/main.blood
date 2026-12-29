@@ -1,0 +1,107 @@
+namespace dyot
+
+priv fn read_reviewed() -> runtime.Proposal needs { std.sys.Stdio } fails { std.sys.IoError, runtime.Rejected } {
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in_max(mut bytes, 4096)? > 0 {
+        if bytes.len() > runtime.MAX_PROPOSAL_BYTES { fail runtime.Rejected { message: "proposal exceeds its byte limit" } }
+    }
+    let input = bytes.to_str() catch { std.Malformed => fail runtime.Rejected { message: "expected a UTF-8 proposal on stdin" } }
+    runtime.read_proposal(input)?
+}
+
+priv fn approve(options: dyotcli.Options, proposal: runtime.Proposal) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError, terminal.Refused }
+{
+    terminal.approve(terminal.Review {
+        file: std.path.join(options.root, options.file)
+        output: std.path.join(options.scratch, options.output)
+        tests: std.path.join(options.root, options.tests)
+        compiler: options.compiler.clone()
+        scratch: options.scratch.clone()
+        summary: proposal.summary.clone()
+        find: proposal.find.clone()
+        replacement: proposal.replacement.clone()
+        model: proposal.model.clone()
+        prompt_tokens: proposal.prompt_tokens
+        output_tokens: proposal.output_tokens
+    })?
+}
+
+priv fn print_result(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$text\n"))?
+}
+
+priv fn run(options: dyotcli.Options) -> u8
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot }
+{
+    if options.mode == .Help {
+        print_result(dyotcli.HELP)?
+        return 0
+    }
+    if options.mode == .Version {
+        print_result("dyot 0.1.0-dev")?
+        return 0
+    }
+    validate_paths(options)?
+    provide { Sources(options.root), Ollama(options.model, options.port) } {
+        if options.mode == .Acp {
+            provide { Editor(options.root, options.file) } {
+                acpstdio.serve_cancellable(options.root)?
+            }
+            return 0
+        }
+        let proposal = if options.mode == .Verify {
+            read_reviewed()?
+        } else {
+            let instruction = if options.prompt.is_empty() { terminal.ask_task()? } else { options.prompt.clone() }
+            runtime.suggest(options.file, instruction)?
+        }
+        if options.mode == .Run || (options.mode == .Edit && proposal.status == "explanation") {
+            print_result(std.json.encode(proposal))?
+            return 0
+        }
+        let approved = options.mode == .Verify || approve(options, proposal)?
+        if !approved {
+            print_result("{\"status\":\"declined\"}")?
+            return 3
+        }
+        let selection = runtime.Selection {
+            file: options.file.clone()
+            tests: options.tests.clone()
+            output: options.output.clone()
+        }
+        provide { Regression(options.compiler, options.scratch), Outputs(options.scratch) } {
+            let receipt = runtime.verify(selection, proposal, approved)?
+            receipt.output = std.path.join(options.scratch, receipt.output)
+            print_result(std.json.encode(receipt))?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let options = dyotcli.parse(args) catch {
+            dyotcli.Invalid { message } => {
+                std.sys.Stdio.eprintln("dyot: $message")
+                return 2
+            }
+        }
+        run(options) catch {
+            runtime.Rejected { message } | terminal.Refused { message } => {
+                std.sys.Stdio.eprintln("dyot: $message")
+                1
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("dyot: I/O failed. Inspect any requested output before retrying.")
+                1
+            },
+            acpstdio.InvalidRoot { .. } => {
+                std.sys.Stdio.eprintln("dyot: invalid ACP root")
+                2
+            }
+        }
+    }
+}

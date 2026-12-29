@@ -1,0 +1,45 @@
+namespace acp
+
+@derive(Eq, Show)
+pub enum Id { Number(str), Text(str) }
+
+pub fn Id.encode(id: Id) -> str {
+    match id { .Number(n) => n.clone(), .Text(s) => std.json.encode(s) }
+}
+
+pub fn read_id(node: std.json.DocNode) -> Option<Id> {
+    if node.as_str() is .Some(s) { return .Some(.Text(s)) }
+    if node.is_number() {
+        let raw = node.encode()
+        if !raw.contains(".") && !raw.contains("e") && !raw.contains("E") { return .Some(.Number(raw)) }
+    }
+    .None
+}
+
+pub fn encode_error(id: Option<Id>, code: i64, message: str) -> str {
+    let wire_id = match id { .Some(value) => value.encode(), .None => "null" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$wire_id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+pub fn encode_result(id: Id, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$result_json}"
+}
+
+pub fn encode_text_update(session_id: str, text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}}}"
+}
+
+pub fn get_string(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(value) = node.get(key) else { return .None }
+    value.as_str()
+}
+
+pub fn has_nonempty_array(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return false }
+    !value.is_array() || value.len() != 0
+}
+
+pub fn has_value(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return false }
+    !value.is_null()
+}

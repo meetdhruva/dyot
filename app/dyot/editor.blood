@@ -1,0 +1,33 @@
+namespace dyot
+
+priv fn prompt_text(blocks: Vec<acp.Block>, root: str, file: str) -> str fails { acpstdio.PromptError } {
+    let instruction = ""
+    for block in blocks {
+        match block {
+            .Text(text) => {
+                if !instruction.is_empty() { instruction.push("\n") }
+                instruction.push(text)
+            },
+            .ResourceLink { uri, .. } => {
+                if uri != "file://$root/$file" {
+                    fail acpstdio.PromptError { message: "resource must match the selected file" }
+                }
+            }
+        }
+        if instruction.len() > 4096 { fail acpstdio.PromptError { message: "limit the task to 4096 bytes" } }
+    }
+    if instruction.trim().is_empty() { fail acpstdio.PromptError { message: "provide a text task" } }
+    instruction
+}
+
+layer Editor(root: str, file: str): acpstdio.Prompt needs { runtime.Source, runtime.Model } {
+    fn run(blocks: Vec<acp.Block>) -> str fails { acpstdio.PromptError } {
+        let instruction = prompt_text(blocks, root, file)?
+        let proposal = runtime.suggest(file, instruction) catch {
+            runtime.Rejected { message } => fail acpstdio.PromptError { message }
+        }
+        let json = std.json.encode(proposal).replace("`", "\\u0060")
+        let heading = if proposal.status == "proposed" { "Proposed edit. Review the JSON before using dyot verify." } else { "Explanation only." }
+        "$heading No files changed.\n\n```json\n$json\n```"
+    }
+}

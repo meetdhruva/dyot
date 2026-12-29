@@ -1,0 +1,77 @@
+namespace dyot
+
+priv fn confirm_stage(stage: localfiles.Candidate, experiment: runtime.Experiment)
+    needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno, std.Malformed, runtime.Rejected }
+{
+    let _ = localfiles.verify_candidate(stage, runtime.MAX_SOURCE_BYTES)?
+    let tests = localfiles.read_source(stage.directory, experiment.selection.tests, runtime.MAX_SOURCE_BYTES)?
+    if tests != experiment.suite { fail runtime.Rejected { message: "regression suite changed in scratch" } }
+}
+
+priv fn prepare_stage(scratch: str, experiment: runtime.Experiment, source: str) -> localfiles.Candidate
+    needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno, std.Malformed }
+{
+    let stage = localfiles.stage_source(scratch, experiment.selection.file, source, runtime.MAX_SOURCE_BYTES)?
+    let _ = localfiles.create_output(stage.directory, experiment.selection.tests, experiment.suite, runtime.MAX_SOURCE_BYTES)?
+    move stage
+}
+
+@derive(Copy)
+priv enum TrialVersion { Original, Candidate }
+
+priv fn explain_trial(version: TrialVersion, directory: str, error: bloodchecks.CheckError) -> str {
+    let subject = match version { .Original => "original", .Candidate => "candidate" }
+    let parts = directory.split("/")
+    let stage = parts[parts.len() - 1]
+    let reason = match error {
+        .InvalidReport => "Check that the source and suite compile with Blood 0.0.26.",
+        .NoTests => "Add named tests to the regression suite.",
+        .SpawnFailed => "Check the compiler path and execute permission.",
+        .TimedOut => "The test process exceeded the time limit.",
+        .OutputLimit => "The test report exceeded 1 MiB.",
+        .IncompleteRun => "Run every selected test to completion without cache reuse.",
+        .SuiteMismatch | .DuplicateTest => "Check the suite path and test names.",
+        .InvalidInput | .UnexpectedStatus => "Check the compiler and suite arguments."
+    }
+    "Cannot verify the $subject in --scratch/$stage. $reason ($error)"
+}
+
+priv fn trial(compiler: str, stage: localfiles.Candidate, tests: str, version: TrialVersion) -> bloodchecks.Trial
+    needs { std.sys.Process } fails { runtime.Rejected }
+{
+    try {
+        bloodchecks.run_trial(compiler, stage.directory, tests)?
+    } catch {
+        std.sys.IoError { .. } => fail runtime.Rejected { message: "could not run the Blood VM" },
+        error => fail runtime.Rejected { message: explain_trial(version, stage.directory, error) }
+    }
+}
+
+layer Regression(compiler: str, scratch: str): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
+    fn compare(experiment: runtime.Experiment) -> runtime.Evidence fails { runtime.Rejected } {
+        try {
+            let original = prepare_stage(scratch, experiment, experiment.baseline)?
+            let before = trial(compiler, original, experiment.selection.tests, .Original)?
+            confirm_stage(original, experiment)?
+            if before.failed == 0 { fail runtime.Rejected { message: "the original suite already passes" } }
+            let changed = prepare_stage(scratch, experiment, experiment.candidate)?
+            let after = trial(compiler, changed, experiment.selection.tests, .Candidate)?
+            confirm_stage(changed, experiment)?
+            confirm_stage(original, experiment)?
+            if !bloodchecks.proves_repair(before, after) {
+                fail runtime.Rejected { message: "the candidate did not pass the same failing suite" }
+            }
+            runtime.Evidence {
+                baseline_directory: original.directory.clone()
+                candidate_directory: changed.directory.clone()
+                tests: after.names.clone()
+                failed_before: before.failed
+                passed_after: after.passed
+            }
+        } catch {
+            localfiles.Refused { message } => fail runtime.Rejected { message },
+            std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "could not stage and confirm local test inputs" },
+            _ => ?
+        }
+    }
+}

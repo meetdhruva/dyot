@@ -1,0 +1,113 @@
+namespace terminal
+
+@derive(std.Show)
+pub struct Refused {
+    message: str
+}
+
+pub struct Review {
+    file: str
+    output: str
+    summary: str
+    find: str
+    replacement: str
+    tests: str = ""
+    compiler: str = ""
+    scratch: str = ""
+    model: str
+    prompt_tokens: u64
+    output_tokens: u64
+}
+
+priv struct Line {
+    text: str
+    ended: bool
+}
+
+priv fn read_line() -> Line needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let next = std.bytes.Bytes.new()
+        let count = std.sys.Stdio.read_in_max(mut next, 1)?
+        if count == 0 { return Line { text: "", ended: false } }
+        let byte = next.view_of()[0]
+        if byte == 10 {
+            let raw = try { bytes.to_str()? } catch {
+                std.Malformed { .. } => fail Refused { message: "input is not valid UTF8" }
+            }
+            let text = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw }
+            return Line { text, ended: true }
+        }
+        if bytes.len() == 4096 { fail Refused { message: "input line exceeds 4096 bytes" } }
+        bytes.push_byte(byte)
+    }
+}
+
+priv fn safe_text(text: str) -> str {
+    let result = ""
+    let digits = "0123456789ABCDEF"
+    for byte in std.bytes.of_str(text) {
+        if byte == 10 { result.push("\\n") }
+        else if byte == 13 { result.push("\\r") }
+        else if byte == 9 { result.push("\\t") }
+        else if byte == 92 { result.push("\\\\") }
+        else if byte == 34 { result.push("\\\"") }
+        else if byte >= 32 && byte <= 126 {
+            let value = [byte]
+            let part: Option<str> = try std.text.from_utf8_slice(value)
+            result.push(part.unwrap_or("?"))
+        } else {
+            let high = (byte / 16).to_u64()
+            let low = (byte % 16).to_u64()
+            result.push("\\x")
+            result.push(digits[high..high + 1])
+            result.push(digits[low..low + 1])
+        }
+    }
+    result
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str("${text}\n"))?
+}
+
+pub fn ask_task() -> str needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    print_line("Describe the task on one line (up to 4096 bytes).")?
+    let line = read_line()?
+    if !line.ended || line.text.trim().is_empty() {
+        fail Refused { message: "a nonempty task line is required" }
+    }
+    for scalar in line.text.chars() {
+        if scalar < 32 || scalar == 127 || (scalar >= 8234 && scalar <= 8238) || (scalar >= 8294 && scalar <= 8297) {
+            fail Refused { message: "task contains terminal controls or directional overrides" }
+        }
+    }
+    line.text
+}
+
+pub fn approve(review: Review) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let total = 0u64
+    for length in [review.file.len(), review.output.len(), review.tests.len(), review.compiler.len(), review.scratch.len(), review.summary.len(), review.find.len(), review.replacement.len(), review.model.len()] {
+        if length > 65536 { fail Refused { message: "review field exceeds 65536 bytes" } }
+        total += length
+    }
+    if total > 131072 { fail Refused { message: "review exceeds 131072 bytes" } }
+    print_line("Dyot  /  Review change")?
+    print_line("Source    ${safe_text(review.file)}")?
+    print_line("Output    ${safe_text(review.output)}")?
+    print_line("\n${safe_text(review.summary)}")?
+    print_line("Tests     ${safe_text(review.tests)}")?
+    print_line("Compiler  ${safe_text(review.compiler)}")?
+    print_line("Scratch   ${safe_text(review.scratch)}")?
+    print_line("Model     ${safe_text(review.model)}")?
+    print_line("          ${review.prompt_tokens} prompt tokens, ${review.output_tokens} output tokens")?
+    print_line("")?
+    print_line("- \"${safe_text(review.find)}\"")?
+    print_line("+ \"${safe_text(review.replacement)}\"")?
+    print_line("\nRun both versions with the Blood VM in separate scratch directories.")?
+    print_line("Only run trusted code. The VM provides no process sandbox.")?
+    print_line("Create the output only if a failing suite passes. Never overwrite a file.")?
+    print_line("Type yes to continue. Enter declines.")?
+    let line = read_line()?
+    line.ended && line.text == "yes"
+}

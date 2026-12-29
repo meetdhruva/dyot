@@ -1,0 +1,125 @@
+namespace domain
+
+priv fn observation_from_digit(digit: u64) -> ObservationState {
+    match digit { 0 => .Support, 1 => .Contrary, 2 => .Stale, _ => .Missing }
+}
+
+priv fn evidence_oracle(counts: [u64]) -> EvidenceState {
+    if counts[0] > 0 && counts[1] > 0 { return .Conflicting }
+    if counts[1] > 0 { return .Contradicted }
+    if counts[0] > 0 && counts[2] + counts[3] == 0 { return .Supported }
+    if counts[2] > 0 { return .Stale }
+    .Unknown
+}
+
+test "evidence precedence matches counted oracle for all sequences through six observations" {
+    let limit: u64 = 1
+    for length in 0..=6 {
+        for code in 0..limit {
+            let remaining = code
+            let observations = Vec.new<ObservationState>()
+            let counts = Vec.filled<u64>(4, 0)
+            for index in 0..length {
+                let digit = remaining % 4
+                remaining = remaining / 4
+                counts[digit] = counts[digit] + 1
+                observations.push(observation_from_digit(digit))
+            }
+            assert assess_criterion(observations) == evidence_oracle(counts)
+        }
+        limit = limit * 4
+    }
+}
+
+priv fn evidence_from_digit(digit: u64) -> EvidenceState {
+    match digit { 0 => .Conflicting, 1 => .Contradicted, 2 => .Supported, 3 => .Stale, _ => .Unknown }
+}
+
+test "verdict matches independent counts for all sequences through four criteria" {
+    let limit: u64 = 1
+    for length in 0..=4 {
+        for code in 0..limit {
+            let remaining = code
+            let criteria = Vec.new<EvidenceState>()
+            let blocked: u64 = 0
+            let supported: u64 = 0
+            for index in 0..length {
+                let digit = remaining % 5
+                remaining = remaining / 5
+                if digit < 2 { blocked = blocked + 1 }
+                if digit == 2 { supported = supported + 1 }
+                criteria.push(evidence_from_digit(digit))
+            }
+            for flag in 0..2 {
+                let clear = flag == 1
+                let expected: Verdict = if blocked > 0 { .Blocked } else if clear && length > 0 && supported == length { .ReadyForReview } else { .InsufficientEvidence }
+                assert assess_verdict(criteria, clear) == expected
+            }
+        }
+        limit = limit * 5
+    }
+}
+
+priv fn proposal() -> ProposedChange {
+    ProposedChange { revision: Revision { value: 7 }, target: "title.txt", baseline: "before", replacement: "after" }
+}
+
+priv fn validated() -> ValidatedChange fails { Rejection } {
+    validate_change(proposal(), Revision { value: 7 }, "before")?
+}
+
+test "validation rejects stale revision baseline and empty target" {
+    assert validate_change(proposal(), Revision { value: 8 }, "before").is_err()
+    assert validate_change(proposal(), Revision { value: 7 }, "changed").is_err()
+    let empty = ProposedChange { revision: Revision { value: 7 }, target: "", baseline: "before", replacement: "after" }
+    assert validate_change(move empty, Revision { value: 7 }, "before").is_err()
+}
+
+test "dispatch checks stop revision and baseline and preserves exact proposal" {
+    for flags in 0..8 {
+        let stopped = flags % 2 == 1
+        let revision = Revision { value: if flags / 2 % 2 == 1 { 8 } else { 7 } }
+        let baseline = if flags / 4 == 1 { "changed" } else { "before" }
+        let .Ok(authorized) = authorize_change(validated()?, true) else {
+            assert false
+            return
+        }
+        match prepare_dispatch(move authorized, revision, baseline, stopped) {
+            .Err(reason) => {
+                let expected: Rejection = if stopped { .Stopped } else if revision.value != 7 { .StaleRevision } else { .StaleBaseline }
+                assert reason == expected
+                assert flags != 0
+            },
+            .Ok(dispatch) => {
+                assert flags == 0
+                assert dispatch.target() == "title.txt"
+                assert dispatch.baseline() == "before"
+                assert dispatch.replacement() == "after"
+                assert dispatch.revision() == Revision { value: 7 }
+                assert finish_dispatch(move dispatch, .Applied) == .Confirmed
+            }
+        }
+    }
+}
+
+test "refusal has no authorization and lost confirmation remains unresolved" {
+    match authorize_change(validated()?, false) {
+        .Err(reason) => assert reason == .Refused,
+        .Ok(authorization) => {
+            match prepare_dispatch(move authorization, Revision { value: 7 }, "before", true) {
+                .Err(_) => {},
+                .Ok(dispatch) => { assert finish_dispatch(move dispatch, .Lost) == .Unresolved }
+            }
+            assert false
+        }
+    }
+    let .Ok(authorization) = authorize_change(validated()?, true) else {
+        assert false
+        return
+    }
+    let .Ok(dispatch) = prepare_dispatch(move authorization, Revision { value: 7 }, "before", false) else {
+        assert false
+        return
+    }
+    assert finish_dispatch(move dispatch, .Lost) == .Unresolved
+}

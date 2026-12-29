@@ -1,0 +1,126 @@
+namespace runtime
+
+pub shareable service Source {
+    fn read(file: str) -> str fails { Rejected }
+}
+
+pub shareable service Model {
+    fn complete(request: str) -> Completion fails { Rejected }
+}
+
+pub struct Selection {
+    file: str
+    tests: str
+    output: str
+}
+
+pub struct Experiment {
+    selection: Selection
+    baseline: str
+    candidate: str
+    suite: str
+}
+
+@derive(std.Json)
+pub struct Evidence {
+    baseline_directory: str
+    candidate_directory: str
+    tests: Vec<str>
+    failed_before: u64
+    passed_after: u64
+}
+
+pub service Verifier {
+    fn compare(experiment: Experiment) -> Evidence fails { Rejected }
+}
+
+pub service Output {
+    fn create(file: str, source: str) -> str fails { Rejected }
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    status: str
+    file: str
+    output: str
+    suite: str
+    evidence: Evidence
+}
+
+pub fn suggest(file: str, instruction: str) -> Proposal needs { Source, Model } fails { Rejected } {
+    let task = Task { instruction: instruction.clone(), file: file.clone(), source: Source.read(file)? }
+    let request = encode_task(task)?
+    let reply = Model.complete(request)?
+    let proposal = propose(task, reply)?
+    if Source.read(file)? != task.source { reject("source changed while the model was running")? }
+    move proposal
+}
+
+priv fn assess_tests(evidence: Evidence) -> domain.EvidenceState fails { Rejected } {
+    let count = evidence.tests.len()
+    if evidence.baseline_directory.is_empty() || evidence.candidate_directory.is_empty() || evidence.candidate_directory == evidence.baseline_directory {
+        reject("separate trial directories required")?
+    }
+    let baseline: domain.ObservationState = if evidence.failed_before > 0 && evidence.failed_before <= count { .Support } else { .Missing }
+    let candidate: domain.ObservationState = if count == 0 { .Missing } else if evidence.passed_after == count { .Support } else { .Contrary }
+    domain.assess_criterion([baseline, candidate])
+}
+
+priv fn create_verified(move dispatch: domain.PossibleDispatch) needs { Output } fails { Rejected } {
+    let confirmed = try {
+        Output.create(dispatch.target().to_owned(), dispatch.replacement().to_owned())? == dispatch.replacement()
+    } catch { Rejected { .. } => false }
+    let disposition = domain.finish_dispatch(move dispatch, if confirmed { .Applied } else { .Lost })
+    if disposition != .Confirmed { reject("output creation unconfirmed. Inspect the target before retrying")? }
+}
+
+pub fn verify(selection: Selection, proposal: Proposal, approved: bool) -> Receipt
+    needs { Source, Verifier, Output } fails { Rejected }
+{
+    if !approved { reject("verification declined")? }
+    if proposal.file != selection.file || selection.file == selection.tests || selection.output == selection.tests || selection.file == selection.output {
+        reject("select the proposed file, a separate suite and a new output")?
+    }
+    let candidate = apply_edit(proposal)?
+    let revision = domain.Revision { value: 1 }
+    let change = domain.ProposedChange {
+        revision
+        target: selection.output.clone()
+        baseline: proposal.baseline.clone()
+        replacement: candidate.clone()
+    }
+    let baseline = Source.read(selection.file)?
+    let .Ok(validated) = domain.validate_change(move change, revision, baseline) else {
+        fail Rejected { message: "proposal does not match the current source" }
+    }
+    let suite = Source.read(selection.tests)?
+    let experiment = Experiment {
+        selection: selection.clone()
+        baseline: baseline.clone()
+        candidate: move candidate
+        suite: suite.clone()
+    }
+    let evidence = Verifier.compare(experiment)?
+    let tests = assess_tests(evidence)?
+    match domain.assess_verdict([tests], true) {
+        .Blocked => reject("candidate did not pass every regression test")?,
+        .InsufficientEvidence => reject("no failing baseline to repair")?,
+        .ReadyForReview => ()
+    }
+    if Source.read(selection.tests)? != suite { reject("regression suite changed during verification")? }
+    let live = Source.read(selection.file)?
+    let .Ok(authorization) = domain.authorize_change(move validated, approved) else {
+        fail Rejected { message: "output declined" }
+    }
+    let .Ok(dispatch) = domain.prepare_dispatch(move authorization, revision, live, false) else {
+        fail Rejected { message: "source changed during verification" }
+    }
+    create_verified(move dispatch)?
+    Receipt {
+        status: "ready_for_review"
+        file: selection.file.clone()
+        output: selection.output.clone()
+        suite: selection.tests.clone()
+        evidence: move evidence
+    }
+}

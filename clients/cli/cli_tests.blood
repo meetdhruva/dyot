@@ -1,0 +1,103 @@
+namespace dyotcli
+
+priv fn run_args() -> Vec<str> { ["run", "--root", "/work/demo", "--file", "rules.blood", "--model", "qwen2.5-coder:7b", "--prompt", "Fix threshold"] }
+priv fn verify_args() -> Vec<str> { ["verify", "--root", "/work/demo", "--file", "rules.blood", "--tests", "rules_tests.blood", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--output", "reviewed.blood"] }
+
+test "help version run and acp expose explicit options" {
+    assert parse([])?.mode == .Help
+    assert parse(["--help"])?.mode == .Help
+    assert parse(["--version"])?.mode == .Version
+    assert HELP.contains("0.0.26") && HELP.contains("not sandboxed") && HELP.contains("Example")
+    let options = parse(run_args())?
+    assert options.mode == .Run
+    assert options.root == "/work/demo" && options.file == "rules.blood"
+    assert options.model == "qwen2.5-coder:7b" && options.port == 11434
+    assert options.prompt == "Fix threshold"
+    let flag_prompt = run_args()
+    flag_prompt[8] = "--help"
+    assert parse(flag_prompt)?.prompt == "--help"
+    assert options.tests.is_empty() && options.compiler.is_empty() && options.output.is_empty()
+    let acp = parse(["acp", "--root", "/work/demo", "--file", "rules.blood", "--model", "model:7b", "--port", "65535"])?
+    assert acp.mode == .Acp && acp.port == 65535 && acp.prompt.is_empty()
+}
+
+test "verify and edit require verification inputs and edit can ask for its task" {
+    let verify = parse(verify_args())?
+    assert verify.mode == .Verify && verify.tests == "rules_tests.blood"
+    assert verify.compiler == "/tools/blood" && verify.scratch == "/work/scratch" && verify.output == "reviewed.blood"
+    let args = verify_args()
+    args[0] = "edit"
+    args.push("--model")
+    args.push("local:7b")
+    let edit = parse(args)?
+    assert edit.mode == .Edit && edit.prompt.is_empty()
+    args.push("--prompt")
+    args.push("Fix threshold")
+    assert parse(args)?.prompt == "Fix threshold"
+}
+
+test "missing duplicate unknown and command specific flags are rejected" {
+    let cases: Vec<Vec<str>> = [["--help", "extra"], ["unknown"], ["run"], ["acp", "--prompt", "task"], ["verify", "--model", "local"], ["run", "--unknown", "value"], ["run", "--root"], ["run", "--root", "--file", "rules.blood"]]
+    for args in cases {
+        assert (try parse(args)).is_err()
+    }
+    let args = run_args()
+    args.push("--root")
+    args.push("/elsewhere")
+    assert (try parse(args)).is_err()
+    for index in [1u64, 3u64, 5u64, 7u64] {
+        let incomplete = Vec.new<str>()
+        let full = run_args()
+        for offset in 0..full.len() {
+            if offset != index && offset != index + 1 { incomplete.push(full[offset].clone()) }
+        }
+        assert (try parse(incomplete)).is_err()
+    }
+}
+
+test "sources tests and output use distinct portable filenames" {
+    for name in [".hidden.blood", "../rules.blood", "a/rules.blood", "a\\rules.blood", "package.blood", "WORKSPACE.blood", "x_tests.blood", "tests.blood", "CON.blood", "com1.extra.blood", "name .blood", "é.blood", "a..blood", "a.BLOOD", "a\n.blood"] {
+        let args = run_args()
+        args[4] = name.clone()
+        assert (try parse(args)).is_err()
+    }
+    for name in ["rules.blood", "../rules_tests.blood", "package.blood", "_tests.blood"] {
+        let args = verify_args()
+        args[6] = name.clone()
+        assert (try parse(args)).is_err()
+    }
+    for name in ["rules.blood", "RULES.blood", "rules_tests.blood", "package.blood", "../out.blood"] {
+        let args = verify_args()
+        args[12] = name.clone()
+        assert (try parse(args)).is_err()
+    }
+    assert is_filename("a-b_2.blood", false)
+    assert is_filename("CON_tests.blood", true)
+}
+
+test "paths models prompt bounds and ports reject aliases and remote routes" {
+    for root in ["relative", "~/repo", "/a/../b", "/a/./b", "/a//b", "/a/", "/a\nb", "/a\\b", "/a\u{85}b"] {
+        let args = run_args()
+        args[2] = root.clone()
+        assert (try parse(args)).is_err()
+    }
+    for model in ["local/model:7b", "model:cloud", "model-CLOUD", "https://host/model", "../model", "a:b:c", "a//b", "a/", "a:", "a b", "a\nb", "-model"] {
+        let args = run_args()
+        args[6] = model.clone()
+        assert (try parse(args)).is_err()
+    }
+    for port in ["0", "65536", "-1", "+1", "1.5", "18446744073709551616"] {
+        let args = run_args()
+        args.push("--port")
+        args.push(port.clone())
+        assert (try parse(args)).is_err()
+    }
+    let prompt = ""
+    for index in 0..4096 { prompt.push("a") }
+    let args = run_args()
+    args[8] = prompt.clone()
+    assert parse(args)?.prompt.len() == 4096
+    prompt.push("a")
+    args[8] = move prompt
+    assert (try parse(args)).is_err()
+}

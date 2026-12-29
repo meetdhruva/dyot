@@ -1,0 +1,146 @@
+namespace dyotcli
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Help, Version, Run, Verify, Edit, Acp }
+
+pub struct Invalid { message: str }
+
+pub struct Options {
+    mode: Mode,
+    root: str,
+    file: str,
+    model: str,
+    port: u16,
+    prompt: str,
+    tests: str,
+    compiler: str,
+    scratch: str,
+    output: str
+}
+
+pub const HELP: str = "Dyot   /   Local Blood repairs   /   Development build\n\nStart with a proposal\n  dyot run --root DIR --file FILE.blood --model NAME --prompt TEXT\n\nReview and test a proposal\n  dyot verify --root DIR --file FILE.blood --tests FILE_tests.blood\n              --compiler PATH --scratch DIR --output NEW.blood\n\nWork in the terminal\n  dyot edit --root DIR --file FILE.blood --model NAME [--prompt TEXT]\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood\n\nStart an ACP stdio session\n  dyot acp --root DIR --file FILE.blood --model NAME\n\nrun prints one JSON proposal or explanation. The proposal includes the\noriginal source. Keep it private. Inspect the exact edit before approval.\nverify reads reviewed JSON from stdin. This command authorizes testing\nand creating the output in --scratch. edit asks for approval in the terminal.\nAn omitted --prompt in edit opens a task prompt.\n\nBoth commands run a separate, trusted regression suite on the original\nand the change. A failing suite must pass before the output is created.\nExisting files remain unchanged. Scratch copies are retained.\nUse trusted inputs and Blood 0.0.26. Code is not sandboxed.\n\nacp offers one proposal-only session with an empty MCP server list.\nModel commands contact a trusted local Ollama server on port 11434.\nUse --port N to select another loopback port. Model names use name:tag.\nUse absolute physical paths for directories and the compiler. Read inputs\nunder --root. Use --scratch with mode 0700 outside --root for both trials and\nthe new file. Filenames must be distinct, simple ASCII names.\nSource limit 16384 bytes. Task limit 4096 bytes. See also --version.\n\nExample\n  dyot run --root /work/demo --file rules.blood --model qwen3.5:4b --prompt 'Fix the due date boundary'\n"
+
+priv fn has_controls(value: str) -> bool {
+    for character in value.chars() {
+        if character < 32 || (character >= 127 && character <= 159) { return true }
+    }
+    false
+}
+
+priv fn is_absolute(value: str) -> bool {
+    if !value.starts_with("/") || has_controls(value) || value.contains("//") || value.contains("\\") || value.contains("~") { return false }
+    if value.len() > 1 && value.ends_with("/") { return false }
+    for segment in value.split("/") {
+        if segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn is_filename(value: str, regression: bool) -> bool {
+    if value.len() > 255 || !value.ends_with(".blood") || value.len() <= 6 { return false }
+    if !std.text.is_ascii_alnum(value.byte(0)) { return false }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_alnum(byte) && byte != 95 && byte != 45 && byte != 46 { return false }
+    }
+    let lower = std.text.ascii_lower_str(value)
+    if lower == "package.blood" || lower == "workspace.blood" { return false }
+    let stem = lower[0..lower.len() - 6].clone()
+    if stem.ends_with(".") { return false }
+    let parts = stem.split(".")
+    let first = parts[0]
+    if first == "con" || first == "prn" || first == "aux" || first == "nul" { return false }
+    if first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && first.byte(3) >= 49 && first.byte(3) <= 57 { return false }
+    if regression { lower.ends_with("_tests.blood") } else { !lower.ends_with("_tests.blood") && lower != "tests.blood" }
+}
+
+priv fn is_model(value: str) -> bool {
+    if value.is_empty() || value.len() > 255 || !std.text.is_ascii_alnum(value.byte(0)) { return false }
+    let lower = std.text.ascii_lower_str(value)
+    if lower.contains("cloud") || lower.contains("..") { return false }
+    let colons: u64 = 0
+    for byte in std.bytes.of_str(value) {
+        if byte == 58 { colons = colons + 1 }
+        if !std.text.is_ascii_alnum(byte) && byte != 95 && byte != 45 && byte != 46 && byte != 58 { return false }
+    }
+    if colons > 1 || value.ends_with(":") { return false }
+    for part in value.split(":") {
+        if part.is_empty() || !std.text.is_ascii_alnum(part.byte(0)) { return false }
+    }
+    true
+}
+
+priv fn allows(mode: Mode, flag: str) -> bool {
+    match flag {
+        "--root" | "--file" => true,
+        "--model" | "--port" => mode is .Run | .Edit | .Acp,
+        "--prompt" => mode is .Run | .Edit,
+        "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .Edit,
+        _ => false
+    }
+}
+
+pub fn parse(args: [str]) -> Options fails { Invalid } {
+    let options = Options { mode: .Help, root: "", file: "", model: "", port: 11434, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
+    if args.is_empty() { return move options }
+    options.mode = match args[0] {
+        "--help" => .Help,
+        "--version" => .Version,
+        "run" => .Run,
+        "verify" => .Verify,
+        "edit" => .Edit,
+        "acp" => .Acp,
+        _ => { fail Invalid { message: "Unknown command. Use --help." } }
+    }
+    if options.mode is .Help | .Version {
+        if args.len() != 1 { fail Invalid { message: "--help and --version accept no arguments." } }
+        return move options
+    }
+    let seen = Vec.new<str>()
+    let index: u64 = 1
+    while index < args.len() {
+        let flag = args[index]
+        if !allows(options.mode, flag) { fail Invalid { message: "Unexpected flag. Use --help." } }
+        if seen.contains(flag) { fail Invalid { message: "Flag '$flag' may appear only once." } }
+        if index + 1 == args.len() { fail Invalid { message: "Flag '$flag' requires a value." } }
+        let value = args[index + 1]
+        if value.is_empty() || has_controls(value) { fail Invalid { message: "Flag '$flag' requires a nonempty value without control characters." } }
+        match flag {
+            "--root" => options.root = value.clone(),
+            "--file" => options.file = value.clone(),
+            "--model" => options.model = value.clone(),
+            "--port" => {
+                for byte in std.bytes.of_str(value) {
+                    if !std.text.is_ascii_digit(byte) { fail Invalid { message: "--port must be an integer from 1 through 65535." } }
+                }
+                let port = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail Invalid { message: "--port must be an integer from 1 through 65535." } } }
+                if port == 0 || port > 65535 { fail Invalid { message: "--port must be an integer from 1 through 65535." } }
+                options.port = port.to_u16()
+            },
+            "--prompt" => options.prompt = value.clone(),
+            "--tests" => options.tests = value.clone(),
+            "--compiler" => options.compiler = value.clone(),
+            "--scratch" => options.scratch = value.clone(),
+            "--output" => options.output = value.clone(),
+            _ => {}
+        }
+        seen.push(flag.clone())
+        index = index + 2
+    }
+    for flag in ["--root", "--file", "--model", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
+        let required = allows(options.mode, flag) && !(flag == "--prompt" && options.mode == .Edit)
+        if required && !seen.contains(flag) { fail Invalid { message: "Missing required flag '$flag'." } }
+    }
+    if !is_absolute(options.root) { fail Invalid { message: "--root must be an absolute physical directory without aliases or control characters." } }
+    if !is_filename(options.file, false) { fail Invalid { message: "--file must be a portable source filename ending in .blood, excluding hidden, reserved and test filenames." } }
+    if options.mode is .Run | .Edit | .Acp {
+        if !is_model(options.model) { fail Invalid { message: "--model must be a safe local Ollama model name. Cloud models are refused." } }
+    }
+    if options.prompt.len() > 4096 { fail Invalid { message: "--prompt must contain at most 4096 bytes." } }
+    if options.mode is .Verify | .Edit {
+        if !is_absolute(options.compiler) || options.compiler == "/" || !is_absolute(options.scratch) { fail Invalid { message: "--compiler and --scratch must be absolute physical paths without aliases or control characters." } }
+        if !is_filename(options.tests, true) { fail Invalid { message: "--tests must be a portable regression filename ending in _tests.blood." } }
+        if !is_filename(options.output, false) { fail Invalid { message: "--output must be a portable source filename ending in .blood, excluding hidden, reserved and test filenames." } }
+        if std.text.eq_ignore_ascii_case(options.file, options.tests) || std.text.eq_ignore_ascii_case(options.file, options.output) || std.text.eq_ignore_ascii_case(options.tests, options.output) { fail Invalid { message: "--file, --tests and --output must name distinct files." } }
+    }
+    move options
+}

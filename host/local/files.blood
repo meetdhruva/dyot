@@ -1,0 +1,183 @@
+namespace localfiles
+
+@derive(std.Show)
+pub struct Refused {
+    message: str
+}
+
+pub struct Candidate {
+    directory: str
+    relative_path: str
+    source: str
+}
+
+priv fn refuse(message: str) fails { Refused } {
+    fail Refused { message: message.clone() }
+}
+
+priv fn validate_parts(path: str, absolute: bool) -> Vec<str> fails { Refused } {
+    if path.is_empty() || path.len() > 4096 || path.contains("\\") || path.contains("\u{0}") {
+        refuse("path is empty, oversized or ambiguous")?
+    }
+    if path.starts_with("/") != absolute { refuse("path has the wrong root kind")? }
+    let parts = path.split("/")
+    let clean: Vec<str> = []
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if absolute && i == 0 { continue }
+        if part.is_empty() || part == "." || part == ".." || part.contains(":") {
+            refuse("path contains an ambiguous component")?
+        }
+        clean.push(part.clone())
+    }
+    clean
+}
+
+priv fn source_parts(path: str) -> Vec<str> fails { Refused } {
+    let parts = validate_parts(path, false)?
+    if !path.ends_with(".blood") || parts[parts.len() - 1].starts_with(".") || parts[parts.len() - 1] == "package.blood" || parts[parts.len() - 1] == "workspace.blood" {
+        refuse("target must name a Blood source file")?
+    }
+    parts
+}
+
+priv fn walk(move dir: std.os.DirFd, parts: Vec<str>, at: u64, end: u64) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if at == end { return move dir }
+    let next = try { dir.open_dir_at_nofollow(parts[at])? } catch {
+        std.os.Errno { code } => {
+            std.os.DirFd.close_quiet(move dir)
+            fail std.os.Errno { code }
+        }
+    }
+    std.os.DirFd.close_quiet(move dir)
+    walk(move next, parts, at + 1, end)?
+}
+
+priv fn open_root(root: str) -> std.os.DirFd needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    if std.os.windows() { refuse("this adapter requires POSIX directory descriptors")? }
+    let parts = validate_parts(root, true)?
+    let dir = std.os.DirFd.open_dir_nofollow("/")?
+    walk(move dir, parts, 0, parts.len())?
+}
+
+pub fn validate_root(root: str) needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let dir = open_root(root)?
+    std.os.DirFd.close_quiet(move dir)
+}
+
+priv fn validate_source(source: str, max_bytes: u64) fails { Refused } {
+    if max_bytes == 0 || max_bytes > 1048576 || source.len() > max_bytes {
+        refuse("source exceeds the bounded byte limit")?
+    }
+    for byte in std.bytes.of_str(source) {
+        if byte < 32 && byte != 9 && byte != 10 && byte != 13 {
+            refuse("source contains binary control bytes")?
+        }
+        if byte == 127 { refuse("source contains binary control bytes")? }
+    }
+}
+
+priv fn read_at(dir: std.os.DirFd, leaf: str, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    if max_bytes == 0 || max_bytes > 1048576 { refuse("invalid bounded byte limit")? }
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let stat = fd.fstat()?
+    if (std.sys.stat_mode(stat).to_u32() & 61440) != 32768 { refuse("target is not a regular file")? }
+    let size = std.sys.stat_size(stat)
+    if size < 0 || size.to_u64() > max_bytes { refuse("source exceeds the bounded byte limit")? }
+    let bytes = Vec.filled<u8>(max_bytes + 1, 0)
+    let used = 0u64
+    loop {
+        let count = fd.read(mut bytes.items.slice_mut(used, max_bytes + 1))?
+        if count == 0 { break }
+        used += count
+        if used > max_bytes { refuse("source exceeds the bounded byte limit")? }
+    }
+    let after = fd.fstat()?
+    if std.sys.stat_meta(stat) != std.sys.stat_meta(after) || used != size.to_u64() {
+        refuse("source changed during the bounded read")?
+    }
+    let source = std.text.from_utf8(bytes.slice(0, used))?
+    validate_source(source, max_bytes)?
+    source
+}
+
+pub fn read_source(root: str, relative_path: str, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    let parts = source_parts(relative_path)?
+    let root_dir = open_root(root)?
+    let dir = walk(move root_dir, parts, 0, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    read_at(dir, parts[parts.len() - 1], max_bytes)?
+}
+
+priv fn create_at(dir: std.os.DirFd, leaf: str, source: str)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let flags = std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 384)?
+    defer std.os.close_quiet(move fd)
+    std.os.write_all(fd, std.bytes.of_str(source))?
+    std.os.sync(fd)?
+}
+
+pub fn create_output(root: str, relative_path: str, expected_source: str, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    validate_source(expected_source, max_bytes)?
+    let parts = source_parts(relative_path)?
+    let root_dir = open_root(root)?
+    let dir = walk(move root_dir, parts, 0, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = parts[parts.len() - 1]
+    create_at(dir, leaf, expected_source)?
+    let observed = read_at(dir, leaf, max_bytes)?
+    if observed != expected_source { refuse("created source does not match the expected bytes")? }
+    observed
+}
+
+pub fn verify_candidate(candidate: Candidate, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    let observed = read_source(candidate.directory, candidate.relative_path, max_bytes)?
+    if observed != candidate.source { refuse("candidate changed after staging")? }
+    observed
+}
+
+pub fn stage_source(private_parent: str, relative_path: str, source: str, max_bytes: u64) -> Candidate
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    validate_source(source, max_bytes)?
+    let parts = source_parts(relative_path)?
+    if parts.len() != 1 { refuse("staged source must have a single filename")? }
+    let parent = open_root(private_parent)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let pid = std.os.current_pid()
+    let leaf = for index in 0..64 {
+        let name = ".candidate-${pid}-${index}"
+        let fresh = try {
+            parent.mkdir_at_bytes(std.bytes.of_str(name), 448)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
+        }
+        if fresh { break name }
+    } else { fail Refused { message: "no fresh candidate directory available" } }
+    let dir = parent.open_dir_at_nofollow(leaf)?
+    defer std.os.DirFd.close_quiet(move dir)
+    create_at(dir, "package.blood", "Package {\n name: \"candidate\"\n caps: []\n test_caps: []\n}\n")?
+    create_at(dir, relative_path, source)?
+    let observed = read_at(dir, relative_path, max_bytes)?
+    if observed != source { refuse("staged source does not match the expected bytes")? }
+    Candidate {
+        directory: std.path.join(private_parent, leaf)
+        relative_path: relative_path.clone()
+        source: source.clone()
+    }
+}

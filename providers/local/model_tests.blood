@@ -1,0 +1,96 @@
+namespace localmodel
+
+fn sample_reply() -> str {
+    r#"{"model":"fixture","done":true,"done_reason":"stop","message":{"role":"assistant","content":"ready"},"prompt_eval_count":7,"eval_count":2}"#
+}
+
+test "request quotes untrusted content" {
+    let wire = encode_request(Request { model: "tiny", system_prompt: "policy", request: "quote \" and newline\n", schema: r#"{"type":"object"}"# })?
+    let root = std.json.Cursor.new(std.bytes.of_str(wire))
+    assert root.field("think")?.as_bool()? == false
+    assert root.field("stream")?.as_bool()? == false
+    assert root.field("messages")?.index(1)?.field("content")?.as_str()? == "quote \" and newline\n"
+    assert root.field("format")?.field("type")?.as_str()? == "object"
+}
+
+test "schema cannot inject another request field" {
+    assert (try encode_request(Request { model: "tiny", system_prompt: "", request: "", schema: r#"{} , "tools": []"# })).is_err()
+}
+
+test "terminal response retains usage" {
+    let reply = decode_reply(sample_reply())?
+    assert reply.content == "ready"
+    assert reply.terminal
+    assert reply.done_reason == .Some("stop")
+    assert reply.prompt_tokens == 7
+    assert reply.output_tokens == 2
+}
+
+test "EOF and output limit are not completion" {
+    assert (try decode_reply(r#"{"done":false,"message":{"role":"assistant","content":"partial"}}"#)).is_err()
+    assert (try decode_reply(r#"{"done":true,"done_reason":"length","message":{"role":"assistant","content":"partial"}}"#)).is_err()
+    assert (try decode_reply(r#"{"done":true,"done_reason":"stop","message":{"role":"assistant","content":"partial"}"#)).is_err()
+    assert (try decode_reply("${sample_reply()} {}" )).is_err()
+}
+
+test "server errors and tool calls stay errors" {
+    assert (try decode_reply(r#"{"error":"unknown model"}"#)).is_err()
+    assert (try decode_reply(r#"{"done":true,"done_reason":"stop","message":{"role":"assistant","content":"","tool_calls":[]}}"#)).is_err()
+}
+
+test "HTTP response length must match" {
+    let body = sample_reply()
+    assert decode_http("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body")?.content == "ready"
+    assert (try decode_http("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n$body")).is_err()
+    assert (try decode_http("HTTP/1.1 302 Found\r\nLocation: http://example.test/\r\n\r\n")).is_err()
+}
+
+test "chunk framing requires terminating chunk" {
+    assert decode_chunks("3\r\nabc\r\n0\r\n\r\n")? == "abc"
+    assert (try decode_chunks("3\r\nabc\r\n")).is_err()
+    assert (try decode_chunks("3\r\nabc\r\n0\r\n\r\ntrailing")).is_err()
+    assert (try decode_chunks("x\r\nabc\r\n0\r\n\r\n")).is_err()
+}
+
+
+test "cloud routes and invalid model identifiers are rejected" {
+    assert (try encode_request(Request { model: "gpt-oss:120b-cloud", system_prompt: "", request: "" })).is_err()
+    assert (try encode_request(Request { model: "CLOUD", system_prompt: "", request: "" })).is_err()
+    assert (try encode_request(Request { model: "https://example.test/model", system_prompt: "", request: "" })).is_err()
+    assert (try encode_request(Request { model: "", system_prompt: "", request: "" })).is_err()
+}
+
+test "usage must be present and numeric" {
+    let reply = sample_reply()
+    assert (try decode_reply(reply.replace("\"eval_count\":2", "\"eval_count\":null"))).is_err()
+    assert (try decode_reply(reply.replace(",\"eval_count\":2", ""))).is_err()
+    assert (try decode_reply(reply.replace("\"prompt_eval_count\":7", "\"prompt_eval_count\":null"))).is_err()
+    assert (try decode_reply(reply.replace("\"model\":\"fixture\",", ""))).is_err()
+}
+
+test "malformed Unicode framing returns an error" {
+    assert (try decode_chunks("1\r\na😀\r\n0\r\n\r\n")).is_err()
+}
+
+test "a cancelled scope stops the provider before the next socket poll" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let .Err(reason) = try pause(0) else { assert false; return }
+            assert reason == .Cancelled
+        }
+    }
+}
+
+test "a complete response may omit the stop reason" {
+    let reply = sample_reply().replace("\"done_reason\":\"stop\",", "")
+    let complete = decode_reply(reply)?
+    assert complete.content == "ready"
+    assert complete.done_reason.is_none()
+    assert (try decode_reply(reply.replace("\"done\":true", "\"done\":false"))).is_err()
+    for invalid in ["null", "false", "0", "\"\"", "\"length\"", "\"unknown\""] {
+        let malformed = sample_reply().replace("\"stop\"", invalid)
+        assert (try decode_reply(malformed)).is_err()
+    }
+}

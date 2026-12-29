@@ -1,0 +1,72 @@
+namespace bloodchecks
+
+priv fn report(stops: [str]) -> Report {
+    let choices = Vec.new<Choice>()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for index in 0..stops.len() {
+        if stops[index] == "Complete" { passed = passed + 1 } else { failed = failed + 1 }
+        choices.push(Choice { name: "case $index", path: "rules_tests.blood", cached: false, refusal: "", observation: Observation { engine: "vm", stop: stops[index].clone(), ran: 1, budget_reached: false } })
+    }
+    Report { route: "query-v2", requested_engine: "vm", listing: false, listed: 0, picked: choices.len(), executed: choices.len(), cached: 0, passed, failed, skipped: 0, refused: 0, omitted: 0, ok: failed == 0, exit_code: if failed == 0 { 0 } else { 1 }, choices: move choices }
+}
+
+priv fn rejected(report: Report, status: u64) -> bool {
+    (try parse_trial(std.json.encode(report), status, "rules_tests.blood")).is_err()
+}
+
+test "completed named regression failures and passes prove the repair" {
+    let before = parse_trial(std.json.encode(report(["Complete", "Failed"])), 1, "rules_tests.blood")?
+    let after = parse_trial(std.json.encode(report(["Complete", "Complete"])), 0, "rules_tests.blood")?
+    assert proves_repair(before, after)
+    assert !proves_repair(after, after)
+    assert !proves_repair(before, before)
+    let different = parse_trial(std.json.encode(report(["Complete"])), 0, "rules_tests.blood")?
+    assert !proves_repair(before, different)
+}
+
+test "reject missing compiler error injected pass and trailing data" {
+    for text in ["", "{}", "{\"ok\":true,\"passed\":1}", "compiler error", "{\"ok\":true}\n{\"ok\":true}"] {
+        assert (try parse_trial(text, 0, "rules_tests.blood")).is_err()
+    }
+    let text = std.json.encode(report(["Complete"]))
+    let injected = "$text\n{\"ok\":true}"
+    assert (try parse_trial(injected, 0, "rules_tests.blood")).is_err()
+    assert rejected(report([]), 0)
+    assert rejected(report(["Complete"]), 1)
+    assert rejected(report(["Failed"]), 0)
+}
+
+test "reject every incomplete or unrelated receipt" {
+    let receipt = report(["Complete"])
+    receipt.choices[0].observation.stop = "Timeout"
+    assert rejected(receipt, 0)
+    receipt = report(["Complete"])
+    receipt.choices[0].observation.ran = 0
+    assert rejected(receipt, 0)
+    receipt = report(["Complete"])
+    receipt.choices[0].observation.budget_reached = true
+    assert rejected(receipt, 0)
+    receipt = report(["Complete"])
+    receipt.choices[0].cached = true
+    assert rejected(receipt, 0)
+    receipt = report(["Complete"])
+    receipt.choices[0].path = "injected_tests.blood"
+    assert rejected(receipt, 0)
+    receipt = report(["Complete", "Complete"])
+    receipt.choices[1].name = "case 0"
+    assert rejected(receipt, 0)
+    receipt = report(["Complete"])
+    receipt.skipped = 1
+    assert rejected(receipt, 0)
+    receipt = report(["Complete"])
+    receipt.passed = 2
+    assert rejected(receipt, 0)
+}
+
+test "suite operands cannot be options paths or missing regression suffix" {
+    for suite in ["../rules_tests.blood", "/rules_tests.blood", "-x_tests.blood", "folder\\rules_tests.blood", "rules.blood", ""] {
+        assert !valid_suite(suite)
+    }
+    assert valid_suite("rules_tests.blood")
+}

@@ -1,0 +1,69 @@
+namespace dyot
+
+test "a rejected test report identifies the version and scratch copy" {
+    let message = explain_trial(.Candidate, "/private/example/.candidate-7-1", .InvalidReport)
+    assert message.contains("candidate in --scratch/.candidate-7-1")
+    assert message.contains("compile with Blood")
+    assert !message.contains("private")
+    let empty = explain_trial(.Original, "/trials/.candidate-8-0", .NoTests)
+    assert empty.contains("original in --scratch/.candidate-8-0")
+    assert empty.contains("Add named tests")
+}
+
+test "a resource link can select only the preauthorized source" {
+    let link = acp.Block.ResourceLink { uri: "file:///project/rules.blood", name: "unused", source_json: "{}" }
+    assert prompt_text([.Text("Fix"), link.clone(), .Text("the boundary")], "/project", "rules.blood")? == "Fix\nthe boundary"
+    assert (try prompt_text([.Text("Read"), link.clone()], "/project", "other.blood")).is_err()
+    assert (try prompt_text([.Text("Read"), link.clone()], "/elsewhere", "rules.blood")).is_err()
+    assert (try prompt_text([link.clone()], "/project", "rules.blood")).is_err()
+    assert (try prompt_text([.Text(" ")], "/project", "rules.blood")).is_err()
+}
+
+test "an editor proposal remains one copyable JSON object inside the code block" {
+    provide { EditorSource, EditorModel, Editor("/project", "example.blood") } {
+        let text = acpstdio.Prompt.run([.Text("Update the value")])?
+        let parts = text.split("```")
+        assert parts.len() == 3
+        assert parts[1].starts_with("json\n")
+        let proposal = runtime.read_proposal(parts[1][5..parts[1].len()].clone())?
+        assert proposal.summary == "Keep ``` inside the summary"
+        assert runtime.apply_edit(proposal)? == "pub const VALUE: u64 = 2"
+    }
+}
+
+layer EditorSource: runtime.Source {
+    fn read(file: str) -> str { "pub const VALUE: u64 = 1" }
+}
+
+layer EditorModel: runtime.Model {
+    fn complete(request: str) -> runtime.Completion {
+        runtime.Completion {
+            model: "example"
+            content: r#"{"summary":"Keep ``` inside the summary","find":"1","replacement":"2"}"#
+            prompt_tokens: 10
+            output_tokens: 2
+        }
+    }
+}
+
+test "standard input accepts one reviewed proposal across several reads" {
+    let proposal = provide { EditorSource, EditorModel } {
+        runtime.suggest("example.blood", "Update the value")?
+    }
+    let padded = ""
+    for _ in 0..4500 { padded.push(" ") }
+    padded.push(std.json.encode(proposal))
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(padded)
+        let review = read_reviewed()?
+        assert review.file == "example.blood"
+        assert review.baseline == proposal.baseline
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+    provide { std.sys.Stdio.Capture } {
+        padded.push("{}")
+        std.sys.Stdio.Capture.feed_text(padded)
+        let invalid: Option<runtime.Proposal> = try read_reviewed()
+        assert invalid.is_none()
+    }
+}

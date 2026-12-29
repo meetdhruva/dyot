@@ -1,0 +1,64 @@
+namespace localfiles
+
+test "paths reject aliases and non-source targets" {
+    for path in ["../a.blood", "/a.blood", "a//b.blood", "a/./b.blood", "a\\b.blood", "package.blood", "workspace.blood", ".a.blood", "a.txt", "a/../b.blood"] {
+        let result = try source_parts(path)
+        assert result.is_err()
+    }
+    assert source_parts("src/example.blood")?.len() == 2
+}
+
+test "source limits reject binary control bytes" {
+    assert (try validate_source("abc", 2)).is_err()
+    assert (try validate_source("abc", 0)).is_err()
+    assert (try validate_source("a\u{0}b", 100)).is_err()
+    assert (try validate_source("a\u{7f}b", 100)).is_err()
+    validate_source("namespace example\n", 100)?
+}
+
+test "real filesystem stage readback and exclusive output" {
+    provide { std.os.Libc } {
+        let parent = std.os.physical_path("/tmp")?
+        let root = std.os.temp_dir(parent, "localfiles")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, "original.blood", "namespace original\npub fn answer() -> u64 { 42 }\n")?
+        create_at(dir, "binary.blood", "a\u{0}b")?
+        create_at(dir, "large.blood", "oversized")?
+        dir.mkdir_at_bytes(std.bytes.of_str("directory.blood"), 448)?
+        std.os.symlinkat("original.blood", dir, "linked.blood")?
+        std.os.symlinkat(".", dir, "linked_parent")?
+        let invalid = dir.open_at_bytes(std.bytes.of_str("invalid.blood"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 384)?
+        defer std.os.close_quiet(move invalid)
+        std.os.write_all(invalid, [255u8])?
+        validate_root(root)?
+        let root_alias: Option<()> = try validate_root(std.path.join(root, "linked_parent"))
+        assert root_alias.is_none()
+        let candidate = stage_source(root, "example.blood", "namespace example\npub fn answer() -> u64 { 42 }\n", 4096)?
+        assert verify_candidate(candidate, 4096)? == candidate.source
+        let second = stage_source(root, "example.blood", candidate.source, 4096)?
+        assert second.directory != candidate.directory
+        let directory_stat = std.os.lstat(candidate.directory)?
+        assert (std.sys.stat_mode(directory_stat).to_u32() & 511) == 448
+        let source_stat = std.os.lstat(std.path.join(candidate.directory, candidate.relative_path))?
+        assert (std.sys.stat_mode(source_stat).to_u32() & 511) == 384
+        assert create_output(candidate.directory, "example_tests.blood", "namespace example\ntest \"answer\" { assert answer() == 42 }\n", 4096)?.len() > 0
+        let collision: Option<str> = try create_output(candidate.directory, "example.blood", "changed", 4096)
+        assert collision.is_none()
+        assert verify_candidate(candidate, 4096)? == candidate.source
+        for path in ["linked.blood", "linked_parent/example.blood", "binary.blood", "invalid.blood", "directory.blood"] {
+            let rejected: Option<str> = try read_source(root, path, 4096)
+            assert rejected.is_none()
+        }
+        let oversized: Option<str> = try read_source(root, "large.blood", 2)
+        assert oversized.is_none()
+        let candidate_dir = open_root(candidate.directory)?
+        defer std.os.DirFd.close_quiet(move candidate_dir)
+        let changed = candidate_dir.open_at_bytes(std.bytes.of_str(candidate.relative_path), std.os.O_WRONLY, 0)?
+        defer std.os.close_quiet(move changed)
+        std.os.write_all(changed, std.bytes.of_str("changed"))?
+        let stale: Option<str> = try verify_candidate(candidate, 4096)
+        assert stale.is_none()
+    }
+}

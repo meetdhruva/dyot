@@ -1,0 +1,6 @@
+Package {
+    name: "localfiles"
+    ffi: Ffi {}
+    caps: [.Fs]
+    test_caps: []
+}

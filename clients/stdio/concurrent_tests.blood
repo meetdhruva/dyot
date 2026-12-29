@@ -1,0 +1,31 @@
+namespace acpstdio
+
+layer Slow: Prompt needs { std.tasks.Tasks } {
+    fn run(blocks: Vec<acp.Block>) -> str fails { PromptError } {
+        std.tasks.sleep(std.time.seconds(10)) catch {
+            std.tasks.Cancelled { .. } => { fail PromptError { message: "Cancelled" } }
+        }
+        "finished"
+    }
+}
+
+test "buffered cancellation stops one scoped worker" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, Slow } {
+        let adapter = acp.Adapter.new()
+        adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")
+        adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/project\",\"mcpServers\":[]}}")
+        adapter.open_session("session-1")
+        let event = adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":\"slow\",\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"session-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"slow\"}]}}")
+        let reader = Reader.new()
+        reader.chunk.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session-1\"}}\n")
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        match event {
+            .Prompt { id, session_id, blocks } => assert !run_active(mut adapter, session_id, blocks, mut reader, mut poller)?,
+            _ => assert false
+        }
+        assert adapter.phase == .Idle
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output == "{\"jsonrpc\":\"2.0\",\"id\":\"slow\",\"result\":{\"stopReason\":\"cancelled\"}}\n"
+    }
+}
