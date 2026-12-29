@@ -1,0 +1,146 @@
+namespace acp
+
+pub enum Block { Text(str), ResourceLink { uri: str, name: str, source_json: str } }
+
+pub enum Event {
+    Reply(str), NewSession { id: Id, cwd: str },
+    Prompt { id: Id, session_id: str, blocks: Vec<Block> },
+    Cancel { session_id: str }, Ignore
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Uninitialized, Ready, Opening, Idle, Prompting, Cancelling }
+
+@derive(Copy, Eq, Show)
+pub enum StopReason { EndTurn, MaxTokens, MaxTurnRequests, Refusal, Cancelled }
+
+pub fn StopReason.wire(reason: StopReason) -> str {
+    match reason {
+        .EndTurn => "end_turn", .MaxTokens => "max_tokens",
+        .MaxTurnRequests => "max_turn_requests", .Refusal => "refusal", .Cancelled => "cancelled"
+    }
+}
+
+pub struct Adapter {
+    phase: Phase = .Uninitialized,
+    session_id: str = "",
+    pending_id: Option<Id> = .None
+}
+
+pub fn Adapter.new() -> Adapter { Adapter {} }
+
+pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
+    if line.len() > 4194304 { return .Reply(encode_error(.None, -32600, "Message exceeds 4 MiB")) }
+    let doc = std.json.Doc.parse(line) catch {
+        std.json.Bad { .. } => { return .Reply(encode_error(.None, -32700, "Parse error")) }
+    }
+    let node = doc.root()
+    if !node.is_object() { return .Reply(encode_error(.None, -32600, "Expected one JSON-RPC object")) }
+    let id: Option<Id> = .None
+    if node.get("id") is .Some(value) {
+        id = read_id(value)
+        if id.is_none() { return .Reply(encode_error(.None, -32600, "Request ID must be an integer or string")) }
+    }
+    if get_string(node, "jsonrpc") != .Some("2.0") { return .Reply(encode_error(id, -32600, "Expected JSON-RPC 2.0")) }
+    let .Some(method) = get_string(node, "method") else { return .Reply(encode_error(id, -32600, "Expected a method")) }
+    if id.is_none() && method != "session/cancel" { return .Ignore }
+    let .Some(params) = node.get("params") else {
+        if id.is_none() { return .Ignore }
+        return .Reply(encode_error(id, -32602, "Expected params"))
+    }
+    if !params.is_object() {
+        if id.is_none() { return .Ignore }
+        return .Reply(encode_error(id, -32602, "Expected object params"))
+    }
+    if method == "session/cancel" {
+        if id.is_some() { return .Reply(encode_error(id, -32600, "session/cancel must be a notification")) }
+        if get_string(params, "sessionId") == .Some(adapter.session_id.clone()) && adapter.phase == .Prompting {
+            adapter.phase = .Cancelling
+            return .Cancel { session_id: adapter.session_id.clone() }
+        }
+        return .Ignore
+    }
+    if method == "initialize" {
+        if adapter.phase != .Uninitialized { return .Reply(encode_error(id, -32600, "Already initialized")) }
+        let .Some(version) = params.get("protocolVersion") else { return .Reply(encode_error(id, -32602, "Missing protocolVersion")) }
+        if version.as_u64().is_none() { return .Reply(encode_error(id, -32602, "Invalid protocolVersion")) }
+        adapter.phase = .Ready
+        let .Some(request_id) = id else { return .Ignore }
+        return .Reply(encode_result(request_id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{}},\"authMethods\":[],\"agentInfo\":{\"name\":\"dyot\",\"version\":\"0.1.0-dev\"}}"))
+    }
+    if adapter.phase == .Uninitialized { return .Reply(encode_error(id, -32600, "Initialize first")) }
+    if method == "session/new" {
+        if adapter.phase != .Ready { return .Reply(encode_error(id, -32600, "Only one session is supported per connection")) }
+        let .Some(cwd) = get_string(params, "cwd") else { return .Reply(encode_error(id, -32602, "Missing cwd")) }
+        if !cwd.starts_with("/") || cwd.contains("\u{0}") { return .Reply(encode_error(id, -32602, "cwd must be an absolute local path")) }
+        let .Some(servers) = params.get("mcpServers") else { return .Reply(encode_error(id, -32602, "Missing mcpServers")) }
+        if !servers.is_array() || servers.len() != 0 { return .Reply(encode_error(id, -32602, "MCP descriptors are unsupported; use an empty mcpServers array")) }
+        if has_nonempty_array(params, "additionalDirectories") || has_value(params, "systemPrompt") || has_value(params, "configOptions") {
+            return .Reply(encode_error(id, -32602, "Additional roots, system prompts and configuration options are unsupported"))
+        }
+        let .Some(request_id) = id else { return .Ignore }
+        adapter.pending_id = .Some(request_id.clone())
+        adapter.phase = .Opening
+        return .NewSession { id: request_id, cwd }
+    }
+    if method == "session/prompt" {
+        if adapter.phase != .Idle { return .Reply(encode_error(id, -32600, "Session must be idle before a prompt")) }
+        if get_string(params, "sessionId") != .Some(adapter.session_id.clone()) { return .Reply(encode_error(id, -32602, "Unknown session")) }
+        let .Some(prompt) = params.get("prompt") else { return .Reply(encode_error(id, -32602, "Missing prompt")) }
+        if !prompt.is_array() { return .Reply(encode_error(id, -32602, "prompt must be an array")) }
+        let blocks: Vec<Block> = []
+        let elements = prompt.elems()
+        while elements.next(prompt) is .Some(block) {
+            let kind = get_string(block, "type")
+            if kind == .Some("text") {
+                let .Some(text) = get_string(block, "text") else { return .Reply(encode_error(id, -32602, "Missing text")) }
+                blocks.push(.Text(text))
+            } else if kind == .Some("resource_link") {
+                let .Some(uri) = get_string(block, "uri") else { return .Reply(encode_error(id, -32602, "Missing resource URI")) }
+                let .Some(name) = get_string(block, "name") else { return .Reply(encode_error(id, -32602, "Missing resource name")) }
+                if !uri.starts_with("file:///") { return .Reply(encode_error(id, -32602, "Only local file resource links are supported")) }
+                blocks.push(.ResourceLink { uri, name, source_json: block.encode() })
+            } else { return .Reply(encode_error(id, -32602, "Unsupported prompt content")) }
+        }
+        let .Some(request_id) = id else { return .Ignore }
+        adapter.pending_id = .Some(request_id.clone())
+        adapter.phase = .Prompting
+        return .Prompt { id: request_id, session_id: adapter.session_id.clone(), blocks }
+    }
+    .Reply(encode_error(id, -32601, "Unsupported method; authentication and optional session features are unavailable"))
+}
+
+pub fn Adapter.open_session(mut adapter: Adapter, session_id: str) -> Option<str> {
+    if adapter.phase != .Opening || session_id.is_empty() { return .None }
+    let .Some(id) = adapter.pending_id.clone() else { return .None }
+    adapter.pending_id = .None
+    adapter.session_id = session_id.clone()
+    adapter.phase = .Idle
+    .Some(encode_result(id, "{\"sessionId\":${std.json.encode(session_id)}}"))
+}
+
+pub fn Adapter.reject_session(mut adapter: Adapter, message: str) -> Option<str> {
+    if adapter.phase != .Opening { return .None }
+    let .Some(id) = adapter.pending_id.clone() else { return .None }
+    adapter.pending_id = .None
+    adapter.phase = .Ready
+    .Some(encode_error(.Some(id), -32602, message))
+}
+
+pub fn Adapter.complete_prompt(mut adapter: Adapter, session_id: str, reason: StopReason) -> Option<str> {
+    if session_id != adapter.session_id || (adapter.phase != .Prompting && adapter.phase != .Cancelling) { return .None }
+    let .Some(id) = adapter.pending_id.clone() else { return .None }
+    let stop = if adapter.phase == .Cancelling { StopReason.Cancelled } else { reason }
+    adapter.pending_id = .None
+    adapter.phase = .Idle
+    .Some(encode_result(id, "{\"stopReason\":${std.json.encode(stop.wire())}}"))
+}
+
+pub fn Adapter.fail_prompt(mut adapter: Adapter, session_id: str, message: str) -> Option<str> {
+    if adapter.phase == .Cancelling { return adapter.complete_prompt(session_id, .Cancelled) }
+    if session_id != adapter.session_id || adapter.phase != .Prompting { return .None }
+    let .Some(id) = adapter.pending_id.clone() else { return .None }
+    adapter.pending_id = .None
+    adapter.phase = .Idle
+    .Some(encode_error(.Some(id), -32603, message))
+}
