@@ -18,11 +18,44 @@ priv fn rejected(report: Report, status: u64) -> bool {
 test "completed named regression failures and passes prove the repair" {
     let before = parse_trial(std.json.encode(report(["Complete", "Failed"])), 1, "rules_tests.blood")?
     let after = parse_trial(std.json.encode(report(["Complete", "Complete"])), 0, "rules_tests.blood")?
-    assert proves_repair(before, after)
-    assert !proves_repair(after, after)
-    assert !proves_repair(before, before)
+    assert compare_trials(before, after) is .Repaired { .. }
+    assert compare_trials(after, after) is .AlreadyPassing
+    assert compare_trials(before, before) is .Failed { .. }
     let different = parse_trial(std.json.encode(report(["Complete"])), 0, "rules_tests.blood")?
-    assert !proves_repair(before, different)
+    assert compare_trials(before, different) is .DifferentTests
+}
+
+test "a repair can improve the pass count and still introduce a regression" {
+    let before = parse_trial(std.json.encode(report(["Failed", "Failed", "Failed", "Complete"])), 1, "rules_tests.blood")?
+    let changed = report(["Failed", "Complete", "Failed", "Complete"])
+    changed.choices[0].name = "case 3"
+    changed.choices[3].name = "case 0"
+    let after = parse_trial(std.json.encode(changed), 1, "rules_tests.blood")?
+    assert before.failure_count() == 3
+    assert after.failure_count() == 2
+    let .Failed { new_failures, still_failing } = compare_trials(before, after) else { assert false; return }
+    assert new_failures.len() == 1 && new_failures[0] == "case 3"
+    assert still_failing.len() == 1 && still_failing[0] == "case 2"
+}
+
+test "test identity precedes failure classification and a passing verdict" {
+    let before = parse_trial(std.json.encode(report(["Failed", "Complete"])), 1, "rules_tests.blood")?
+    for stop in ["Failed", "Complete"] {
+        let changed = report([stop.clone(), "Complete"])
+        changed.choices[0].name = "case 2"
+        let after = parse_trial(std.json.encode(changed), changed.exit_code, "rules_tests.blood")?
+        assert compare_trials(before, after) is .DifferentTests
+    }
+}
+
+test "matching tests can pass in a different order" {
+    let before = parse_trial(std.json.encode(report(["Complete", "Failed"])), 1, "rules_tests.blood")?
+    let changed = report(["Complete", "Complete"])
+    changed.choices[0].name = "case 1"
+    changed.choices[1].name = "case 0"
+    let after = parse_trial(std.json.encode(changed), 0, "rules_tests.blood")?
+    let .Repaired { tests } = compare_trials(before, after) else { assert false; return }
+    assert tests.len() == 2 && tests[0] == "case 1" && tests[1] == "case 0"
 }
 
 test "reject missing compiler error injected pass and trailing data" {

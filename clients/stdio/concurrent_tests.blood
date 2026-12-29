@@ -1,16 +1,20 @@
 namespace acpstdio
 
 layer Slow: Prompt needs { std.tasks.Tasks } {
-    fn run(blocks: Vec<acp.Block>) -> str fails { PromptError } {
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile {
+        SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
+    }
+
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer fails { PromptError } {
         std.tasks.sleep(std.time.seconds(10)) catch {
             std.tasks.Cancelled { .. } => { fail PromptError { message: "Cancelled" } }
         }
-        "finished"
+        Answer { text: "finished" }
     }
 }
 
 test "buffered cancellation stops one scoped worker" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, Slow } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, Slow } {
         let adapter = acp.Adapter.new()
         adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")
         adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/project\",\"mcpServers\":[]}}")
@@ -27,5 +31,97 @@ test "buffered cancellation stops one scoped worker" {
         assert adapter.phase == .Idle
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output == "{\"jsonrpc\":\"2.0\",\"id\":\"slow\",\"result\":{\"stopReason\":\"cancelled\"}}\n"
+    }
+}
+
+layer NoInference: Prompt {
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile {
+        SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
+    }
+
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer {
+        assert false
+        Answer { text: "" }
+    }
+}
+
+priv fn check_blocked_read(input: str)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt } fails { std.sys.IoError }
+{
+    let adapter = acp.Adapter.new()
+    for line in seed().lines() {
+        if !line.is_empty() { adapter.accept(line) }
+    }
+    adapter.open_session("session-1")
+    adapter.reads_enabled = true
+    let reader = Reader.new()
+    reader.chunk.push_str(input)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    let .Prompt { session_id, blocks, .. } = adapter.accept(prompt_record()) else { assert false; return }
+    assert !run_active(mut adapter, session_id, blocks, mut reader, mut poller)?
+    assert adapter.phase == .Idle
+    assert adapter.pending_read.is_none()
+    assert adapter.pending_id.is_none()
+}
+
+test "an unsaved buffer blocks inference without exposing its contents" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+        let reply = r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"private edit"}}"#
+        check_blocked_read("$reply\n")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("editor and saved file differ")
+        assert !output.contains("private edit")
+        assert !output.contains("tokens")
+        assert output.contains("end_turn")
+    }
+}
+
+test "a failed second read shows reported usage without the withheld source" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test } {
+        let adapter = acp.Adapter.new()
+        for line in seed().lines() {
+            if !line.is_empty() { adapter.accept(line) }
+        }
+        adapter.open_session("session-1")
+        adapter.reads_enabled = true
+        let .Prompt { session_id, .. } = adapter.accept(prompt_record()) else { assert false; return }
+        let reader = Reader.new()
+        let reply = r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"unsaved text"}}"#
+        reader.chunk.push_str("$reply\n")
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let file = SelectedFile { path: "/tmp/project/rules.blood", saved: "private baseline" }
+        let usage = Usage { input_tokens: 312, output_tokens: 41 }
+        assert compare_editor(mut adapter, session_id, file, .Some(usage), mut reader, mut poller)? is .Stopped
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("312 input and 41 output tokens")
+        assert !output.contains("unsaved text") && !output.contains("private baseline")
+        assert output.contains("end_turn") && adapter.phase == .Idle
+    }
+}
+
+test "an editor refusal does not fall back to disk or relay its error" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+        let reply = r#"{"jsonrpc":"2.0","id":"dyot-read-1","error":{"code":-32000,"message":"private text"}}"#
+        check_blocked_read("$reply\n")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Check read access")
+        assert !output.contains("private text")
+    }
+}
+
+test "cancellation and a finite deadline release a pending editor read" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+        let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}"#
+        check_blocked_read("$cancel\n")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("cancelled")
+        assert !output.contains("session/update")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+        std.sys.Clock.TestControl.set_step(std.time.seconds(2))
+        check_blocked_read("")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("timed out")
     }
 }

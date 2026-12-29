@@ -3,7 +3,19 @@ namespace bloodchecks
 @derive(Copy, Eq, Show)
 pub enum CheckError { InvalidInput, InvalidReport, IncompleteRun, UnexpectedStatus, NoTests, SuiteMismatch, DuplicateTest, TimedOut, OutputLimit, SpawnFailed }
 
-pub struct Trial { names: Vec<str>, passed: u64, failed: u64 }
+pub struct Trial {
+    priv names: Vec<str>
+    priv failures: Vec<str>
+}
+
+pub fn Trial.failure_count(trial: Trial) -> u64 { trial.failures.len() }
+
+pub enum Comparison {
+    AlreadyPassing
+    DifferentTests
+    Failed { new_failures: Vec<str>, still_failing: Vec<str> }
+    Repaired { tests: Vec<str> }
+}
 
 @derive(std.Json)
 priv struct Observation { engine: str, stop: str, ran: u64, budget_reached: bool }
@@ -57,32 +69,37 @@ priv fn parse_trial(text: str, status: u64, suite: str) -> Trial fails { CheckEr
     if count == 0 { fail .NoTests }
     if report.picked != count || report.executed != count || report.cached != 0 || report.skipped != 0 || report.refused != 0 || report.omitted != 0 { fail .IncompleteRun }
     let names = Vec.new<str>()
-    let passed: u64 = 0
-    let failed: u64 = 0
+    let failures = Vec.new<str>()
     for choice in report.choices {
         if choice.path != suite { fail .SuiteMismatch }
         if choice.name.is_empty() || names.contains(choice.name) { fail .DuplicateTest }
         if choice.cached || !choice.refusal.is_empty() || choice.observation.engine != "vm" || choice.observation.ran == 0 || choice.observation.budget_reached { fail .IncompleteRun }
         match choice.observation.stop {
-            "Complete" => passed = passed + 1,
-            "Failed" => failed = failed + 1,
+            "Complete" => {},
+            "Failed" => failures.push(choice.name.clone()),
             _ => { fail .IncompleteRun }
         }
         names.push(choice.name.clone())
     }
-    if report.passed != passed || report.failed != failed { fail .InvalidReport }
+    let failed = failures.len()
+    if report.passed != count - failed || report.failed != failed { fail .InvalidReport }
     let expected_status: u64 = if failed > 0 { 1 } else { 0 }
     if status != expected_status || report.exit_code != status || report.ok != (failed == 0) { fail .UnexpectedStatus }
-    Trial { names: move names, passed, failed }
+    Trial { names: move names, failures: move failures }
 }
 
-pub fn proves_repair(before: Trial, after: Trial) -> bool {
-    let count = before.names.len()
-    if before.failed == 0 || before.failed > count || before.passed > count || before.passed + before.failed != count || after.failed != 0 || after.passed == 0 || count != after.names.len() || after.passed != count { return false }
-    let seen = Vec.new<str>()
-    for name in before.names {
-        if name.is_empty() || seen.contains(name) || !after.names.contains(name) { return false }
-        seen.push(name.clone())
+pub fn compare_trials(before: Trial, after: Trial) -> Comparison {
+    if before.failures.is_empty() { return .AlreadyPassing }
+    if before.names.len() != after.names.len() { return .DifferentTests }
+    for name in after.names {
+        if !before.names.contains(name) { return .DifferentTests }
     }
-    true
+    if after.failures.is_empty() { return .Repaired { tests: after.names.clone() } }
+    let new_failures = Vec.new<str>()
+    let still_failing = Vec.new<str>()
+    for name in after.failures {
+        if before.failures.contains(name) { still_failing.push(name.clone()) }
+        else { new_failures.push(name.clone()) }
+    }
+    .Failed { new_failures: move new_failures, still_failing: move still_failing }
 }

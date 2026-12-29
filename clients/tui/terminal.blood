@@ -43,10 +43,13 @@ priv fn read_line() -> Line needs { std.sys.Stdio } fails { std.sys.IoError, Ref
     }
 }
 
-priv fn safe_text(text: str) -> str {
+priv fn escape_prefix(text: str, max_bytes: u64) -> str {
     let result = ""
     let digits = "0123456789ABCDEF"
+    let consumed: u64 = 0
     for byte in std.bytes.of_str(text) {
+        if consumed == max_bytes { break }
+        consumed += 1
         if byte == 10 { result.push("\\n") }
         else if byte == 13 { result.push("\\r") }
         else if byte == 9 { result.push("\\t") }
@@ -65,6 +68,30 @@ priv fn safe_text(text: str) -> str {
         }
     }
     result
+}
+
+priv fn safe_text(text: str) -> str { escape_prefix(text, text.len()) }
+
+priv fn failure_group(label: str, names: Vec<str>) -> str {
+    if names.is_empty() { return "" }
+    let message = "\n$label (${names.len()})"
+    for index in 0..names.len() {
+        if index == 4 {
+            message.push("\n  ${names.len() - index} more")
+            break
+        }
+        let name = escape_prefix(names[index], 96)
+        message.push("\n  \"$name\"")
+        if names[index].len() > 96 { message.push(" (truncated)") }
+    }
+    message
+}
+
+pub fn failed_tests(new_failures: Vec<str>, still_failing: Vec<str>) -> str {
+    let message = "Candidate rejected. No output created."
+    message.push(failure_group("New failures", new_failures))
+    message.push(failure_group("Still failing", still_failing))
+    message
 }
 
 priv fn print_line(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {

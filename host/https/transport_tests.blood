@@ -1,0 +1,122 @@
+namespace inferencehttp
+
+priv const FAKE_KEY: str = "fake-dyot-token-for-offline-tests"
+priv const FAKE_SESSION: str = "offline-session-1"
+
+priv fn fake_child(script: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", script.clone()]
+    command.cwd = "/"
+    command.env = .Some([])
+    command.timeout_ns = 30000000000
+    std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+test "curl command pins endpoints and excludes inherited context" {
+    for route in [hosted.Route.OpenCodeGo, hosted.Route.Anthropic] {
+        let command = curl_command(route)
+        assert command.program == "/usr/bin/curl"
+        assert command.cwd == "/"
+        assert command.env is .Some(values) && values.is_empty()
+        assert command.args[0] == "-q"
+        assert !command.args.contains("--location") && !command.args.contains("-L")
+        assert command.args.contains("--proxy") && command.args.contains("--noproxy")
+        assert command.args.contains("=https")
+        assert command.args.contains("120") && command.args.contains("2097152")
+        for argument in command.args { assert !argument.contains(FAKE_KEY) && !argument.contains("source-content") }
+        let endpoint = if route == .OpenCodeGo { "https://opencode.ai/inference/go/openai/v1/chat/completions" } else { "https://api.anthropic.com/v1/messages" }
+        assert command.args.contains(endpoint)
+    }
+}
+
+test "private curl config carries only selected authorization and exact escaped JSON" {
+    let body = "{\"prompt\":\"source-content \\\"quoted\\\" \\\\ path\",\"unicode\":\"λ\"}\n"
+    let go = encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, body)?
+    assert go.contains("Authorization: Bearer $FAKE_KEY")
+    assert go.contains("x-opencode-session: $FAKE_SESSION")
+    assert go.contains("User-Agent: Dyot/0.1.0-dev")
+    assert !go.contains("x-api-key") && !go.contains("anthropic-version")
+    let anthropic = encode_config(.Anthropic, FAKE_KEY, FAKE_SESSION, body)?
+    assert anthropic.contains("x-api-key: $FAKE_KEY")
+    assert anthropic.contains("anthropic-version: 2026-10-21")
+    assert !anthropic.contains("Authorization:") && !anthropic.contains("x-opencode-session")
+    assert quote_config("a\n\r\t\\\"λ")? == "\"a\\n\\r\\t\\\\\\\"λ\""
+    assert (try quote_config("bad\u{0}")).is_err()
+    assert go.ends_with("${quote_config(body)?}\n")
+}
+
+test "unsafe authorization and config injection are rejected before spawn" {
+    for key in ["", "bad\nurl = https://example.invalid", "bad\rheader", "bad\"quote", "bad\\escape", "bad space", "bad\u{0}", "λ"] {
+        assert (try encode_config(.OpenCodeGo, key, FAKE_SESSION, "{}")) is .Err(Error.InvalidInput)
+    }
+    for session_id in ["", "bad\nheader", "bad space", "bad/slash"] {
+        assert (try encode_config(.OpenCodeGo, FAKE_KEY, session_id, "{}")) is .Err(Error.InvalidInput)
+    }
+    for body in ["", "[]", "{}\n{}", "{broken", "{\"x\":\"bad\u{0}\"}"] {
+        assert (try encode_config(.Anthropic, FAKE_KEY, FAKE_SESSION, body)) is .Err(Error.InvalidInput)
+    }
+    assert (try encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, "{\"prompt\":\"$FAKE_KEY\"}")) is .Err(Error.CredentialReflection)
+    assert (try encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, "{\"prompt\":\"fake\\u002ddyot-token-for-offline-tests\"}")) is .Err(Error.CredentialReflection)
+}
+
+test "status framing rejects redirects errors malformed bodies and reflected credentials" {
+    assert decode_response("{\"ok\":true}\n200", FAKE_KEY)? == "{\"ok\":true}"
+    for status in ["201", "204", "301", "302", "400", "401", "429", "500"] {
+        let .Err(Error.HttpStatus(code)) = try decode_response("{}\n$status", FAKE_KEY) else { assert false; return }
+        assert "$code" == status
+    }
+    for response in ["", "200", "{}200", "{}\n2xx", "λ🙂", "\n200", "not json\n200", "[]\n200", "{}{}\n200"] {
+        assert (try decode_response(response, FAKE_KEY)) is .Err(Error.MalformedResponse)
+    }
+    assert (try decode_response("{\"message\":\"$FAKE_KEY\"}\n200", FAKE_KEY)) is .Err(Error.CredentialReflection)
+    assert (try decode_response("{\"message\":\"fake\\u002ddyot-token-for-offline-tests\"}\n200", FAKE_KEY)) is .Err(Error.CredentialReflection)
+}
+
+test "an encoded credential cannot reach the proposal as a decoded field" {
+    let reflected = "{\"summary\":\"fake\\u002ddyot-token-for-offline-tests\",\"find\":\"\",\"replacement\":\"\"}"
+    assert (try check_content(reflected, FAKE_KEY)) is .Err(Error.CredentialReflection)
+    assert (try check_content("unrelated answer", FAKE_KEY)).is_ok()
+}
+
+test "fake child exchanges private input without inheriting stderr" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let child = fake_child("cat >/dev/null; printf 'ignored fake diagnostics' >&2; printf '{\"ok\":true}\\n200'")?
+        assert exchange(move child, "offline input", FAKE_KEY)? == "{\"ok\":true}"
+        let failed = fake_child("cat >/dev/null; exit 7")?
+        assert (try exchange(move failed, "offline input", FAKE_KEY)) is .Err(Error.IoFailed)
+    }
+}
+
+test "oversized fake response stops the child" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let child = fake_child("cat >/dev/null; printf '%2097157s' ''; sleep 30")?
+        let pid = child.pid()
+        assert (try exchange(move child, "offline input", FAKE_KEY)) is .Err(Error.ResponseLimit)
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+    }
+}
+
+test "cancellation promptly stops and reaps an unresponsive fake child" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pids = std.sync.Channel.new<u32>(1)
+        defer std.sync.Channel.release(move pids)
+        let started_ns = std.sys.Clock.now()
+        let child_pid: u32 = 0
+        scope(max_concurrency = 1) {
+            let task = fork {
+                let child = fake_child("cat >/dev/null; sleep 30") catch { std.sys.IoError { .. } => fail Error.SpawnFailed }
+                assert pids.send(child.pid()).is_ok()
+                exchange(move child, "offline input", FAKE_KEY)?
+            }
+            let .Ok(pid) = pids.recv_timeout(1000000000) else {
+                std.tasks.Task.cancel(move task)
+                assert false
+                return
+            }
+            child_pid = pid
+            std.tasks.Task.cancel(move task)
+        }
+        assert (try std.sys.Process.kill(child_pid.to_u64(), 0)).is_err()
+        assert std.sys.Clock.now() - started_ns < 1000000000
+    }
+}

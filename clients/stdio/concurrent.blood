@@ -29,14 +29,116 @@ pub fn Reader.next(mut reader: Reader, mut poller: std.sys.Poller, timeout_ns: O
     .Waiting
 }
 
-fn cancel_pending(move pending: Option<std.tasks.Task<str, PromptError>>) needs { std.tasks.Tasks } {
+fn cancel_pending(move pending: Option<std.tasks.Task<Answer, PromptError>>) needs { std.tasks.Tasks } {
     match move pending { .Some(task) => std.tasks.Task.cancel(move task), .None => () }
 }
 
+priv enum Activity { Waiting, Cancel { eof: bool }, Closed, EditorRead(Option<str>) }
+
+priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: std.sys.Poller, timeout_ns: u64) -> Activity
+    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError }
+{
+    match reader.next(mut poller, .Some(timeout_ns))? {
+        .Waiting => (),
+        .Eof => {
+            if reader.framer.has_partial() {
+                write_line(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))?
+            }
+            return .Cancel { eof: true }
+        },
+        .Record(.TooLarge) => {
+            write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB. Connection closed."))?
+            return .Closed
+        },
+        .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
+        .Record(.Line(line)) => {
+            match adapter.accept(line) {
+                .Cancel { .. } => { return .Cancel { eof: false } },
+                .EditorRead(content) => { return .EditorRead(content) },
+                .Reply(json) => write_line(json)?,
+                .Ignore => (),
+                .NewSession { id, .. } | .Prompt { id, .. } => write_line(acp.encode_error(.Some(id), -32600, "Prompt already active"))?
+            }
+        }
+    }
+    .Waiting
+}
+
+priv fn finish_prompt(mut adapter: acp.Adapter, session_id: str, answer: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_line(acp.encode_text_update(session_id, answer))?
+    if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { write_line(json)? }
+}
+
+@derive(Copy)
+priv enum Check { Matched, Stopped, Closed }
+
+priv fn with_usage(message: str, usage: Option<Usage>) -> str {
+    match usage {
+        .Some(counts) => "$message Model reported ${counts.input_tokens} input and ${counts.output_tokens} output tokens.",
+        .None => message.clone()
+    }
+}
+
+priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: SelectedFile, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let .Some(request) = adapter.request_read(selected.path) else {
+        if adapter.fail_prompt(session_id, with_usage("Could not request the selected file.", usage)) is .Some(json) { write_line(json)? }
+        return .Stopped
+    }
+    write_line(request)?
+    let started = std.sys.Clock.now()
+    let limit: u64 = 10000000000
+    loop {
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= limit {
+            finish_prompt(mut adapter, session_id, with_usage("The editor read timed out. Check the selected file and try again. No files changed.", usage))?
+            return .Stopped
+        }
+        match poll_active(mut adapter, mut reader, mut poller, limit - elapsed)? {
+            .Waiting => (),
+            .Closed => { return .Closed },
+            .Cancel { eof } => {
+                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                if eof { return .Closed }
+                return .Stopped
+            },
+            .EditorRead(.None) => {
+                finish_prompt(mut adapter, session_id, with_usage("The editor could not return the selected file. Check read access and try again. No files changed.", usage))?
+                return .Stopped
+            },
+            .EditorRead(.Some(content)) => {
+                if content == selected.saved { return .Matched }
+                finish_prompt(mut adapter, session_id, with_usage("The editor and saved file differ. Save or resolve your edits and try again. No files changed.", usage))?
+                return .Stopped
+            }
+        }
+    }
+}
+
 pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Block>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Prompt } fails { std.sys.IoError } {
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt } fails { std.sys.IoError }
+{
+    let selected: Option<SelectedFile> = .None
+    let expected: Option<str> = .None
+    if adapter.reads_enabled {
+        let file = Prompt.select(blocks) catch {
+            PromptError { message } => {
+                if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                return false
+            }
+        }
+        match compare_editor(mut adapter, session_id, file, .None, mut reader, mut poller)? {
+            .Matched => {
+                expected = .Some(file.saved.clone())
+                selected = .Some(file)
+            },
+            .Stopped => { return false },
+            .Closed => { return true }
+        }
+    }
     scope(max_concurrency = 1) {
-        let pending = Option.Some(fork { Prompt.run(blocks)? })
+        let pending = Option.Some(fork { Prompt.run(blocks, expected)? })
         defer cancel_pending(move pending)
         loop {
             let is_finished = if pending is .Some(task) { task.is_finished() } else { false }
@@ -44,58 +146,48 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                 let finished = move pending
                 pending = .None
                 let .Some(task) = move finished else { return true }
-                match std.tasks.Task.join(move task) {
-                    .Ok(answer) => {
-                        write_line(acp.encode_text_update(session_id, answer))?
-                        if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { write_line(json)? }
-                    },
+                let answer = match std.tasks.Task.join(move task) {
+                    .Ok(result) => result,
                     .Err(PromptError { message }) => {
                         if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                        return false
                     }
+                }
+                if selected is .Some(file) {
+                    match compare_editor(mut adapter, session_id, file, answer.usage, mut reader, mut poller)? {
+                        .Matched => (),
+                        .Stopped => { return false },
+                        .Closed => { return true }
+                    }
+                    let current: Option<SelectedFile> = try Prompt.select(blocks)
+                    if current is .Some(latest) {
+                        if latest.path == file.path && latest.saved == file.saved {
+                            finish_prompt(mut adapter, session_id, answer.text)?
+                            return false
+                        }
+                    }
+                    finish_prompt(mut adapter, session_id, with_usage("The saved file changed or became unavailable. Check it and try again. No files changed.", answer.usage))?
+                } else {
+                    finish_prompt(mut adapter, session_id, answer.text)?
                 }
                 return false
             }
-            match reader.next(mut poller, .Some(10000000))? {
-                .Waiting => (),
-                .Eof => {
+            match poll_active(mut adapter, mut reader, mut poller, 10000000)? {
+                .Waiting | .EditorRead(_) => (),
+                .Closed => { return true },
+                .Cancel { eof } => {
                     let abandoned = move pending
                     pending = .None
                     cancel_pending(move abandoned)
-                    if reader.framer.has_partial() {
-                        write_line(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))?
-                    }
                     if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
-                    return true
-                },
-                .Record(.TooLarge) => {
-                    let abandoned = move pending
-                    pending = .None
-                    cancel_pending(move abandoned)
-                    write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB. Connection closed."))?
-                    return true
-                },
-                .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
-                .Record(.Line(line)) => {
-                    match adapter.accept(line) {
-                        .Cancel { session_id: cancelled_session } => {
-                            let abandoned = move pending
-                            pending = .None
-                            cancel_pending(move abandoned)
-                            if adapter.complete_prompt(cancelled_session, .Cancelled) is .Some(json) { write_line(json)? }
-                            return false
-                        },
-                        .Reply(json) => write_line(json)?,
-                        .Ignore => (),
-                        .NewSession { id, cwd } => write_line(acp.encode_error(.Some(id), -32600, "Session already active"))?,
-                        .Prompt { id, session_id: other_session, blocks: other_blocks } => write_line(acp.encode_error(.Some(id), -32600, "Prompt already active"))?
-                    }
+                    return eof
                 }
             }
         }
     }
 }
 
-pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Prompt }
+pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot } {
     if !root.starts_with("/") || root.contains("\u{0}") { fail InvalidRoot {} }
     let poller = std.sys.Poll.open()?
@@ -129,7 +221,7 @@ pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.tas
                     .Cancel { session_id } => {
                         if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
                     },
-                    .Ignore => ()
+                    .EditorRead(_) | .Ignore => ()
                 }
             }
         }

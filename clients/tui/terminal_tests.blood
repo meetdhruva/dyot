@@ -92,6 +92,25 @@ test "pure byte escaping preserves visible edit bytes" {
     assert safe_text("\\x20") == "\\\\x20"
 }
 
+test "failure groups show new regressions first and escape test names" {
+    let text = failed_tests(["closing\n\u{1b}\u{202e}\""], ["all hours"])
+    assert text == "Candidate rejected. No output created.\nNew failures (1)\n  \"closing\\n\\x1B\\xE2\\x80\\xAE\\\"\"\nStill failing (1)\n  \"all hours\""
+    assert !failed_tests([], ["all hours"]).contains("New failures")
+    assert !failed_tests(["closing"], []).contains("Still failing")
+}
+
+test "large failure groups leave room for both categories" {
+    let long = ""
+    for _ in 0..95 { long.push("a") }
+    long.push("\u{1b}hidden")
+    let message = failed_tests([long, "b", "c", "d", "hidden", "extra"], ["old"])
+    assert message.contains("New failures (6)")
+    assert message.contains("\\x1B\" (truncated)")
+    assert message.contains("2 more\nStill failing (1)")
+    assert !message.contains("hidden")
+    assert message.len() < 320
+}
+
 test "task accepts the 4096 byte boundary" {
     let task = ""
     for _ in 0..4096 { task.push("x") }

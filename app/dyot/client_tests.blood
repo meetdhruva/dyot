@@ -21,9 +21,16 @@ test "a resource link can select only the preauthorized source" {
 
 test "an editor proposal remains one copyable JSON object inside the code block" {
     provide { EditorSource, EditorModel, Editor("/project", "example.blood") } {
-        let text = acpstdio.Prompt.run([.Text("Update the value")])?
-        let parts = text.split("```")
+        let answer = acpstdio.Prompt.run([.Text("Update the value")], .None)?
+        let .Some(counts) = answer.usage else { assert false; return }
+        assert counts.input_tokens == 10 && counts.output_tokens == 2
+        let parts = answer.text.split("```")
         assert parts.len() == 3
+        assert parts[0].contains("**Before** `\"1\"`")
+        assert parts[0].contains("**After** `\"2\"`")
+        assert parts[0].contains("10 input and 2 output tokens")
+        assert parts[0].contains("Check for unsaved edits")
+        assert parts[0].contains("Keep \\u0060\\u0060\\u0060 inside the summary")
         assert parts[1].starts_with("json\n")
         let proposal = runtime.read_proposal(parts[1][5..parts[1].len()].clone())?
         assert proposal.summary == "Keep ``` inside the summary"
@@ -31,8 +38,52 @@ test "an editor proposal remains one copyable JSON object inside the code block"
     }
 }
 
+test "a long preview shows the change without splitting a character" {
+    let prefix = ""
+    for _ in 0..120 { prefix.push("界") }
+    let before = "${prefix}1$prefix"
+    let after = "${prefix}2$prefix"
+    let start = preview_start(before, after)
+    assert start > 0
+    assert preview_value(before, start).contains("界1界")
+    assert preview_value(after, start).contains("界2界")
+    assert preview_value(before, start).ends_with("(truncated)")
+    assert preview_value("", 0) == "`\"\"`"
+}
+
+test "editor explanations keep line breaks and directional controls inside the JSON" {
+    let proposal = provide { EditorSource, EditorModel } {
+        runtime.suggest("example.blood", "Update the value")?
+    }
+    proposal.status = "explanation"
+    proposal.summary = "line\n```\u{202e}\u{2066}line"
+    proposal.find = ""
+    proposal.replacement = ""
+    let text = render_proposal(proposal, false)
+    assert !text.contains("dyot verify")
+    assert !text.contains("**After**")
+    assert !text.contains("\u{202e}")
+    let parts = text.split("```")
+    assert parts.len() == 3
+    let decoded = runtime.read_proposal(parts[1][5..parts[1].len()].clone())?
+    assert decoded.summary == proposal.summary
+}
+
 layer EditorSource: runtime.Source {
     fn read(file: str) -> str { "pub const VALUE: u64 = 1" }
+}
+
+test "an editor can only compare the approved file and inference rejects a stale selection" {
+    provide { EditorSource, EditorModel, Editor("/project", "example.blood") } {
+        let blocks: Vec<acp.Block> = [.Text("Update the value")]
+        let file = acpstdio.Prompt.select(blocks)?
+        assert file.path == "/project/example.blood"
+        assert file.saved == "pub const VALUE: u64 = 1"
+        assert (try acpstdio.Prompt.run(blocks, .Some("older contents"))).is_err()
+        assert acpstdio.Prompt.run(blocks, .Some(file.saved))?.text.contains("matched at both checks")
+        let link = acp.Block.ResourceLink { uri: "file:///project/other.blood", name: "other", source_json: "{}" }
+        assert (try acpstdio.Prompt.select([.Text("fix"), link])).is_err()
+    }
 }
 
 layer EditorModel: runtime.Model {
