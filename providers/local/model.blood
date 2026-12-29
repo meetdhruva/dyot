@@ -8,6 +8,7 @@ pub enum Error {
     MalformedReply
     Limit
     Timeout
+    Cancelled
     Server { message: str }
 }
 
@@ -74,12 +75,12 @@ pub fn decode_reply(body: str) -> Reply fails { Error } {
     } catch { std.json.Bad { .. } => fail Error.MalformedReply, _ => ? }
 }
 
-fn pause(start_ns: u64) needs { std.sys.Clock } fails { Error } {
+fn pause(start_ns: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
     if std.sys.Clock.now() - start_ns >= 120000000000 { fail .Timeout }
-    std.sys.Clock.sleep(std.time.Duration { ns: 10000000 })
+    std.tasks.sleep(std.time.Duration { ns: 10000000 }) catch { std.tasks.Cancelled { .. } => fail Error.Cancelled }
 }
 
-pub fn chat(port: u16, input: Request) -> Reply needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+pub fn chat(port: u16, input: Request) -> Reply needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Error, std.sys.IoError } {
     if port == 0 { fail Error.InvalidRequest }
     let body = encode_request(input)?
     let wire = "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
@@ -98,8 +99,14 @@ pub fn chat(port: u16, input: Request) -> Reply needs { std.sys.Net, std.sys.Clo
     }
     let rx = std.bytes.Bytes.new()
     loop {
-        pause(start_ns)?
-        let n = try { std.sys.Net.recv_upto(fd, mut rx, 8192)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => continue, _ => ? }
+        if std.sys.Clock.now() - start_ns >= 120000000000 { fail Error.Timeout }
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 8192)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                pause(start_ns)?
+                continue
+            },
+            _ => ?
+        }
         if rx.len() > 2113536 { fail Error.Limit }
         if n == 0 { break }
     }

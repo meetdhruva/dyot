@@ -70,3 +70,14 @@ test "usage must be present and numeric" {
 test "malformed Unicode framing returns an error" {
     assert (try decode_chunks("1\r\na😀\r\n0\r\n\r\n")).is_err()
 }
+
+test "a cancelled scope stops the provider before the next socket poll" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let .Err(reason) = try pause(0) else { assert false; return }
+            assert reason == .Cancelled
+        }
+    }
+}
