@@ -2,4 +2,5 @@ Package {
  name: "terminal"
  caps: [.Stdio]
  test_caps: []
+ deps: [Dep { name: "runtime", caps: [] }]
 }

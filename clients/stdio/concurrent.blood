@@ -9,7 +9,7 @@ pub struct Reader {
 }
 
 pub fn Reader.new() -> Reader {
-    Reader { framer: Framer.new(MAX_FRAME_BYTES), chunk: std.bytes.Bytes.new() }
+    Reader { framer: Framer.new(acp.MAX_FRAME_BYTES), chunk: std.bytes.Bytes.new() }
 }
 
 pub fn Reader.next(mut reader: Reader, mut poller: std.sys.Poller, timeout_ns: Option<u64>) -> Input
@@ -47,7 +47,7 @@ priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: st
             return .Cancel { eof: true }
         },
         .Record(.TooLarge) => {
-            write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB. Connection closed."))?
+            write_line(acp.encode_error(.None, -32600, "Message exceeds ${acp.MAX_FRAME_BYTES / 1048576} MiB. Connection closed."))?
             return .Closed
         },
         .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
@@ -204,7 +204,7 @@ pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.sys
             },
             .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
             .Record(.TooLarge) => {
-                write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB. Connection closed."))?
+                write_line(acp.encode_error(.None, -32600, "Message exceeds ${acp.MAX_FRAME_BYTES / 1048576} MiB. Connection closed."))?
                 return
             },
             .Record(.Line(line)) => {

@@ -7,7 +7,7 @@ test "help version run and acp expose explicit options" {
     assert parse([])?.mode == .Help
     assert parse(["--help"])?.mode == .Help
     assert parse(["--version"])?.mode == .Version
-    assert HELP.contains("0.0.26") && HELP.contains("not sandboxed") && HELP.contains("Example")
+    assert help("catalog fixture").contains("0.0.26") && help("catalog fixture").contains("not sandboxed") && help("catalog fixture").contains("Example")
     let options = parse(run_args())?
     assert options.mode == .Run
     assert options.root == "/work/demo" && options.file == "rules.blood"
@@ -93,10 +93,10 @@ test "paths models prompt bounds and ports reject aliases and remote routes" {
         assert (try parse(args)).is_err()
     }
     let prompt = ""
-    for index in 0..4096 { prompt.push("a") }
+    for index in 0..runtime.MAX_TASK_BYTES { prompt.push("a") }
     let args = run_args()
     args[8] = prompt.clone()
-    assert parse(args)?.prompt.len() == 4096
+    assert parse(args)?.prompt.len() == runtime.MAX_TASK_BYTES
     prompt.push("a")
     args[8] = move prompt
     assert (try parse(args)).is_err()
@@ -128,9 +128,9 @@ test "hosted selections preserve the explicit provider for every model command" 
     let verify = parse(verify_args())?
     assert verify.provider.is_empty() && verify.key_fd == -1
     assert parse([])?.key_fd == -1
-    assert HELP.contains("deepseek-v4.1-flash") && HELP.contains("claude-haiku-5-5")
-    assert HELP.contains("ACP v1 read-only") && HELP.contains("may charge")
-    assert HELP.contains("trusted launcher") && HELP.contains("fallback")
+    assert help("catalog fixture").contains("catalog fixture")
+    assert help("catalog fixture").contains("ACP v1 read-only") && help("catalog fixture").contains("may charge")
+    assert help("catalog fixture").contains("trusted launcher") && help("catalog fixture").contains("fallback")
 }
 
 test "hosted descriptors accept exactly the bounded decimal range" {
@@ -144,10 +144,9 @@ test "hosted descriptors accept exactly the bounded decimal range" {
     assert parse(hosted_args("anthropic", "0003"))?.key_fd == 3
 }
 
-test "provider flags reject incomplete mixed unknown and nonmodel selections" {
-    for provider in ["unknown", "OpenCode-Go", "ANTHROPIC", "local", ""] {
-        assert (try parse(hosted_args(provider, "3"))).is_err()
-    }
+test "provider flags reject incomplete mixed and nonmodel selections" {
+    assert (try parse(hosted_args("", "3"))).is_err()
+    assert parse(hosted_args("provider-defined-by-application", "3"))?.provider == "provider-defined-by-application"
     for missing in [5u64, 7u64] {
         let full = hosted_args("opencode-go", "3")
         let args = Vec.new<str>()
@@ -156,10 +155,10 @@ test "provider flags reject incomplete mixed unknown and nonmodel selections" {
         }
         assert (try parse(args)).is_err()
     }
-    for flag in ["--model", "--port", "--provider", "--key-fd"] {
+    for flag in ["--port", "--provider", "--key-fd"] {
         let args = hosted_args("opencode-go", "3")
         args.push(flag.clone())
-        args.push(if flag == "--model" { "local:7b" } else if flag == "--provider" { "anthropic" } else { "3" })
+        args.push(if flag == "--provider" { "anthropic" } else { "3" })
         assert (try parse(args)).is_err()
     }
     for flag in ["--provider", "--key-fd"] {
@@ -205,4 +204,160 @@ test "diagnostics never reproduce malformed operands unknown flags or credential
         .Ok(_) => assert false,
         .Err(error) => assert !error.message.contains(marker)
     }
+}
+
+test "models inspection accepts only one optional provider and needs no paths or key" {
+    let models = parse(["models"])?
+    assert models.mode == .Models
+    assert models.root.is_empty() && models.file.is_empty() && models.provider.is_empty()
+    assert models.key_fd == -1
+    let filtered = parse(["models", "--provider", "catalog-provider"])?
+    assert filtered.provider == "catalog-provider"
+    for flag in ["--root", "--file", "--model", "--key-fd", "--thinking", "--max-output-tokens", "--port", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
+        assert (try parse(["models", flag.clone(), "value"])).is_err()
+    }
+    assert (try parse(["models", "--provider", "one", "--provider", "two"])).is_err()
+}
+
+test "hosted model thinking and output choices pass unchanged for one application resolution" {
+    for command in ["run", "acp", "edit"] {
+        let args: Vec<str> = [command.clone(), "--root", "/work/demo", "--file", "rules.blood", "--provider", "catalog-provider", "--key-fd", std.text.show(inference.MIN_KEY_FD), "--model", "catalog/model:variant", "--thinking", "catalog-mode", "--max-output-tokens", "catalog-output"]
+        if command == "run" {
+            args.push("--prompt")
+            args.push("Fix threshold")
+        }
+        if command == "edit" {
+            for value in ["--tests", "rules_tests.blood", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--output", "reviewed.blood"] { args.push(value.clone()) }
+        }
+        let options = parse(args)?
+        assert options.model == "catalog/model:variant"
+        assert options.thinking == "catalog-mode"
+        assert options.max_output_tokens == "catalog-output"
+        args.push("--port")
+        args.push("11434")
+        assert (try parse(args)).is_err()
+    }
+    let options = parse(hosted_args("catalog-provider", std.text.show(inference.MIN_KEY_FD)))?
+    assert options.model.is_empty() && options.thinking.is_empty() && options.max_output_tokens.is_empty()
+}
+
+test "hosted controls are refused on local verify and noninference commands" {
+    for flag in ["--thinking", "--max-output-tokens"] {
+        let local = run_args()
+        local.push(flag.clone())
+        local.push("value")
+        assert (try parse(local)).is_err()
+        let verify = verify_args()
+        verify.push(flag.clone())
+        verify.push("value")
+        assert (try parse(verify)).is_err()
+        for command in ["--help", "--version", "models"] {
+            assert (try parse([command.clone(), flag.clone(), "value"])).is_err()
+        }
+        for value in ["", "value\n", "value\u{0}"] {
+            let args = hosted_args("catalog-provider", std.text.show(inference.MIN_KEY_FD))
+            args.push(flag.clone())
+            args.push(value.clone())
+            assert (try parse(args)).is_err()
+        }
+        let args = hosted_args("catalog-provider", std.text.show(inference.MIN_KEY_FD))
+        for index in 0..2 {
+            args.push(flag.clone())
+            args.push("value")
+        }
+        assert (try parse(args)).is_err()
+    }
+}
+
+test "help composes catalog facts and shared limits without interpreting profiles" {
+    let catalog = "provider-example model-example thinking-example output-example"
+    let text = help(catalog)
+    assert text.contains(catalog)
+    assert text.contains("dyot models [--provider PROVIDER]")
+    assert text.contains("--model MODEL") && text.contains("--thinking MODE")
+    assert text.contains("--max-output-tokens N")
+    assert text.contains("${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}")
+    assert text.contains("${inference.MAX_CREDENTIAL_BYTES}-byte limit")
+    assert text.contains("Source limit ${runtime.MAX_SOURCE_BYTES} bytes")
+    assert text.contains("Task limit ${runtime.MAX_TASK_BYTES} bytes")
+}
+
+test "hosted output numeric interpretation belongs to application resolution" {
+    for value in ["0", "-1", "+1", "1.5", "1e3", "18446744073709551616", " 12", "12 "] {
+        let args = hosted_args("catalog-provider", std.text.show(inference.MIN_KEY_FD))
+        args.push("--max-output-tokens")
+        args.push(value.clone())
+        assert parse(args)?.max_output_tokens == value
+    }
+}
+
+test "catalog lookup remains offline unless explicitly selected" {
+    assert !parse([])?.live_catalog
+    assert !parse(["models"])?.live_catalog
+    assert !parse(run_args())?.live_catalog
+    assert !parse(hosted_args("catalog-provider", std.text.show(inference.MIN_KEY_FD)))?.live_catalog
+    for value in ["offline", "LIVE", "Live", "auto", "", "live\n", "live "] {
+        assert (try parse(["models", "--provider", "catalog-provider", "--catalog", value.clone()])).is_err()
+    }
+    assert (try parse(["models", "--provider", "catalog-provider", "--catalog"])).is_err()
+    assert (try parse(["models", "--provider", "catalog-provider", "--catalog", "live", "--catalog", "live"])).is_err()
+}
+
+test "live models lookup needs a provider and permits only explicit credential syntax" {
+    assert (try parse(["models", "--catalog", "live"])).is_err()
+    assert (try parse(["models", "--key-fd", std.text.show(inference.MIN_KEY_FD)])).is_err()
+    assert (try parse(["models", "--provider", "catalog-provider", "--key-fd", std.text.show(inference.MIN_KEY_FD)])).is_err()
+    let anonymous = parse(["models", "--provider", "catalog-provider", "--catalog", "live"])?
+    assert anonymous.live_catalog && anonymous.key_fd == -1
+    let credentialed = parse(["models", "--key-fd", std.text.show(inference.MIN_KEY_FD), "--catalog", "live", "--provider", "catalog-provider"])?
+    assert credentialed.live_catalog && credentialed.key_fd == inference.MIN_KEY_FD
+    assert credentialed.root.is_empty() && credentialed.file.is_empty()
+    for value in ["-1", "2", "1024", "1.5", "18446744073709551616"] {
+        assert (try parse(["models", "--provider", "catalog-provider", "--catalog", "live", "--key-fd", value.clone()])).is_err()
+    }
+}
+
+test "live hosted commands require explicit provider credential and model" {
+    for command in ["run", "edit", "acp"] {
+        let full: Vec<str> = [command.clone(), "--root", "/work/demo", "--file", "rules.blood", "--provider", "catalog-provider", "--key-fd", std.text.show(inference.MIN_KEY_FD), "--model", "explicit-model", "--catalog", "live"]
+        if command == "run" {
+            full.push("--prompt")
+            full.push("Fix threshold")
+        }
+        if command == "edit" {
+            for value in ["--tests", "rules_tests.blood", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--output", "reviewed.blood"] { full.push(value.clone()) }
+        }
+        let options = parse(full)?
+        assert options.live_catalog && options.model == "explicit-model"
+        for missing in [5u64, 7u64, 9u64] {
+            let args = Vec.new<str>()
+            for index in 0..full.len() {
+                if index != missing && index != missing + 1 { args.push(full[index].clone()) }
+            }
+            assert (try parse(args)).is_err()
+        }
+        full.push("--port")
+        full.push("11434")
+        assert (try parse(full)).is_err()
+    }
+}
+
+test "live catalog flags cannot broaden local verify help or version commands" {
+    let local = run_args()
+    local.push("--catalog")
+    local.push("live")
+    assert (try parse(local)).is_err()
+    let verify = verify_args()
+    verify.push("--catalog")
+    verify.push("live")
+    assert (try parse(verify)).is_err()
+    for command in ["--help", "--version"] {
+        assert (try parse([command.clone(), "--catalog", "live"])).is_err()
+    }
+    let text = help("catalog fixture")
+    assert text.contains("offline by default")
+    assert text.contains("dyot models --provider PROVIDER --catalog live")
+    assert text.contains("no task or source file")
+    assert text.contains("default model or output budget")
+    assert text.contains("/usr/bin/curl")
 }

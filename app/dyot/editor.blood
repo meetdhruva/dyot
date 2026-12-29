@@ -14,7 +14,7 @@ priv fn prompt_text(blocks: Vec<acp.Block>, root: str, file: str) -> str fails {
                 }
             }
         }
-        if instruction.len() > 4096 { fail acpstdio.PromptError { message: "limit the task to 4096 bytes" } }
+        if instruction.len() > runtime.MAX_TASK_BYTES { fail acpstdio.PromptError { message: "limit the task to ${runtime.MAX_TASK_BYTES} bytes" } }
     }
     if instruction.trim().is_empty() { fail acpstdio.PromptError { message: "provide a text task" } }
     instruction

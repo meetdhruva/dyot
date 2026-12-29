@@ -1,7 +1,5 @@
 namespace acpstdio
 
-pub const MAX_FRAME_BYTES: u64 = 4194304
-
 pub struct PromptError { message: str }
 @derive(Copy)
 pub struct InvalidRoot {}

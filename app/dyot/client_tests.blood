@@ -1,5 +1,14 @@
 namespace dyot
 
+test "only failed lookups can promise the task was never sent" {
+    for reason in [inferencehttp.Error.Timeout, inferencehttp.Error.IoFailed, inferencehttp.Error.Cancelled] {
+        assert catalog_error(reason).contains("No task was sent")
+        assert !catalog_error(reason).contains("usage")
+        assert transport_error(reason).contains("usage")
+    }
+    assert catalog_error(.HttpStatus(503)).contains("503")
+}
+
 test "a rejected test report identifies the version and scratch copy" {
     let message = explain_trial(.Candidate, "/private/example/.candidate-7-1", .InvalidReport)
     assert message.contains("candidate in --scratch/.candidate-7-1")

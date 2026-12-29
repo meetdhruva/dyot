@@ -1,11 +1,49 @@
 namespace dyot
 
-priv fn select_route(provider: str) -> hosted.Route fails { runtime.Rejected } {
-    match provider {
-        "opencode-go" => .OpenCodeGo,
-        "anthropic" => .Anthropic,
-        _ => fail runtime.Rejected { message: "Choose opencode-go or anthropic." }
+priv fn preferences(options: dyotcli.Options) -> hosted.Preferences {
+    hosted.Preferences {
+        provider: options.provider.clone()
+        model: options.model.clone()
+        thinking: options.thinking.clone()
+        max_output_tokens: options.max_output_tokens.clone()
     }
+}
+
+priv fn list_models(options: dyotcli.Options) -> str
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.os.Libc }
+    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+{
+    if !options.live_catalog { return hosted.describe(options.provider)? }
+    let route = hosted.catalog_route(options.provider, options.key_fd >= inference.MIN_KEY_FD)?
+    let body = if route.catalog_requires_key() {
+        let account = inferencehttp.read_account(route, options.key_fd)?
+        account.catalog()?
+    } else {
+        inferencehttp.public_catalog(route)?
+    }
+    hosted.describe_live(route, body)?
+}
+
+priv fn start_session(plan: hosted.Plan, key_fd: i32) -> inferencehttp.Session
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+{
+    let account = inferencehttp.read_account(plan.route(), key_fd)?
+    let selection = match plan {
+        .Ready(known) => known.clone()
+        .Discover(query) => query.select(account.catalog()?)?
+    }
+    account.open_session(selection)?
+}
+
+priv fn catalog_error(reason: inferencehttp.Error) -> str {
+    let message = match reason {
+        .IoFailed => "Check your connection.",
+        .Cancelled => "Lookup cancelled.",
+        .Timeout => "Lookup timed out.",
+        _ => transport_error(reason)
+    }
+    "Model catalog lookup failed. $message No task was sent."
 }
 
 priv fn transport_error(reason: inferencehttp.Error) -> str {
@@ -15,7 +53,7 @@ priv fn transport_error(reason: inferencehttp.Error) -> str {
         .IoFailed => "HTTPS request failed. Check connectivity and provider usage before retrying.",
         .Cancelled => "Provider request cancelled. Delivery and usage may be unknown.",
         .Timeout => "Provider request timed out. Check usage before retrying.",
-        .ResponseLimit => "Provider response exceeded 2 MiB.",
+        .ResponseLimit => "Provider response exceeded ${inference.MAX_RESPONSE_BYTES / 1048576} MiB.",
         .HttpStatus(401) | .HttpStatus(403) => "Provider denied access. Check the selected account, model access and credential.",
         .HttpStatus(429) => "Provider limit reached. Check quota before retrying.",
         .HttpStatus(status) => "Provider returned HTTP $status. No retry was made.",
@@ -26,12 +64,15 @@ priv fn transport_error(reason: inferencehttp.Error) -> str {
 
 layer HostedModel(session: inferencehttp.Session): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
-        let reply = session.complete(runtime.SYSTEM_PROMPT, request, runtime.EDIT_SCHEMA) catch {
+        let reply = session.complete(runtime.system_prompt(), request, runtime.EDIT_SCHEMA) catch {
             hosted.Error.InvalidRequest => fail runtime.Rejected { message: "Cannot prepare the provider request." },
             hosted.Error.MalformedReply => fail runtime.Rejected { message: "Incomplete provider reply. Check the requested model, stop reason and usage." },
             hosted.Error.Limit => fail runtime.Rejected { message: "Provider input or response exceeded its size limit." },
             hosted.Error.Upstream => fail runtime.Rejected { message: "Provider returned an error. No retry was made." },
             hosted.Error.UsageOverflow => fail runtime.Rejected { message: "Reported token counts exceed the supported limit." },
+            hosted.Error.OutputLimitExceeded { limit, prompt_tokens, output_tokens } => fail runtime.Rejected {
+                message: "Reply exceeded the $limit token output limit. Model reported $prompt_tokens input and $output_tokens output tokens."
+            },
             reason => fail runtime.Rejected { message: transport_error(reason) }
         }
         runtime.Completion {
@@ -47,7 +88,7 @@ layer Ollama(model: str, port: u16): runtime.Model needs { std.sys.Net, std.sys.
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
         let input = localmodel.Request {
             model: model.clone()
-            system_prompt: runtime.SYSTEM_PROMPT
+            system_prompt: runtime.system_prompt()
             request: request.clone()
             schema: runtime.EDIT_SCHEMA
         }

@@ -1,0 +1,82 @@
+namespace hosted
+
+priv fn rejects_selection(query: LiveQuery, body: str) -> bool fails { CatalogError } {
+    let _ = query.select(body) catch { InvalidSelection { .. } => { return true }, _ => ? }
+    false
+}
+
+priv fn rejects_catalog(query: LiveQuery, body: str) -> bool fails { InvalidSelection } {
+    let _ = query.select(body) catch { CatalogError { .. } => { return true }, _ => ? }
+    false
+}
+
+test "new provider models resolve only inside the selected live lookup" {
+    let go = Preferences { provider: "opencode-go", model: "deepseek-next", thinking: "low", max_output_tokens: "1200" }
+    let anthropic = Preferences { provider: "anthropic", model: "claude-haiku-9-9", thinking: "xhigh" }
+    assert (try prepare(go, false)).is_err()
+    assert (try prepare(anthropic, false)).is_err()
+    let .Discover(first) = prepare(go, true)? else { assert false; return }
+    let .Discover(second) = prepare(anthropic, true)? else { assert false; return }
+    let go_body = go_catalog([synthetic_go()])
+    let anthropic_body = anthropic_catalog([synthetic_anthropic()])
+    assert rejects_catalog(first, anthropic_body)?
+    assert rejects_catalog(second, go_body)?
+    let chat = first.select(go_body)?
+    let messages = second.select(anthropic_body)?
+    assert chat.route() == .OpenCodeGo && chat.model_id() == go.model
+    assert chat.thinking_mode() == .Low && chat.output_limit() == 1200
+    assert messages.route() == .Anthropic && messages.model_id() == anthropic.model
+    assert messages.thinking_mode() == .Xhigh && messages.output_limit() == 768
+    let encoded = encode_request(chat, "policy", "task", "{}")?
+    assert encoded.contains("\"model\":\"deepseek-next\"")
+    assert !encoded.contains("invalid.example")
+    assert encode_request(messages, "policy", "task", "{}")?.contains("\"effort\":\"xhigh\"")
+    assert (try decode_reply(chat, chat_body())).is_err()
+    assert (try decode_reply(messages, messages_body())).is_err()
+    assert decode_reply(chat, chat_body().replace("deepseek-v4.1-flash", go.model))?.model == go.model
+    assert decode_reply(messages, messages_body().replace("claude-haiku-5-5", anthropic.model))?.model == anthropic.model
+    assert !describe("")?.contains(go.model)
+    assert !describe("")?.contains(anthropic.model)
+}
+
+test "live selection never falls back to a bundled model or a sibling ID" {
+    let given = Preferences { provider: "opencode-go", model: "deepseek-v4.1-flash", thinking: "high" }
+    let .Discover(query) = prepare(given, true)? else { assert false; return }
+    assert resolve(given)?.model_id() == given.model
+    assert rejects_catalog(query, "{")?
+    assert rejects_selection(query, go_catalog([synthetic_go()]))?
+    assert rejects_selection(query, go_catalog([synthetic_go().replace("deepseek-next", "deepseek-v4.1-flash-fast")]))?
+    let changed = synthetic_go().replace("deepseek-next", given.model).replace("\"high\",", "")
+    assert rejects_selection(query, go_catalog([changed]))?
+}
+
+test "live limits and mode requirements cannot silently change a request" {
+    let small = go_catalog([synthetic_go().replace("20000", "64").replace("\"toggle\":true", "\"toggle\":false")])
+    let omitted = Preferences { provider: "opencode-go", model: "deepseek-next" }
+    let .Discover(no_effort) = prepare(omitted, true)? else { assert false; return }
+    assert rejects_selection(no_effort, small)?
+    let explicit = Preferences { provider: "opencode-go", model: "deepseek-next", thinking: "low" }
+    let .Discover(no_limit) = prepare(explicit, true)? else { assert false; return }
+    assert rejects_selection(no_limit, small)?
+    let bounded = Preferences { provider: "opencode-go", model: "deepseek-next", thinking: "low", max_output_tokens: "64" }
+    let .Discover(query) = prepare(bounded, true)? else { assert false; return }
+    assert query.select(small)?.output_limit() == 64
+    let listing = describe_live(.OpenCodeGo, small)?
+    assert listing.contains(" (required)") && listing.contains("1..64")
+    assert !listing.contains("invalid.example")
+}
+
+test "catalog access and input validation precede credential or network effects" {
+    assert catalog_route("opencode-go", false)? == .OpenCodeGo
+    assert catalog_route("anthropic", true)? == .Anthropic
+    assert (try catalog_route("opencode-go", true)).is_err()
+    assert (try catalog_route("anthropic", false)).is_err()
+    assert (try catalog_route("unknown", false)).is_err()
+    for id in ["", "deepseek-", "deepseek-../next", "deepseek-\n", "claude-haiku-5-5"] {
+        assert (try prepare(Preferences { provider: "opencode-go", model: id.clone() }, true)).is_err()
+    }
+    assert (try prepare(Preferences { provider: "opencode-go", model: "deepseek-next", thinking: "medium" }, true)).is_err()
+    assert (try prepare(Preferences { provider: "anthropic", model: "claude-haiku-9-9", max_output_tokens: "9000" }, true)).is_err()
+    let .Ready(selection) = prepare(Preferences { provider: "anthropic" }, false)? else { assert false; return }
+    assert selection.model_id() == "claude-haiku-5-5"
+}

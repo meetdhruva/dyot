@@ -1,0 +1,21 @@
+namespace inferencehttp
+
+priv fn get_catalog(route: hosted.Route, key: str) -> str
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    let config = request_headers(route, key)?
+    send_request(request_command(.Catalog(route)), config, key)?
+}
+
+pub fn Account.catalog(account: Account) -> str
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    get_catalog(account.route, account.key)?
+}
+
+pub fn public_catalog(route: hosted.Route) -> str
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    if route.catalog_requires_key() { fail Error.InvalidInput }
+    get_catalog(route, "")?
+}

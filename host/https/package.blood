@@ -3,5 +3,5 @@ Package {
     ffi: Ffi {}
     caps: [.Process, .Scheduler, .Clock, .Fs, .Random]
     test_caps: [.Process, .Scheduler, .Clock]
-    deps: [Dep { name: "hosted", caps: [] }]
+    deps: [Dep { name: "hosted", caps: [] }, Dep { name: "inference", caps: [] }, Dep { name: "identity", caps: [] }]
 }

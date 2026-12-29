@@ -1,5 +1,8 @@
 namespace bloodchecks
 
+pub const MAX_REPORT_BYTES: u64 = 1048576
+priv const TRIAL_TIMEOUT_NS: u64 = 15000000000
+
 @derive(Copy, Eq, Show)
 pub enum CheckError { InvalidInput, InvalidReport, IncompleteRun, UnexpectedStatus, NoTests, SuiteMismatch, DuplicateTest, TimedOut, OutputLimit, SpawnFailed }
 
@@ -52,8 +55,8 @@ pub fn run_trial(compiler: str, stage: str, suite: str) -> Trial needs { std.sys
     command.cwd = stage.clone()
     command.args = ["test", "--json", "--engine", "vm", "--offline", "--timeout", "5", suite.clone()]
     command.env = .Some(["BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_OFFLINE=1"])
-    command.timeout_ns = 15000000000
-    let output = std.sys.run_bytes(command, 1048576)?
+    command.timeout_ns = TRIAL_TIMEOUT_NS
+    let output = std.sys.run_bytes(command, MAX_REPORT_BYTES)?
     if output.spawn.is_some() { fail .SpawnFailed }
     if output.timed_out { fail .TimedOut }
     if output.truncated { fail .OutputLimit }

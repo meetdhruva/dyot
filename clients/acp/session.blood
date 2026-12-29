@@ -1,5 +1,7 @@
 namespace acp
 
+pub const MAX_FRAME_BYTES: u64 = 4194304
+
 pub enum Block { Text(str), ResourceLink { uri: str, name: str, source_json: str } }
 
 pub enum Event {
@@ -52,7 +54,7 @@ priv fn read_response(mut adapter: Adapter, node: std.json.DocNode, id: Option<I
 }
 
 pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
-    if line.len() > 4194304 { return .Reply(encode_error(.None, -32600, "Message exceeds 4 MiB")) }
+    if line.len() > MAX_FRAME_BYTES { return .Reply(encode_error(.None, -32600, "Message exceeds ${MAX_FRAME_BYTES / 1048576} MiB")) }
     let doc = std.json.Doc.parse(line) catch {
         std.json.Bad { .. } => { return .Reply(encode_error(.None, -32700, "Parse error")) }
     }
@@ -92,7 +94,7 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
         adapter.reads_enabled = can_read_files(params)
         adapter.phase = .Ready
         let .Some(request_id) = id else { return .Ignore }
-        return .Reply(encode_result(request_id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{}},\"authMethods\":[],\"agentInfo\":{\"name\":\"dyot\",\"version\":\"0.1.0-dev\"}}"))
+        return .Reply(encode_result(request_id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{}},\"authMethods\":[],\"agentInfo\":{\"name\":\"dyot\",\"version\":\"${identity.VERSION}\"}}"))
     }
     if adapter.phase == .Uninitialized { return .Reply(encode_error(id, -32600, "Initialize first")) }
     if method == "session/new" {

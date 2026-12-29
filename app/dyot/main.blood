@@ -74,30 +74,36 @@ priv fn request_proposal(options: dyotcli.Options) -> u8
 
 priv fn run(options: dyotcli.Options) -> u8
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot }
+    fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
     if options.mode == .Help {
-        print_result(dyotcli.HELP)?
+        print_result(dyotcli.help(hosted.describe("")?))?
+        return 0
+    }
+    if options.mode == .Models {
+        print_result(list_models(options)?)?
         return 0
     }
     if options.mode == .Version {
-        print_result("dyot 0.1.0-dev")?
+        print_result("dyot ${identity.VERSION}")?
         return 0
+    }
+    let selected: Option<hosted.Plan> = if options.provider.is_empty() {
+        .None
+    } else {
+        .Some(hosted.prepare(preferences(options), options.live_catalog)?)
     }
     validate_paths(options)?
     provide { Sources(options.root) } {
         if options.mode == .Verify {
             return review(options, read_reviewed()?)?
         }
-        if options.provider.is_empty() {
+        let .Some(plan) = selected else {
             provide { Ollama(options.model, options.port) } {
                 return request_proposal(options)?
             }
         }
-        let route = select_route(options.provider)?
-        let session = inferencehttp.open_session(route, options.key_fd) catch {
-            inferencehttp.CredentialError { message } => fail runtime.Rejected { message }
-        }
+        let session = start_session(plan, options.key_fd)?
         provide { HostedModel(session) } {
             request_proposal(options)?
         }
@@ -114,7 +120,11 @@ pub fn main() -> u8 {
             }
         }
         run(options) catch {
-            runtime.Rejected { message } | terminal.Refused { message } => {
+            hosted.InvalidSelection { message } => {
+                std.sys.Stdio.eprintln("dyot: $message")
+                2
+            },
+            runtime.Rejected { message } | terminal.Refused { message } | hosted.CatalogError { message } | inferencehttp.CredentialError { message } => {
                 std.sys.Stdio.eprintln("dyot: $message")
                 1
             },
@@ -125,6 +135,10 @@ pub fn main() -> u8 {
             acpstdio.InvalidRoot { .. } => {
                 std.sys.Stdio.eprintln("dyot: invalid ACP root")
                 2
+            },
+            reason => {
+                std.sys.Stdio.eprintln("dyot: ${catalog_error(reason)}")
+                1
             }
         }
     }

@@ -1,6 +1,8 @@
 namespace localmodel
 
-pub const DEFAULT_PORT: u16 = 11434
+priv const REQUEST_TIMEOUT_NS: u64 = 120000000000
+priv const MAX_HEADER_BYTES: u64 = 16384
+priv const MAX_HTTP_BYTES: u64 = inference.MAX_RESPONSE_BYTES + MAX_HEADER_BYTES
 
 @derive(std.Eq, std.Show)
 pub enum Error {
@@ -29,7 +31,7 @@ pub struct Request {
 }
 
 pub fn encode_request(input: Request) -> str fails { Error } {
-    if input.model.is_empty() || input.model.len() > 256 || input.system_prompt.len() + input.request.len() + input.schema.len() > 262144 { fail .InvalidRequest }
+    if input.model.is_empty() || input.model.len() > inference.MAX_MODEL_ID_BYTES || input.system_prompt.len() + input.request.len() + input.schema.len() > inference.MAX_REQUEST_BYTES { fail .InvalidRequest }
     if input.model.lower().contains("cloud") { fail .InvalidRequest }
     for character in input.model.chars() {
         let digit = character >= 48 && character <= 57
@@ -50,7 +52,7 @@ pub fn encode_request(input: Request) -> str fails { Error } {
 }
 
 pub fn decode_reply(body: str) -> Reply fails { Error } {
-    if body.len() > 2097152 { fail .Limit }
+    if body.len() > inference.MAX_RESPONSE_BYTES { fail .Limit }
     try {
         let validation = std.json.Cursor.new(std.bytes.of_str(body))
         validation.skip_value()?
@@ -80,7 +82,7 @@ pub fn decode_reply(body: str) -> Reply fails { Error } {
 }
 
 fn pause(start_ns: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { Error } {
-    if std.sys.Clock.now() - start_ns >= 120000000000 { fail .Timeout }
+    if std.sys.Clock.now() - start_ns >= REQUEST_TIMEOUT_NS { fail .Timeout }
     std.tasks.sleep(std.time.Duration { ns: 10000000 }) catch { std.tasks.Cancelled { .. } => fail Error.Cancelled }
 }
 
@@ -96,14 +98,14 @@ pub fn chat(port: u16, input: Request) -> Reply needs { std.sys.Net, std.sys.Clo
     tx.push_str(wire)
     let sent: u64 = 0
     while sent < tx.len() {
-        if std.sys.Clock.now() - start_ns >= 120000000000 { fail Error.Timeout }
+        if std.sys.Clock.now() - start_ns >= REQUEST_TIMEOUT_NS { fail Error.Timeout }
         let n = try { std.sys.Net.send_from(fd, tx, sent)? } catch { std.sys.IoError { kind: .WouldBlock, .. } => 0, _ => ? }
         sent = sent + n
         if n == 0 { pause(start_ns)? }
     }
     let rx = std.bytes.Bytes.new()
     loop {
-        if std.sys.Clock.now() - start_ns >= 120000000000 { fail Error.Timeout }
+        if std.sys.Clock.now() - start_ns >= REQUEST_TIMEOUT_NS { fail Error.Timeout }
         let n = try { std.sys.Net.recv_upto(fd, mut rx, 8192)? } catch {
             std.sys.IoError { kind: .WouldBlock, .. } => {
                 pause(start_ns)?
@@ -111,7 +113,7 @@ pub fn chat(port: u16, input: Request) -> Reply needs { std.sys.Net, std.sys.Clo
             },
             _ => ?
         }
-        if rx.len() > 2113536 { fail Error.Limit }
+        if rx.len() > MAX_HTTP_BYTES { fail Error.Limit }
         if n == 0 { break }
     }
     let response = try { rx.to_str()? } catch { std.Malformed { .. } => fail Error.MalformedReply }
@@ -121,9 +123,9 @@ pub fn chat(port: u16, input: Request) -> Reply needs { std.sys.Net, std.sys.Clo
 }
 
 pub fn decode_http(response: str) -> Reply fails { Error } {
-    if response.len() > 2113536 { fail .Limit }
+    if response.len() > MAX_HTTP_BYTES { fail .Limit }
     let split = try { response.find("\r\n\r\n")? } catch { std.NotFound { .. } => fail Error.MalformedReply }
-    if split > 16384 { fail .Limit }
+    if split > MAX_HEADER_BYTES { fail .Limit }
     let headers = response[0..split].clone()
     let body = response[split + 4..response.len()]
     if !headers.starts_with("HTTP/1.1 200 ") && !headers.starts_with("HTTP/1.0 200 ") { fail Error.Server { message: "HTTP request rejected" } }
@@ -158,7 +160,7 @@ fn decode_chunks(body: str) -> str fails { Error } {
         let count: u64 = 0
         for digit in body[at..end].chars() {
             let value = if digit >= 48 && digit <= 57 { digit - 48 } else if digit >= 97 && digit <= 102 { digit - 87 } else if digit >= 65 && digit <= 70 { digit - 55 } else { fail Error.MalformedReply }
-            if count > 2097152 { fail Error.Limit }
+            if count > inference.MAX_RESPONSE_BYTES { fail Error.Limit }
             count = count * 16 + value.to_u64()
         }
         if end == at { fail Error.MalformedReply }
@@ -167,13 +169,13 @@ fn decode_chunks(body: str) -> str fails { Error } {
             if body[at..body.len()] != "\r\n" { fail Error.MalformedReply }
             break
         }
-        if count > 2097152 || at + count + 2 > body.len() { fail Error.MalformedReply }
+        if count > inference.MAX_RESPONSE_BYTES || at + count + 2 > body.len() { fail Error.MalformedReply }
         if !body.is_char_boundary(at + count) { fail Error.MalformedReply }
         output.push(body[at..at + count])
         at = at + count
         if body.byte(at) != 13 || body.byte(at + 1) != 10 { fail Error.MalformedReply }
         at = at + 2
-        if output.len() > 2097152 { fail Error.Limit }
+        if output.len() > inference.MAX_RESPONSE_BYTES { fail Error.Limit }
     }
     output
 }
