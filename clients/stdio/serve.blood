@@ -1,0 +1,113 @@
+namespace acpstdio
+
+pub const MAX_FRAME_BYTES: u64 = 4194304
+
+pub struct PromptError { message: str }
+@derive(Copy)
+pub struct InvalidRoot {}
+
+pub shareable service Prompt {
+    fn run(blocks: Vec<acp.Block>) -> str fails { PromptError }
+}
+
+pub enum Frame { Line(str), InvalidUtf8, TooLarge }
+
+pub struct Framer {
+    bytes: std.bytes.Bytes,
+    max_bytes: u64,
+    stopped: bool = false
+}
+
+pub fn Framer.new(max_bytes: u64) -> Framer {
+    Framer { bytes: std.bytes.Bytes.new(), max_bytes }
+}
+
+pub fn Framer.push(mut framer: Framer, byte: u8) -> Option<Frame> {
+    if framer.stopped { return .None }
+    if byte == 10 {
+        let text = framer.bytes.to_str() catch {
+            std.Malformed { .. } => {
+                framer.bytes.clear()
+                return .Some(.InvalidUtf8)
+            }
+        }
+        framer.bytes.clear()
+        return .Some(.Line(text))
+    }
+    if framer.bytes.len() == framer.max_bytes {
+        framer.stopped = true
+        framer.bytes.clear()
+        return .Some(.TooLarge)
+    }
+    framer.bytes.push_byte(byte)
+    .None
+}
+
+pub fn Framer.has_partial(framer: Framer) -> bool { !framer.bytes.is_empty() }
+
+pub fn write_line(json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(json)
+    out.push_byte(10)
+    std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+}
+
+pub fn dispatch(mut adapter: acp.Adapter, root: str, line: str)
+    needs { std.sys.Stdio, Prompt } fails { std.sys.IoError } {
+    match adapter.accept(line) {
+        .Reply(json) => write_line(json)?,
+        .NewSession { id, cwd } => {
+            let response = if cwd == root {
+                adapter.open_session("session-1")
+            } else {
+                adapter.reject_session("cwd does not match the preauthorized root")
+            }
+            if response is .Some(json) { write_line(json)? }
+        },
+        .Prompt { id, session_id, blocks } => {
+            let answer = Prompt.run(blocks) catch {
+                PromptError { message } => {
+                    if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                    return
+                }
+            }
+            write_line(acp.encode_text_update(session_id, answer))?
+            if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { write_line(json)? }
+        },
+        .Cancel { session_id } => {
+            if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+        },
+        .Ignore => ()
+    }
+}
+
+pub fn serve(root: str) needs { std.sys.Stdio, Prompt } fails { std.sys.IoError, InvalidRoot } {
+    if !root.starts_with("/") || root.contains("\u{0}") { fail InvalidRoot {} }
+    let adapter = acp.Adapter.new()
+    let framer = Framer.new(MAX_FRAME_BYTES)
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        let count = std.sys.Stdio.read_in_max(mut chunk, 4096)?
+        if count == 0 {
+            if framer.has_partial() {
+                write_line(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))?
+            }
+            return
+        }
+        let at: u64 = 0
+        while at < chunk.len() {
+            if framer.push(chunk.byte(at)) is .Some(frame) {
+                match frame {
+                    .Line(line) => dispatch(mut adapter, root, line)?,
+                    .InvalidUtf8 => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
+                    .TooLarge => {
+                        write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB; connection closed"))?
+                        return
+                    }
+                }
+            }
+            at += 1
+        }
+    }
+}

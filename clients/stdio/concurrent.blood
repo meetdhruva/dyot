@@ -1,0 +1,137 @@
+namespace acpstdio
+
+pub enum Input { Record(Frame), Eof, Waiting }
+
+pub struct Reader {
+    framer: Framer,
+    chunk: std.bytes.Bytes,
+    at: u64 = 0
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { framer: Framer.new(MAX_FRAME_BYTES), chunk: std.bytes.Bytes.new() }
+}
+
+pub fn Reader.next(mut reader: Reader, mut poller: std.sys.Poller, timeout_ns: Option<u64>) -> Input
+    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    if reader.at == reader.chunk.len() {
+        let events: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut events, timeout_ns)? == 0 { return .Waiting }
+        reader.chunk.clear()
+        reader.at = 0
+        if std.sys.Stdio.read_in_max(mut reader.chunk, 4096)? == 0 { return .Eof }
+    }
+    while reader.at < reader.chunk.len() {
+        let frame = reader.framer.push(reader.chunk.byte(reader.at))
+        reader.at += 1
+        if frame is .Some(value) { return .Record(value) }
+    }
+    .Waiting
+}
+
+fn cancel_pending(move pending: Option<std.tasks.Task<str, PromptError>>) needs { std.tasks.Tasks } {
+    match move pending { .Some(task) => std.tasks.Task.cancel(move task), .None => () }
+}
+
+pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Block>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Prompt } fails { std.sys.IoError } {
+    scope(max_concurrency = 1) {
+        let pending = Option.Some(fork { Prompt.run(blocks)? })
+        defer cancel_pending(move pending)
+        loop {
+            let is_finished = if pending is .Some(task) { task.is_finished() } else { false }
+            if is_finished {
+                let finished = move pending
+                pending = .None
+                let .Some(task) = move finished else { return true }
+                match std.tasks.Task.join(move task) {
+                    .Ok(answer) => {
+                        write_line(acp.encode_text_update(session_id, answer))?
+                        if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { write_line(json)? }
+                    },
+                    .Err(PromptError { message }) => {
+                        if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                    }
+                }
+                return false
+            }
+            match reader.next(mut poller, .Some(10000000))? {
+                .Waiting => (),
+                .Eof => {
+                    let abandoned = move pending
+                    pending = .None
+                    cancel_pending(move abandoned)
+                    if reader.framer.has_partial() {
+                        write_line(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))?
+                    }
+                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                    return true
+                },
+                .Record(.TooLarge) => {
+                    let abandoned = move pending
+                    pending = .None
+                    cancel_pending(move abandoned)
+                    write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB; connection closed"))?
+                    return true
+                },
+                .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
+                .Record(.Line(line)) => {
+                    match adapter.accept(line) {
+                        .Cancel { session_id: cancelled_session } => {
+                            let abandoned = move pending
+                            pending = .None
+                            cancel_pending(move abandoned)
+                            if adapter.complete_prompt(cancelled_session, .Cancelled) is .Some(json) { write_line(json)? }
+                            return false
+                        },
+                        .Reply(json) => write_line(json)?,
+                        .Ignore => (),
+                        .NewSession { id, cwd } => write_line(acp.encode_error(.Some(id), -32600, "Session already active"))?,
+                        .Prompt { id, session_id: other_session, blocks: other_blocks } => write_line(acp.encode_error(.Some(id), -32600, "Prompt already active"))?
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Prompt }
+    fails { std.sys.IoError, InvalidRoot } {
+    if !root.starts_with("/") || root.contains("\u{0}") { fail InvalidRoot {} }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let adapter = acp.Adapter.new()
+    let reader = Reader.new()
+    loop {
+        match reader.next(mut poller, .None)? {
+            .Waiting => (),
+            .Eof => {
+                if reader.framer.has_partial() { write_line(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))? }
+                return
+            },
+            .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
+            .Record(.TooLarge) => {
+                write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB; connection closed"))?
+                return
+            },
+            .Record(.Line(line)) => {
+                match adapter.accept(line) {
+                    .Prompt { id, session_id, blocks } => {
+                        if run_active(mut adapter, session_id, blocks, mut reader, mut poller)? { return }
+                    },
+                    .Reply(json) => write_line(json)?,
+                    .NewSession { id, cwd } => {
+                        let response = if cwd == root { adapter.open_session("session-1") }
+                            else { adapter.reject_session("cwd does not match the preauthorized root") }
+                        if response is .Some(json) { write_line(json)? }
+                    },
+                    .Cancel { session_id } => {
+                        if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                    },
+                    .Ignore => ()
+                }
+            }
+        }
+    }
+}

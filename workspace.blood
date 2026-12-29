@@ -7,5 +7,6 @@ Workspace {
         "host/local"
         "host/checks"
         "pkg/runtime"
+        "clients/stdio"
     ]
 }

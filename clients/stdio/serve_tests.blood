@@ -1,0 +1,109 @@
+namespace acpstdio
+
+layer Echo: Prompt {
+    fn run(blocks: Vec<acp.Block>) -> str {
+        let answer = ""
+        for block in blocks {
+            match block { .Text(text) => answer.push(text), .ResourceLink { uri, name, source_json } => answer.push(name) }
+        }
+        answer
+    }
+}
+
+layer Broken: Prompt {
+    fn run(blocks: Vec<acp.Block>) -> str fails { PromptError } {
+        fail PromptError { message: "Provider unavailable" }
+    }
+}
+
+fn seed() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/project\",\"mcpServers\":[]}}\n"
+}
+
+fn prompt_record() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"turn\",\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"session-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello λ\"}]}}\n"
+}
+
+test "framer accepts partial multibyte UTF-8" {
+    let framer = Framer.new(20)
+    assert framer.push(206).is_none()
+    assert framer.has_partial()
+    assert framer.push(187).is_none()
+    match framer.push(10) {
+        .Some(.Line(text)) => assert text == "λ", _ => assert false
+    }
+    assert !framer.has_partial()
+}
+
+test "framer bound accepts below and at and refuses above" {
+    for count in [3u64, 4u64] {
+        let framer = Framer.new(4)
+        let at: u64 = 0
+        while at < count { assert framer.push(120).is_none(); at += 1 }
+        match framer.push(10) { .Some(.Line(text)) => assert text.len() == count, _ => assert false }
+    }
+    let framer = Framer.new(4)
+    for byte in [120u8, 120u8, 120u8, 120u8] { assert framer.push(byte).is_none() }
+    match framer.push(120) { .Some(.TooLarge) => (), _ => assert false }
+    assert framer.stopped
+    assert framer.push(10).is_none()
+}
+
+test "invalid UTF-8 record clears frame" {
+    let framer = Framer.new(20)
+    framer.push(255)
+    match framer.push(10) { .Some(.InvalidUtf8) => (), _ => assert false }
+    assert !framer.has_partial()
+    framer.push(120)
+    match framer.push(10) { .Some(.Line(text)) => assert text == "x", _ => assert false }
+}
+
+test "stdio serves a prompt and frames every output" {
+    provide { std.sys.Stdio.Capture, Echo } {
+        std.sys.Stdio.Capture.feed_text(seed())
+        std.sys.Stdio.Capture.feed_text(prompt_record())
+        serve("/tmp/project")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.ends_with("\n")
+        assert output.contains("hello λ")
+        assert output.contains("\"stopReason\":\"end_turn\"")
+        let count: u64 = 0
+        for line in output.lines() {
+            if !line.is_empty() { std.json.Doc.parse(line)?; count += 1 }
+        }
+        assert count == 4
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "stdio refuses a different root" {
+    provide { std.sys.Stdio.Capture, Echo } {
+        std.sys.Stdio.Capture.feed_text(seed())
+        serve("/tmp/other")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("cwd does not match the preauthorized root")
+        assert !output.contains("\"sessionId\":\"session-1\"")
+    }
+}
+
+test "stdio reports callback failure without success" {
+    provide { std.sys.Stdio.Capture, Broken } {
+        std.sys.Stdio.Capture.feed_text(seed())
+        std.sys.Stdio.Capture.feed_text(prompt_record())
+        serve("/tmp/project")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Provider unavailable")
+        assert output.contains("-32603")
+        assert !output.contains("end_turn")
+    }
+}
+
+test "malformed and incomplete records report errors" {
+    provide { std.sys.Stdio.Capture, Echo } {
+        std.sys.Stdio.Capture.feed_text("{bad}\n{}")
+        serve("/tmp/project")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Parse error")
+        assert output.contains("Incomplete NDJSON record at EOF")
+    }
+}
