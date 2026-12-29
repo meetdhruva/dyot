@@ -16,7 +16,7 @@ pub struct Reply {
     model: str
     content: str
     terminal: bool
-    done_reason: str
+    done_reason: Option<str>
     prompt_tokens: u64
     output_tokens: u64
 }
@@ -59,8 +59,12 @@ pub fn decode_reply(body: str) -> Reply fails { Error } {
         if root.opt_str("error")? is .Some(message) { fail Error.Server { message } }
         let terminal = root.field("done")?.as_bool()?
         if !terminal { fail Error.MalformedReply }
-        let reason = root.field("done_reason")?.as_str()?
-        if reason != "stop" { fail Error.MalformedReply }
+        let reason: Option<str> = .None
+        if root.get_field("done_reason")? is .Some(value) {
+            let text = value.as_str()?
+            if text != "stop" { fail Error.MalformedReply }
+            reason = .Some(text)
+        }
         let message = root.field("message")?
         if message.field("role")?.as_str()? != "assistant" { fail Error.MalformedReply }
         if message.opt_field("tool_calls")? is .Some(_) { fail Error.MalformedReply }
