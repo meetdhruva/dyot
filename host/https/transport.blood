@@ -40,38 +40,53 @@ priv fn quote_config(value: str) -> str fails { Error } {
     "\"$escaped\""
 }
 
+priv fn request_headers(route: hosted.Route, key: str) -> str fails { Error } {
+    let config = "header = \"Accept: application/json\"\nheader = \"User-Agent: Dyot/${identity.VERSION}\"\n"
+    if route == .Anthropic {
+        if !valid_key(key) { fail Error.InvalidInput }
+        config.push("header = ${quote_config("x-api-key: $key")?}\n")
+        config.push("header = \"anthropic-version: $ANTHROPIC_VERSION\"\n")
+    }
+    config
+}
+
 priv fn encode_config(route: hosted.Route, key: str, session_id: str, body: str) -> str fails { Error } {
     if !valid_key(key) || !valid_session(session_id) || body.is_empty() || body.len() > inference.MAX_REQUEST_BYTES { fail Error.InvalidInput }
     if body.contains(key) { fail Error.CredentialReflection }
     let document = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: hosted.MAX_JSON_DEPTH, surrogates: .Reject }) catch { std.json.Bad { .. } => fail Error.InvalidInput }
     if !document.root().is_object() { fail Error.InvalidInput }
-    if document.encode().contains(key) { fail Error.CredentialReflection }
-    let config = "header = \"Content-Type: application/json\"\nheader = \"Accept: application/json\"\nheader = \"User-Agent: Dyot/${identity.VERSION}\"\n"
-    match route {
-        .OpenCodeGo => {
-            config.push("header = ${quote_config("Authorization: Bearer $key")?}\n")
-            config.push("header = ${quote_config("x-opencode-session: $session_id")?}\n")
-        },
-        .Anthropic => {
-            config.push("header = ${quote_config("x-api-key: $key")?}\n")
-            config.push("header = \"anthropic-version: $ANTHROPIC_VERSION\"\n")
-        }
+    if contains_key(document.encode(), key) { fail Error.CredentialReflection }
+    let config = "header = \"Content-Type: application/json\"\n"
+    config.push(request_headers(route, key)?)
+    if route == .OpenCodeGo {
+        config.push("header = ${quote_config("Authorization: Bearer $key")?}\n")
+        config.push("header = ${quote_config("x-opencode-session: $session_id")?}\n")
     }
     config.push("data-raw = ${quote_config(body)?}\n")
     config
 }
 
-priv fn curl_command(route: hosted.Route) -> std.sys.Command {
-    let endpoint = match route {
-        .OpenCodeGo => "https://opencode.ai/inference/go/openai/v1/chat/completions",
-        .Anthropic => "https://api.anthropic.com/v1/messages"
+@derive(Copy)
+priv enum Operation { Completion(hosted.Route), Catalog(hosted.Route) }
+
+priv fn request_command(operation: Operation) -> std.sys.Command {
+    let endpoint = match operation {
+        .Completion(.OpenCodeGo) => "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        .Completion(.Anthropic) => "https://api.anthropic.com/v1/messages",
+        .Catalog(.OpenCodeGo) => "https://opencode.ai/inference/go/v1/models",
+        .Catalog(.Anthropic) => "https://api.anthropic.com/v1/models?limit=${hosted.MAX_CATALOG_ENTRIES}&lifecycle%5B%5D=active"
     }
+    let method = match operation { .Completion(_) => "POST", .Catalog(_) => "GET" }
     let command = std.sys.command("/usr/bin/curl")
     command.cwd = "/"
     command.env = .Some([])
     command.timeout_ns = TIMEOUT_NS
-    command.args = ["-q", "--silent", "--no-show-error", "--config", "-", "--proxy", "", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--connect-timeout", "$CURL_CONNECT_TIMEOUT_SECONDS", "--max-time", "$CURL_REQUEST_TIMEOUT_SECONDS", "--max-filesize", "${inference.MAX_RESPONSE_BYTES}", "--request", "POST", "--url", endpoint.clone(), "--write-out", "\n%{http_code}"]
+    command.args = ["-q", "--silent", "--no-show-error", "--config", "-", "--proxy", "", "--noproxy", "*", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "0", "--connect-timeout", "$CURL_CONNECT_TIMEOUT_SECONDS", "--max-time", "$CURL_REQUEST_TIMEOUT_SECONDS", "--max-filesize", "${inference.MAX_RESPONSE_BYTES}", "--request", method, "--url", endpoint.clone(), "--write-out", "\n%{http_code}"]
     move command
+}
+
+priv fn contains_key(text: str, key: str) -> bool {
+    !key.is_empty() && text.contains(key)
 }
 
 priv fn check_budget(started_ns: u64) needs { std.sys.Clock } fails { Error } {
@@ -80,7 +95,7 @@ priv fn check_budget(started_ns: u64) needs { std.sys.Clock } fails { Error } {
 }
 
 priv fn decode_response(response: str, key: str) -> str fails { Error } {
-    if response.contains(key) { fail Error.CredentialReflection }
+    if contains_key(response, key) { fail Error.CredentialReflection }
     if response.len() < STATUS_SUFFIX_BYTES || response.byte(response.len() - STATUS_SUFFIX_BYTES) != 10 { fail Error.MalformedResponse }
     for index in response.len() - STATUS_CODE_DIGITS..response.len() {
         if !std.text.is_ascii_digit(response.byte(index)) { fail Error.MalformedResponse }
@@ -94,7 +109,7 @@ priv fn decode_response(response: str, key: str) -> str fails { Error } {
     if body.is_empty() { fail Error.MalformedResponse }
     let document = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: hosted.MAX_JSON_DEPTH, surrogates: .Reject }) catch { std.json.Bad { .. } => fail Error.MalformedResponse }
     if !document.root().is_object() { fail Error.MalformedResponse }
-    if document.encode().contains(key) { fail Error.CredentialReflection }
+    if contains_key(document.encode(), key) { fail Error.CredentialReflection }
     body
 }
 
@@ -148,9 +163,15 @@ priv fn post(route: hosted.Route, key: str, session_id: str, body: str) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
 {
     let config = encode_config(route, key, session_id, body)?
+    send_request(request_command(.Completion(route)), config, key)?
+}
+
+priv fn send_request(command: std.sys.Command, config: str, key: str) -> str
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
     if std.tasks.scope_cancelled() { fail Error.Cancelled }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = std.sys.spawn_io(curl_command(route), options) catch { std.sys.IoError { .. } => fail Error.SpawnFailed }
+    let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => fail Error.SpawnFailed }
     exchange(move child, config, key)?
 }
 
@@ -159,7 +180,7 @@ priv fn check_content(content: str, key: str) fails { Error } {
     let document = std.json.Doc.parse_with(content, std.json.ParseOptions { max_depth: 2, surrogates: .Reject }) catch {
         std.json.Bad { .. } => { return }
     }
-    if document.encode().contains(key) { fail Error.CredentialReflection }
+    if contains_key(document.encode(), key) { fail Error.CredentialReflection }
 }
 
 pub fn Session.complete(session: Session, system_prompt: str, request: str, schema: str) -> hosted.Reply

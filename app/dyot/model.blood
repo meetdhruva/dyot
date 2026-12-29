@@ -9,6 +9,43 @@ priv fn preferences(options: dyotcli.Options) -> hosted.Preferences {
     }
 }
 
+priv fn list_models(options: dyotcli.Options) -> str
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.os.Libc }
+    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+{
+    if !options.live_catalog { return hosted.describe(options.provider)? }
+    let route = hosted.catalog_route(options.provider, options.key_fd >= inference.MIN_KEY_FD)?
+    let body = if route.catalog_requires_key() {
+        let account = inferencehttp.read_account(route, options.key_fd)?
+        account.catalog()?
+    } else {
+        inferencehttp.public_catalog(route)?
+    }
+    hosted.describe_live(route, body)?
+}
+
+priv fn start_session(plan: hosted.Plan, key_fd: i32) -> inferencehttp.Session
+    needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+{
+    let account = inferencehttp.read_account(plan.route(), key_fd)?
+    let selection = match plan {
+        .Ready(known) => known.clone()
+        .Discover(query) => query.select(account.catalog()?)?
+    }
+    account.open_session(selection)?
+}
+
+priv fn catalog_error(reason: inferencehttp.Error) -> str {
+    let message = match reason {
+        .IoFailed => "Check your connection.",
+        .Cancelled => "Lookup cancelled.",
+        .Timeout => "Lookup timed out.",
+        _ => transport_error(reason)
+    }
+    "Model catalog lookup failed. $message No task was sent."
+}
+
 priv fn transport_error(reason: inferencehttp.Error) -> str {
     match reason {
         .InvalidInput => "Cannot prepare a bounded request. Check the credential and input sizes.",

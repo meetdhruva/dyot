@@ -290,3 +290,74 @@ test "hosted output numeric interpretation belongs to application resolution" {
         assert parse(args)?.max_output_tokens == value
     }
 }
+
+test "catalog lookup remains offline unless explicitly selected" {
+    assert !parse([])?.live_catalog
+    assert !parse(["models"])?.live_catalog
+    assert !parse(run_args())?.live_catalog
+    assert !parse(hosted_args("catalog-provider", std.text.show(inference.MIN_KEY_FD)))?.live_catalog
+    for value in ["offline", "LIVE", "Live", "auto", "", "live\n", "live "] {
+        assert (try parse(["models", "--provider", "catalog-provider", "--catalog", value.clone()])).is_err()
+    }
+    assert (try parse(["models", "--provider", "catalog-provider", "--catalog"])).is_err()
+    assert (try parse(["models", "--provider", "catalog-provider", "--catalog", "live", "--catalog", "live"])).is_err()
+}
+
+test "live models lookup needs a provider and permits only explicit credential syntax" {
+    assert (try parse(["models", "--catalog", "live"])).is_err()
+    assert (try parse(["models", "--key-fd", std.text.show(inference.MIN_KEY_FD)])).is_err()
+    assert (try parse(["models", "--provider", "catalog-provider", "--key-fd", std.text.show(inference.MIN_KEY_FD)])).is_err()
+    let anonymous = parse(["models", "--provider", "catalog-provider", "--catalog", "live"])?
+    assert anonymous.live_catalog && anonymous.key_fd == -1
+    let credentialed = parse(["models", "--key-fd", std.text.show(inference.MIN_KEY_FD), "--catalog", "live", "--provider", "catalog-provider"])?
+    assert credentialed.live_catalog && credentialed.key_fd == inference.MIN_KEY_FD
+    assert credentialed.root.is_empty() && credentialed.file.is_empty()
+    for value in ["-1", "2", "1024", "1.5", "18446744073709551616"] {
+        assert (try parse(["models", "--provider", "catalog-provider", "--catalog", "live", "--key-fd", value.clone()])).is_err()
+    }
+}
+
+test "live hosted commands require explicit provider credential and model" {
+    for command in ["run", "edit", "acp"] {
+        let full: Vec<str> = [command.clone(), "--root", "/work/demo", "--file", "rules.blood", "--provider", "catalog-provider", "--key-fd", std.text.show(inference.MIN_KEY_FD), "--model", "explicit-model", "--catalog", "live"]
+        if command == "run" {
+            full.push("--prompt")
+            full.push("Fix threshold")
+        }
+        if command == "edit" {
+            for value in ["--tests", "rules_tests.blood", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--output", "reviewed.blood"] { full.push(value.clone()) }
+        }
+        let options = parse(full)?
+        assert options.live_catalog && options.model == "explicit-model"
+        for missing in [5u64, 7u64, 9u64] {
+            let args = Vec.new<str>()
+            for index in 0..full.len() {
+                if index != missing && index != missing + 1 { args.push(full[index].clone()) }
+            }
+            assert (try parse(args)).is_err()
+        }
+        full.push("--port")
+        full.push("11434")
+        assert (try parse(full)).is_err()
+    }
+}
+
+test "live catalog flags cannot broaden local verify help or version commands" {
+    let local = run_args()
+    local.push("--catalog")
+    local.push("live")
+    assert (try parse(local)).is_err()
+    let verify = verify_args()
+    verify.push("--catalog")
+    verify.push("live")
+    assert (try parse(verify)).is_err()
+    for command in ["--help", "--version"] {
+        assert (try parse([command.clone(), "--catalog", "live"])).is_err()
+    }
+    let text = help("catalog fixture")
+    assert text.contains("offline by default")
+    assert text.contains("dyot models --provider PROVIDER --catalog live")
+    assert text.contains("no task or source file")
+    assert text.contains("default model or output budget")
+    assert text.contains("/usr/bin/curl")
+}

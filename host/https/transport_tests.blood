@@ -14,7 +14,7 @@ priv fn fake_child(script: str) -> std.sys.IoChild needs { std.sys.Process } fai
 
 test "curl command pins endpoints and excludes inherited context" {
     for route in [hosted.Route.OpenCodeGo, hosted.Route.Anthropic] {
-        let command = curl_command(route)
+        let command = request_command(.Completion(route))
         assert command.program == "/usr/bin/curl"
         assert command.cwd == "/"
         assert command.env is .Some(values) && values.is_empty()

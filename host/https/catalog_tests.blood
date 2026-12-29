@@ -1,0 +1,73 @@
+namespace inferencehttp
+
+test "catalog GET commands contain only fixed public routes and limits" {
+    for route in [hosted.Route.OpenCodeGo, hosted.Route.Anthropic] {
+        let command = request_command(.Catalog(route))
+        assert command.program == "/usr/bin/curl"
+        assert command.args[0] == "-q"
+        assert command.cwd == "/"
+        assert command.env is .Some(values) && values.is_empty()
+        assert command.args.contains("GET") && !command.args.contains("POST")
+        assert !command.args.contains("--location") && !command.args.contains("--data")
+        assert command.args.contains("--proxy") && command.args.contains("--noproxy")
+        let endpoint = if route == .OpenCodeGo { "https://opencode.ai/inference/go/v1/models" } else { "https://api.anthropic.com/v1/models?limit=1000&lifecycle%5B%5D=active" }
+        assert command.args.contains(endpoint)
+        for argument in command.args {
+            assert !argument.contains(FAKE_KEY)
+            assert !argument.contains(FAKE_SESSION)
+            assert !argument.contains("selected-source")
+        }
+    }
+}
+
+test "Go catalog config is anonymous even with an account key" {
+    let anonymous = request_headers(.OpenCodeGo, "")?
+    let through_account = request_headers(.OpenCodeGo, FAKE_KEY)?
+    assert anonymous == through_account
+    assert !through_account.contains(FAKE_KEY)
+    assert !through_account.contains("Authorization:")
+    assert !through_account.contains("x-api-key:")
+    assert !through_account.contains("x-opencode-session:")
+    assert !through_account.contains("data-raw")
+    assert !through_account.contains("anthropic-version:")
+    assert through_account.contains("User-Agent: Dyot/${identity.VERSION}")
+    let anthropic = request_headers(.Anthropic, FAKE_KEY)?
+    assert anthropic.contains("x-api-key: $FAKE_KEY")
+    assert anthropic.contains("anthropic-version: $ANTHROPIC_VERSION")
+    assert !anthropic.contains("Authorization:")
+    assert !anthropic.contains("x-opencode-session:")
+    assert !anthropic.contains("data-raw")
+    assert (try request_headers(.Anthropic, "")) is .Err(Error.InvalidInput)
+    assert (try request_headers(.Anthropic, "unsafe\nheader")) is .Err(Error.InvalidInput)
+}
+
+test "anonymous catalog exchange accepts empty key but account reflection still fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert (try public_catalog(.Anthropic)) is .Err(Error.InvalidInput)
+        let child = fake_child("cat >/dev/null; printf '{\"data\":[]}\\n200'")?
+        assert exchange(move child, request_headers(.OpenCodeGo, "")?, "")? == "{\"data\":[]}"
+        let child = fake_child("cat >/dev/null; printf '{\"message\":\"fake-dyot-token-for-offline-tests\"}\\n200'")?
+        assert (try exchange(move child, request_headers(.OpenCodeGo, FAKE_KEY)?, FAKE_KEY)) is .Err(Error.CredentialReflection)
+        assert decode_response("{\"data\":[]}\n200", "")? == "{\"data\":[]}"
+        assert (try decode_response("{}\n401", "")) is .Err(Error.HttpStatus(401))
+    }
+}
+
+test "account sessions reject a mismatched route and retain the account for fresh sessions" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.Host, std.tasks.PoolTasks } {
+        let raw = dummy_credential_pipe("dummy-account-token")?
+        let account = read_account(.OpenCodeGo, raw)?
+        assert (try std.os.fcntl_nonblocking(raw, true)).is_err()
+        let wrong = hosted.resolve(hosted.Preferences { provider: "anthropic" })?
+        let .Err(error) = try account.open_session(wrong) else { assert false; return }
+        assert !error.message.contains(account.key)
+        let selected = hosted.resolve(hosted.Preferences { provider: "opencode-go" })?
+        let first = account.open_session(selected)?
+        let second = account.open_session(selected)?
+        assert first.selection.route() == account.route
+        assert second.selection.route() == account.route
+        assert first.session_id != second.session_id
+        assert first.key == account.key && second.key == account.key
+        assert request_headers(account.route, account.key)? == request_headers(.OpenCodeGo, "")?
+    }
+}

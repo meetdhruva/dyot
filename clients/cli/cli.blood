@@ -11,6 +11,7 @@ pub struct Options {
     file: str,
     model: str,
     provider: str,
+    live_catalog: bool,
     thinking: str,
     max_output_tokens: str,
     key_fd: i32,
@@ -74,8 +75,8 @@ priv fn is_model(value: str) -> bool {
 priv fn allows(mode: Mode, flag: str) -> bool {
     match flag {
         "--root" | "--file" => mode is .Run | .Edit | .Acp | .Verify,
-        "--provider" => mode is .Run | .Edit | .Acp | .Models,
-        "--model" | "--port" | "--key-fd" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
+        "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
+        "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
         "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .Edit,
         _ => false
@@ -83,7 +84,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
 }
 
 pub fn parse(args: [str]) -> Options fails { Invalid } {
-    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", thinking: "", max_output_tokens: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
+    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", live_catalog: false, thinking: "", max_output_tokens: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
     if args.is_empty() { return move options }
     options.mode = match args[0] {
         "--help" => .Help,
@@ -114,6 +115,10 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--file" => options.file = value.clone(),
             "--model" => options.model = value.clone(),
             "--provider" => options.provider = value.clone(),
+            "--catalog" => {
+                if value != "live" { fail Invalid { message: "--catalog accepts only live." } }
+                options.live_catalog = true
+            },
             "--thinking" => options.thinking = value.clone(),
             "--max-output-tokens" => options.max_output_tokens = value.clone(),
             "--key-fd" => {
@@ -142,7 +147,15 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         seen.push(flag.clone())
         index = index + 2
     }
-    if options.mode == .Models { return move options }
+    if options.mode == .Models {
+        if options.live_catalog {
+            if !seen.contains("--provider") { fail Invalid { message: "Live catalog inspection requires --provider." } }
+        } else if seen.contains("--key-fd") { fail Invalid { message: "Credential input requires an explicit live catalog lookup." } }
+        return move options
+    }
+    if options.live_catalog && (!seen.contains("--provider") || !seen.contains("--key-fd") || !seen.contains("--model")) {
+        fail Invalid { message: "Live catalog inference requires --provider, --key-fd and an explicit --model." }
+    }
     for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
         let required = allows(options.mode, flag) && !(flag == "--prompt" && options.mode == .Edit)
         if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }

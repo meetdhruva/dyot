@@ -1,0 +1,80 @@
+namespace hosted
+
+pub struct LiveQuery {
+    priv provider: Provider
+    priv model: str
+    priv thinking: Thinking
+    priv max_output_tokens: u64
+}
+
+pub enum Plan { Ready(Selection), Discover(LiveQuery) }
+
+pub fn Plan.route(plan: Plan) -> Route {
+    match plan {
+        .Ready(selection) => selection.route()
+        .Discover(query) => query.provider.route
+    }
+}
+
+pub fn Route.catalog_requires_key(route: Route) -> bool {
+    match route {
+        .OpenCodeGo => false
+        .Anthropic => true
+    }
+}
+
+pub fn catalog_route(provider: str, has_credential: bool) -> Route fails { InvalidSelection } {
+    let route = provider_for(provider)?.route
+    if route.catalog_requires_key() != has_credential {
+        if has_credential { fail InvalidSelection { message: "This model catalog is public. Omit --key-fd." } }
+        fail InvalidSelection { message: "This model catalog requires a credential pipe. Supply --key-fd." }
+    }
+    route
+}
+
+pub fn prepare(preferences: Preferences, live: bool) -> Plan fails { InvalidSelection } {
+    if !live { return .Ready(resolve(preferences)?) }
+    let provider = provider_for(preferences.provider)?
+    let id = preferences.model
+    let prefix = match provider.route {
+        .OpenCodeGo => GO_MODEL_PREFIX
+        .Anthropic => ANTHROPIC_MODEL_PREFIX
+    }
+    if !valid_model_id(id) || !id.starts_with(prefix) || id.len() == prefix.len() {
+        fail InvalidSelection { message: "A live lookup requires a compatible --model ID for this provider." }
+    }
+    let thinking = select_thinking(provider, preferences.thinking)?
+    let limit = select_output_limit(preferences.max_output_tokens)?
+    .Discover(LiveQuery { provider: move provider, model: id.clone(), thinking, max_output_tokens: limit })
+}
+
+priv fn read_catalog(route: Route, body: str) -> Vec<Model> fails { CatalogError } {
+    compatible_models(route, body) catch {
+        InvalidSelection { message } => fail CatalogError { message }
+    }
+}
+
+pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { InvalidSelection, CatalogError } {
+    let route = query.provider.route
+    for model in read_catalog(route, body)? {
+        if model.id != query.model { continue }
+        check_model(model, query.thinking, query.max_output_tokens)?
+        return Selection {
+            route
+            model: model.id.clone()
+            thinking: query.thinking
+            max_output_tokens: query.max_output_tokens
+        }
+    }
+    fail InvalidSelection { message: "The selected ID is absent or incompatible. Inspect dyot models --provider ${query.provider.id} --catalog live." }
+}
+
+pub fn describe_live(route: Route, body: str) -> str fails { CatalogError } {
+    let text = "Compatible models from this lookup. Select an exact ID with --model.\n"
+    for model in read_catalog(route, body)? {
+        let required = if route == .OpenCodeGo && !model.modes.contains(Thinking.Off) { " (required)" } else { "" }
+        text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens 1..${model.max_output_tokens}\n")
+    }
+    text.push("The default output limit is $DEFAULT_OUTPUT_TOKENS, including thinking. Account access may vary.\n")
+    text
+}

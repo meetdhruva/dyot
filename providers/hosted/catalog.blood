@@ -1,0 +1,190 @@
+namespace hosted
+
+pub const MAX_CATALOG_ENTRIES: u64 = 1000
+priv const MAX_CAPABILITY_VALUES: u64 = 32
+priv const GO_VENDOR: str = "deepseek/"
+priv const GO_MODEL_PREFIX: str = "deepseek-"
+priv const ANTHROPIC_MODEL_PREFIX: str = "claude-"
+
+priv fn invalid_catalog() -> InvalidSelection {
+    InvalidSelection { message: "Model catalog is malformed, incomplete, or has no compatible models." }
+}
+
+priv fn valid_model_id(value: str) -> bool {
+    if value.is_empty() || value.len() > inference.MAX_MODEL_ID_BYTES { return false }
+    for byte in std.bytes.of_str(value) {
+        if !((byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 46 || byte == 95) { return false }
+    }
+    let first = value.byte(0)
+    (first >= 97 && first <= 122) || (first >= 48 && first <= 57)
+}
+
+priv fn catalog_object(root: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { InvalidSelection, std.json.Bad } {
+    let .Some(value) = root.get_field(key)? else { return .None }
+    if value.kind()? == .Null { return .None }
+    if value.kind()? != .Object { fail invalid_catalog() }
+    .Some(value)
+}
+
+priv fn catalog_string(root: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(value) = root.get_field(key)? else { return .None }
+    if value.kind()? == .Null { return .None }
+    .Some(value.as_str()?)
+}
+
+priv fn catalog_flag(root: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    let .Some(value) = root.get_field(key)? else { return .None }
+    if value.kind()? == .Null { return .None }
+    .Some(value.as_bool()?)
+}
+
+priv fn catalog_support(root: std.json.Cursor, key: str) -> bool fails { InvalidSelection, std.json.Bad } {
+    let .Some(value) = catalog_object(root, key)? else { return false }
+    catalog_flag(value, "supported")?.unwrap_or(false)
+}
+
+priv fn catalog_strings(root: std.json.Cursor, key: str) -> Vec<str> fails { InvalidSelection, std.json.Bad } {
+    let values: Vec<str> = []
+    let .Some(items) = root.get_field(key)? else { return values }
+    if items.kind()? == .Null { return values }
+    loop {
+        let .Some(value) = items.next_elem()? else { break }
+        if values.len() >= MAX_CAPABILITY_VALUES { fail invalid_catalog() }
+        let text = value.as_str()?
+        if values.contains(text) { fail invalid_catalog() }
+        values.push(text)
+    }
+    values
+}
+
+priv fn catalog_limit(root: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(value) = root.get_field(key)? else { return .None }
+    if value.kind()? == .Null { return .None }
+    let count = value.as_u64()?
+    if count == 0 { return .None }
+    .Some(std.num.min(count, MAX_OUTPUT_TOKENS))
+}
+
+priv fn compiled_off(route: Route, model_id: str) -> bool {
+    for provider in providers() {
+        if provider.route != route { continue }
+        for model in provider.models {
+            if model.id == model_id { return model.modes.contains(Thinking.Off) }
+        }
+    }
+    false
+}
+
+priv fn go_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
+    if !id.starts_with(GO_MODEL_PREFIX) { return .None }
+    let .Some(family) = catalog_string(item, "family")? else { return .None }
+    if !family.starts_with(GO_MODEL_PREFIX) { return .None }
+    let .Some(canonical) = catalog_string(item, "canonical_id")? else { return .None }
+    if !canonical.starts_with(GO_VENDOR) { return .None }
+    if !valid_model_id(id) || !valid_model_id(canonical[GO_VENDOR.len()..canonical.len()]) { fail invalid_catalog() }
+    if !canonical[GO_VENDOR.len()..canonical.len()].starts_with(GO_MODEL_PREFIX) { return .None }
+    if catalog_string(item, "object")? != .Some("model") || catalog_string(item, "type")? != .Some("chat") { return .None }
+    let .Some(api) = catalog_object(item, "api")? else { return .None }
+    if catalog_object(api, "chat-completions")?.is_none() { return .None }
+    let .Some(modalities) = catalog_object(item, "modalities")? else { return .None }
+    let input = catalog_strings(modalities, "input")?
+    let output = catalog_strings(modalities, "output")?
+    if !input.contains("text") || !output.contains("text") { return .None }
+    let .Some(capabilities) = catalog_object(item, "capabilities")? else { return .None }
+    if catalog_flag(capabilities, "structured_output")? != .Some(true) { return .None }
+    let .Some(reasoning) = catalog_object(capabilities, "reasoning")? else { return .None }
+    if catalog_flag(reasoning, "supported")? != .Some(true) { return .None }
+    let efforts = catalog_strings(reasoning, "effort")?
+    let positive: Vec<Thinking> = []
+    for mode in available_efforts(.OpenCodeGo) {
+        if efforts.contains(effort_name(mode)) { positive.push(mode) }
+    }
+    if positive.is_empty() { return .None }
+    let .Some(limit) = catalog_object(item, "limit")? else { return .None }
+    let .Some(max_output_tokens) = catalog_limit(limit, "output")? else { return .None }
+    let modes: Vec<Thinking> = []
+    let toggle = catalog_flag(reasoning, "toggle")?
+    if toggle == .Some(true) || (toggle.is_none() && compiled_off(.OpenCodeGo, id)) { modes.push(.Off) }
+    for mode in positive { modes.push(mode) }
+    .Some(Model { id: id.clone(), modes, max_output_tokens })
+}
+
+priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
+    if catalog_string(item, "type")? != .Some("model") || catalog_string(item, "lifecycle")? != .Some("active") { return .None }
+    let .Some(line) = catalog_string(item, "line")? else { return .None }
+    if line != "haiku" && line != "sonnet" && line != "opus" { return .None }
+    if !valid_model_id(id) { fail invalid_catalog() }
+    if !id.starts_with("${ANTHROPIC_MODEL_PREFIX}$line-") { return .None }
+    let .Some(capabilities) = catalog_object(item, "capabilities")? else { return .None }
+    if !catalog_support(capabilities, "structured_outputs")? { return .None }
+    let .Some(thinking) = catalog_object(capabilities, "thinking")? else { return .None }
+    if catalog_flag(thinking, "supported")? != .Some(true) { return .None }
+    let .Some(types) = catalog_object(thinking, "types")? else { return .None }
+    if !catalog_support(types, "adaptive")? { return .None }
+    let .Some(effort) = catalog_object(capabilities, "effort")? else { return .None }
+    if catalog_flag(effort, "supported")? != .Some(true) { return .None }
+    let positive: Vec<Thinking> = []
+    for mode in available_efforts(.Anthropic) {
+        if catalog_support(effort, effort_name(mode))? { positive.push(mode) }
+    }
+    if positive.is_empty() { return .None }
+    let modes: Vec<Thinking> = []
+    if catalog_support(types, "disabled")? { modes.push(.Off) }
+    for mode in positive { modes.push(mode) }
+    let .Some(max_output_tokens) = catalog_limit(item, "max_tokens")? else { return .None }
+    .Some(Model { id: id.clone(), modes, max_output_tokens })
+}
+
+priv fn complete_catalog(route: Route, root: std.json.Cursor) fails { InvalidSelection, std.json.Bad } {
+    let allowed: Vec<str> = if route == .OpenCodeGo { ["object", "data"] } else { ["data", "has_more", "first_id", "last_id"] }
+    let fields = root
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        if !allowed.contains(field.key_str()?) { fail invalid_catalog() }
+    }
+    if route == .OpenCodeGo {
+        if root.field("object")?.as_str()? != "list" { fail invalid_catalog() }
+    } else if root.field("has_more")?.as_bool()? { fail invalid_catalog() }
+}
+
+priv fn catalog_edge(root: std.json.Cursor, key: str, id: Option<str>) fails { InvalidSelection, std.json.Bad } {
+    let .Some(value) = root.get_field(key)? else { return }
+    if id is .Some(expected) {
+        if value.as_str()? != expected { fail invalid_catalog() }
+    } else if value.kind()? != .Null { fail invalid_catalog() }
+}
+
+priv fn compatible_models(route: Route, body: str) -> Vec<Model> fails { InvalidSelection } {
+    if body.len() > inference.MAX_RESPONSE_BYTES { fail invalid_catalog() }
+    try {
+        validate_json(body)?
+        let root = std.json.Cursor.new(std.bytes.of_str(body))
+        complete_catalog(route, root)?
+        let data = root.field("data")?
+        let seen: Set<str> = Set.new()
+        let models: Vec<Model> = []
+        let count: u64 = 0
+        let first: Option<str> = .None
+        let last: Option<str> = .None
+        loop {
+            let .Some(item) = data.next_elem()? else { break }
+            count = count + 1
+            if count > MAX_CATALOG_ENTRIES { fail invalid_catalog() }
+            let id = item.field("id")?.as_str()?
+            if !seen.insert(id.clone()) { fail invalid_catalog() }
+            if first.is_none() { first = .Some(id.clone()) }
+            last = .Some(id.clone())
+            let candidate = match route {
+                .OpenCodeGo => go_model(item, id)?
+                .Anthropic => anthropic_model(item, id)?
+            }
+            if candidate is .Some(model) { models.push(model) }
+        }
+        if route == .Anthropic {
+            catalog_edge(root, "first_id", first)?
+            catalog_edge(root, "last_id", last)?
+        }
+        if models.is_empty() { fail invalid_catalog() }
+        models
+    } catch { _ => fail invalid_catalog() }
+}

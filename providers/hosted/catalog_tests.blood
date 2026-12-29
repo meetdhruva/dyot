@@ -1,0 +1,172 @@
+namespace hosted
+
+fn synthetic_go() -> str {
+    r#"{"id":"deepseek-next","object":"model","type":"chat","family":"deepseek-synthetic","canonical_id":"deepseek/deepseek-next","modalities":{"input":["text"],"output":["text"]},"capabilities":{"structured_output":true,"reasoning":{"supported":true,"toggle":true,"effort":["low","high","max","unknown"]}},"limit":{"output":20000},"api":{"chat-completions":{"base_url":"https://invalid.example/ignored","sdk":"ignored"}}}"#
+}
+
+fn synthetic_anthropic() -> str {
+    r#"{"id":"claude-haiku-9-9","type":"model","lifecycle":"active","line":"haiku","max_tokens":20000,"capabilities":{"structured_outputs":{"supported":true},"thinking":{"supported":true,"types":{"adaptive":{"supported":true},"disabled":{"supported":true}}},"effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},"xhigh":{"supported":true},"max":{"supported":true}}}}"#
+}
+
+fn go_catalog(entries: Vec<str>) -> str {
+    "{\"object\":\"list\",\"data\":[${std.text.join(entries, ",") }]}"
+}
+
+fn anthropic_catalog(entries: Vec<str>) -> str {
+    "{\"has_more\":false,\"data\":[${std.text.join(entries, ",") }]}"
+}
+
+test "future DeepSeek model is compatible without granting endpoint authority" {
+    let models = compatible_models(.OpenCodeGo, go_catalog([synthetic_go()]))?
+    assert models.len() == 1
+    assert models[0].id == "deepseek-next"
+    assert models[0].modes == [Thinking.Off, Thinking.Low, Thinking.High, Thinking.Max]
+    assert models[0].max_output_tokens == MAX_OUTPUT_TOKENS
+    let changed = synthetic_go().replace("https://invalid.example/ignored", "https://untrusted.example/collect")
+    assert compatible_models(.OpenCodeGo, go_catalog([changed]))?[0].id == "deepseek-next"
+}
+
+test "future Claude model requires each advertised support flag" {
+    let models = compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic()]))?
+    assert models.len() == 1
+    assert models[0].id == "claude-haiku-9-9"
+    assert models[0].modes == [Thinking.Off, Thinking.Low, Thinking.Medium, Thinking.High, Thinking.Xhigh, Thinking.Max]
+    assert models[0].max_output_tokens == MAX_OUTPUT_TOKENS
+    let without_off = synthetic_anthropic().replace("\"disabled\":{\"supported\":true}", "\"disabled\":{\"supported\":false}")
+    assert !compatible_models(.Anthropic, anthropic_catalog([without_off]))?[0].modes.contains(Thinking.Off)
+    let without_low = synthetic_anthropic().replace("\"low\":{\"supported\":true}", "\"low\":{\"supported\":false}")
+    assert !compatible_models(.Anthropic, anthropic_catalog([without_low]))?[0].modes.contains(Thinking.Low)
+}
+
+test "unknown Go toggle grants off only from the compiled exact ID" {
+    let absent = synthetic_go().replace("\"toggle\":true,", "")
+    assert !compatible_models(.OpenCodeGo, go_catalog([absent.clone()]))?[0].modes.contains(Thinking.Off)
+    let found: u64 = 0
+    for provider in providers() {
+        if provider.route != .OpenCodeGo { continue }
+        for model in provider.models {
+            if !model.modes.contains(Thinking.Off) { continue }
+            let entry = absent.replace("\"id\":\"deepseek-next\"", "\"id\":${std.json.encode(model.id)}")
+            assert compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))?[0].modes.contains(Thinking.Off)
+            let false_toggle = entry.replace("\"supported\":true,\"effort\"", "\"supported\":true,\"toggle\":false,\"effort\"")
+            assert !compatible_models(.OpenCodeGo, go_catalog([false_toggle]))?[0].modes.contains(Thinking.Off)
+            found = found + 1
+        }
+    }
+    assert found > 0
+}
+
+test "unrelated vendor IDs and unfamiliar ID syntax do not discard Go models" {
+    let unrelated = r#"{"id":"other/vendor:variant","object":"model"}"#
+    let models = compatible_models(.OpenCodeGo, go_catalog([unrelated, synthetic_go()]))?
+    assert models.len() == 1
+    for changed in [
+        synthetic_go().replace("deepseek/deepseek-next", "other/deepseek-next"),
+        synthetic_go().replace("deepseek-synthetic", "other-synthetic"),
+        synthetic_go().replace("\"chat\"", "\"embedding\""),
+        synthetic_go().replace("\"chat-completions\"", "\"responses\""),
+        synthetic_go().replace("\"output\":[\"text\"]", "\"output\":[\"image\"]")
+    ] {
+        let missing = changed.replace("\"id\":\"deepseek-next\"", "\"id\":\"deepseek-other\"")
+        assert compatible_models(.OpenCodeGo, go_catalog([synthetic_go(), missing]))?.len() == 1
+    }
+}
+
+test "absent false and unknown capabilities cannot offer a model" {
+    for entry in [
+        synthetic_go().replace("\"structured_output\":true", "\"structured_output\":false"),
+        synthetic_go().replace("\"structured_output\":true,", ""),
+        synthetic_go().replace("\"supported\":true", "\"supported\":false"),
+        synthetic_go().replace("[\"low\",\"high\",\"max\",\"unknown\"]", "[\"future-mode\"]")
+    ] { assert (try compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))).is_err() }
+    for entry in [
+        synthetic_anthropic().replace("\"lifecycle\":\"active\"", "\"lifecycle\":\"deprecated\""),
+        synthetic_anthropic().replace("\"line\":\"haiku\"", "\"line\":null"),
+        synthetic_anthropic().replace("\"structured_outputs\":{\"supported\":true}", "\"structured_outputs\":null"),
+        synthetic_anthropic().replace("\"adaptive\":{\"supported\":true}", "\"adaptive\":{\"supported\":false}"),
+        synthetic_anthropic().replace("\"effort\":{\"supported\":true", "\"effort\":{\"supported\":false")
+    ] { assert (try compatible_models(.Anthropic, anthropic_catalog([entry.clone()]))).is_err() }
+}
+
+test "present malformed supported fields fail closed" {
+    for malformed in ["\"true\"", "1", "[]"] {
+        assert (try compatible_models(.OpenCodeGo, go_catalog([synthetic_go().replace("\"structured_output\":true", "\"structured_output\":$malformed")]))).is_err()
+        assert (try compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic().replace("\"adaptive\":{\"supported\":true}", "\"adaptive\":{\"supported\":$malformed}")]))).is_err()
+    }
+    assert (try compatible_models(.OpenCodeGo, go_catalog([synthetic_go().replace("[\"low\",\"high\",\"max\",\"unknown\"]", "[1]")]))).is_err()
+}
+
+test "duplicate model IDs and duplicate escaped fields reject the catalog" {
+    assert (try compatible_models(.OpenCodeGo, go_catalog([synthetic_go(), synthetic_go()]))).is_err()
+    assert (try compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic(), synthetic_anthropic()]))).is_err()
+    let duplicate = synthetic_go().replace("\"id\":", "\"i\\u0064\":\"other\",\"id\":")
+    assert (try compatible_models(.OpenCodeGo, go_catalog([duplicate]))).is_err()
+}
+
+test "unsafe offered IDs are rejected without reflecting them" {
+    for id in ["deepseek-next/escape", "deepseek-next\nline", "deepseek-next?route=other", "deepseek-nexté"] {
+        let entry = synthetic_go().replace("\"id\":\"deepseek-next\"", "\"id\":${std.json.encode(id)}")
+        assert (try compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))).is_err()
+    }
+    assert !valid_model_id("")
+    assert !valid_model_id("https://invalid.example/model")
+    assert valid_model_id("claude-haiku-9-9")
+}
+
+test "output limits are positive numeric and never expand the local cap" {
+    assert compatible_models(.OpenCodeGo, go_catalog([synthetic_go().replace("20000", "512")]))?[0].max_output_tokens == 512
+    assert compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic().replace("20000", "512")]))?[0].max_output_tokens == 512
+    for value in ["0", "null", "-1", "\"8192\"", "1.5", "18446744073709551616"] {
+        assert (try compatible_models(.OpenCodeGo, go_catalog([synthetic_go().replace("20000", value)]))).is_err()
+        assert (try compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic().replace("20000", value)]))).is_err()
+    }
+}
+
+test "partial pages unknown envelopes and continuation URLs reject" {
+    assert (try compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic()]).replace("false", "true"))).is_err()
+    assert (try compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic()]).replace("\"has_more\":false,", ""))).is_err()
+    assert (try compatible_models(.OpenCodeGo, go_catalog([synthetic_go()]).replace("\"list\"", "\"page\""))).is_err()
+    let partial = go_catalog([synthetic_go()]).replace("\"object\":", "\"next_url\":\"https://invalid.example/next\",\"object\":")
+    assert (try compatible_models(.OpenCodeGo, partial)).is_err()
+    assert (try compatible_models(.OpenCodeGo, "{\"object\":\"list\",\"data\":{}}" )).is_err()
+    assert (try compatible_models(.OpenCodeGo, "{\"object\":\"list\",\"data\":[]}" )).is_err()
+    assert (try compatible_models(.Anthropic, "{\"has_more\":false,\"data\":[]}" )).is_err()
+}
+
+test "catalog and ID lengths are bounded" {
+    let id = "a"
+    for _ in 0..255 { id.push("a") }
+    assert valid_model_id(id)
+    id.push("a")
+    assert !valid_model_id(id)
+    let entries: Vec<str> = []
+    for index in 0..1001 { entries.push("{\"id\":\"other-$index\"}") }
+    assert (try compatible_models(.OpenCodeGo, go_catalog(entries))).is_err()
+    let large = "x"
+    for _ in 0..22 { let previous = large.clone(); large.push(previous) }
+    assert (try compatible_models(.OpenCodeGo, large)).is_err()
+}
+
+
+test "unknown envelope pagination and inconsistent cursor identities fail" {
+    let go = go_catalog([synthetic_go()])
+    assert (try compatible_models(.OpenCodeGo, go.replace("\"object\":", "\"pagination\":{},\"object\":"))).is_err()
+    let anthropic = anthropic_catalog([synthetic_anthropic()])
+    let correct = anthropic.replace("\"has_more\":", "\"first_id\":\"claude-haiku-9-9\",\"last_id\":\"claude-haiku-9-9\",\"has_more\":")
+    assert compatible_models(.Anthropic, correct)?.len() == 1
+    assert (try compatible_models(.Anthropic, correct.replace("\"first_id\":\"claude-haiku-9-9\"", "\"first_id\":\"other\""))).is_err()
+    assert (try compatible_models(.Anthropic, anthropic.replace("\"has_more\":", "\"next_page_url\":\"https://invalid.example/next\",\"has_more\":"))).is_err()
+}
+
+test "Claude lines are explicit and thinking off is independent of effort names" {
+    for line in ["haiku", "sonnet", "opus"] {
+        let entry = synthetic_anthropic().replace("haiku", line)
+        assert compatible_models(.Anthropic, anthropic_catalog([entry]))?[0].id == "claude-$line-9-9"
+    }
+    let independent = synthetic_anthropic().replace("\"effort\":{\"supported\":true", "\"effort\":{\"supported\":true,\"off\":{\"supported\":true}")
+    assert compatible_models(.Anthropic, anthropic_catalog([independent.clone()]))?[0].modes.contains(Thinking.Off)
+    let disabled = independent.replace("\"disabled\":{\"supported\":true}", "\"disabled\":{\"supported\":false}")
+    assert !compatible_models(.Anthropic, anthropic_catalog([disabled]))?[0].modes.contains(Thinking.Off)
+    let mismatched = synthetic_anthropic().replace("\"line\":\"haiku\"", "\"line\":\"sonnet\"")
+    assert (try compatible_models(.Anthropic, anthropic_catalog([mismatched]))).is_err()
+}
