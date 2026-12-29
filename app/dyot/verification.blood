@@ -19,10 +19,14 @@ priv fn prepare_stage(scratch: str, experiment: runtime.Experiment, source: str)
 @derive(Copy)
 priv enum TrialVersion { Original, Candidate }
 
-priv fn explain_trial(version: TrialVersion, directory: str, error: bloodchecks.CheckError) -> str {
-    let subject = match version { .Original => "original", .Candidate => "candidate" }
+priv fn stage_path(directory: str) -> str {
     let parts = directory.split("/")
     let stage = parts[parts.len() - 1]
+    "--scratch/$stage"
+}
+
+priv fn explain_trial(version: TrialVersion, directory: str, error: bloodchecks.CheckError) -> str {
+    let subject = match version { .Original => "original", .Candidate => "candidate" }
     let reason = match error {
         .InvalidReport => "Check that the source and suite compile with Blood 0.0.26.",
         .NoTests => "Add named tests to the regression suite.",
@@ -33,7 +37,7 @@ priv fn explain_trial(version: TrialVersion, directory: str, error: bloodchecks.
         .SuiteMismatch | .DuplicateTest => "Check the suite path and test names.",
         .InvalidInput | .UnexpectedStatus => "Check the compiler and suite arguments."
     }
-    "Cannot verify the $subject in --scratch/$stage. $reason ($error)"
+    "Cannot verify the $subject in ${stage_path(directory)}. $reason ($error)"
 }
 
 priv fn trial(compiler: str, stage: localfiles.Candidate, tests: str, version: TrialVersion) -> bloodchecks.Trial
@@ -53,20 +57,27 @@ layer Regression(compiler: str, scratch: str): runtime.Verifier needs { std.os.L
             let original = prepare_stage(scratch, experiment, experiment.baseline)?
             let before = trial(compiler, original, experiment.selection.tests, .Original)?
             confirm_stage(original, experiment)?
-            if before.failed == 0 { fail runtime.Rejected { message: "the original suite already passes" } }
+            if before.failure_count() == 0 { fail runtime.Rejected { message: "the original suite already passes" } }
             let changed = prepare_stage(scratch, experiment, experiment.candidate)?
             let after = trial(compiler, changed, experiment.selection.tests, .Candidate)?
             confirm_stage(changed, experiment)?
             confirm_stage(original, experiment)?
-            if !bloodchecks.proves_repair(before, after) {
-                fail runtime.Rejected { message: "the candidate did not pass the same failing suite" }
+            let tests = match bloodchecks.compare_trials(before, after) {
+                .Repaired { tests } => tests.clone(),
+                .AlreadyPassing => fail runtime.Rejected { message: "the original suite already passes" },
+                .DifferentTests => fail runtime.Rejected { message: "the two runs selected different tests. Check the suite and test names" },
+                .Failed { new_failures, still_failing } => {
+                    let message = terminal.failed_tests(new_failures, still_failing)
+                    message.push("\nCompare ${stage_path(original.directory)} (original) and ${stage_path(changed.directory)} (candidate).")
+                    fail runtime.Rejected { message }
+                }
             }
             runtime.Evidence {
                 baseline_directory: original.directory.clone()
                 candidate_directory: changed.directory.clone()
-                tests: after.names.clone()
-                failed_before: before.failed
-                passed_after: after.passed
+                failed_before: before.failure_count()
+                passed_after: tests.len()
+                tests: move tests
             }
         } catch {
             localfiles.Refused { message } => fail runtime.Rejected { message },
