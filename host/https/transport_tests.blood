@@ -72,6 +72,12 @@ test "status framing rejects redirects errors malformed bodies and reflected cre
     assert (try decode_response("{\"message\":\"fake\\u002ddyot-token-for-offline-tests\"}\n200", FAKE_KEY)) is .Err(Error.CredentialReflection)
 }
 
+test "an encoded credential cannot reach the proposal as a decoded field" {
+    let reflected = "{\"summary\":\"fake\\u002ddyot-token-for-offline-tests\",\"find\":\"\",\"replacement\":\"\"}"
+    assert (try check_content(reflected, FAKE_KEY)) is .Err(Error.CredentialReflection)
+    assert (try check_content("unrelated answer", FAKE_KEY)).is_ok()
+}
+
 test "fake child exchanges private input without inheriting stderr" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let child = fake_child("cat >/dev/null; printf 'ignored fake diagnostics' >&2; printf '{\"ok\":true}\\n200'")?

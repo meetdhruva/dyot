@@ -136,7 +136,7 @@ priv fn exchange(move child: std.sys.IoChild, config: str, key: str) -> str
     decode_response(response, key)?
 }
 
-pub fn post(route: hosted.Route, key: str, session_id: str, body: str) -> str
+priv fn post(route: hosted.Route, key: str, session_id: str, body: str) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
 {
     let config = encode_config(route, key, session_id, body)?
@@ -144,4 +144,22 @@ pub fn post(route: hosted.Route, key: str, session_id: str, body: str) -> str
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(curl_command(route), options) catch { std.sys.IoError { .. } => fail Error.SpawnFailed }
     exchange(move child, config, key)?
+}
+
+priv fn check_content(content: str, key: str) fails { Error } {
+    if content.contains(key) { fail Error.CredentialReflection }
+    let document = std.json.Doc.parse_with(content, std.json.ParseOptions { max_depth: 2, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => { return }
+    }
+    if document.encode().contains(key) { fail Error.CredentialReflection }
+}
+
+pub fn Session.complete(session: Session, system_prompt: str, request: str, schema: str) -> hosted.Reply
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { hosted.Error, Error }
+{
+    let body = hosted.encode_request(session.route, system_prompt, request, schema)?
+    let response = post(session.route, session.key, session.session_id, body)?
+    let reply = hosted.decode_reply(session.route, response)?
+    check_content(reply.content, session.key)?
+    move reply
 }

@@ -10,6 +10,8 @@ pub struct Options {
     root: str,
     file: str,
     model: str,
+    provider: str,
+    key_fd: i32,
     port: u16,
     prompt: str,
     tests: str,
@@ -18,7 +20,7 @@ pub struct Options {
     output: str
 }
 
-pub const HELP: str = "Dyot   /   Local Blood repairs   /   Development build\n\nStart with a proposal\n  dyot run --root DIR --file FILE.blood --model NAME --prompt TEXT\n\nReview and test a proposal\n  dyot verify --root DIR --file FILE.blood --tests FILE_tests.blood\n              --compiler PATH --scratch DIR --output NEW.blood\n\nWork in the terminal\n  dyot edit --root DIR --file FILE.blood --model NAME [--prompt TEXT]\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood\n\nStart an ACP stdio session\n  dyot acp --root DIR --file FILE.blood --model NAME\n\nrun prints one JSON proposal or explanation. The proposal includes the\noriginal source. Keep it private. Inspect the exact edit before approval.\nverify reads reviewed JSON from stdin. This command authorizes testing\nand creating the output in --scratch. edit asks for approval in the terminal.\nAn omitted --prompt in edit opens a task prompt.\n\nBoth commands run a separate, trusted regression suite on the original\nand the change. A failing suite must pass before the output is created.\nExisting files remain unchanged. Scratch copies are retained.\nIf the same suite fails, stderr names new failures first, then tests\nthat still fail, with the location of each trial. No automatic retry.\nUse trusted inputs and Blood 0.0.26. Code is not sandboxed.\n\nacp offers one proposal-only session with an empty MCP server list.\nModel commands contact a trusted local Ollama server on port 11434.\nUse --port N to select another loopback port. Model names use name:tag.\nUse absolute physical paths for directories and the compiler. Read inputs\nunder --root. Use --scratch with mode 0700 outside --root for both trials and\nthe new file. Filenames must be distinct, simple ASCII names.\nSource limit 16384 bytes. Task limit 4096 bytes. See also --version.\n\nExample\n  dyot run --root /work/demo --file rules.blood --model qwen3.5:4b --prompt 'Fix the due date boundary'\n"
+pub const HELP: str = "Dyot   /   Blood repairs   /   Development build\n\nChoose a hosted provider explicitly\n  OpenCode Go    deepseek-v4.1-flash\n  Anthropic      claude-haiku-5-5\n\nWork in the terminal TUI\n  dyot edit --root DIR --file FILE.blood --provider opencode-go --key-fd 3\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood [--prompt TEXT]\n  dyot edit --root DIR --file FILE.blood --provider anthropic --key-fd 3\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood [--prompt TEXT]\n\nReview a proposal at the command line\n  dyot run --root DIR --file FILE.blood --provider opencode-go --key-fd 3\n           --prompt TEXT\n  dyot verify --root DIR --file FILE.blood --tests FILE_tests.blood\n              --compiler PATH --scratch DIR --output NEW.blood\n\nStart an ACP v1 read-only stdio session\n  dyot acp --root DIR --file FILE.blood --provider opencode-go --key-fd 3\n\nUse --provider anthropic with --key-fd N on run, edit or acp for Haiku.\nEach command or ACP session uses one provider. A request sends the task,\nthe entire selected source file, its name and the repair instructions.\nProvider requests may charge your account. No fallback or automatic retry.\nHosted requests use /usr/bin/curl and ask for at most 768 output tokens.\n\nHave a trusted launcher pipe one token to descriptor 3 and close its end.\n--key-fd N selects a pipe numbered 3 through 1023. The 4096-byte limit\nincludes an optional final newline. Never put a key in a command argument.\nDyot reads the pipe once and leaves standard input available for the client.\n\nrun prints one JSON proposal or explanation. The proposal includes the\noriginal source. Keep it private. Inspect the exact edit before approval.\nverify reads reviewed JSON from stdin. This command authorizes testing\nand creating the output in --scratch. edit asks for approval in the TUI.\nAn omitted --prompt in edit opens a task prompt.\n\nBoth commands run a separate, trusted regression suite on the original\nand the change. A failing suite must pass before the output is created.\nExisting files remain unchanged. Scratch copies are retained.\nIf the same suite fails, stderr names new failures first, then tests\nthat still fail, with the location of each trial. No automatic retry.\nUse trusted inputs and Blood 0.0.26. Code is not sandboxed.\n\nacp offers one read-only, proposal-only session with an empty MCP server\nlist. With fs.readTextFile, editor and disk must match before and after\ninference. Otherwise review the saved file for unsaved changes.\nverify, --help and --version accept no provider or credential flags.\nUse --help alone for this text or --version alone for the build version.\n\nOptional local Ollama route\n  dyot run --root DIR --file FILE.blood --model NAME [--port N] --prompt TEXT\n  dyot edit --root DIR --file FILE.blood --model NAME [--port N]\n            --tests FILE_tests.blood --compiler PATH --scratch DIR\n            --output NEW.blood [--prompt TEXT]\n  dyot acp --root DIR --file FILE.blood --model NAME [--port N]\nLocal models contact a trusted loopback server on port 11434 by default.\nModel names use name:tag. Cloud model names are refused. Never combine\n--model or --port with --provider or --key-fd.\n\nUse absolute physical paths for directories and the compiler. Read inputs\nunder --root. Use --scratch with mode 0700 outside --root for both trials\nand the new file. Filenames must be distinct, simple ASCII names.\nSource limit 16384 bytes. Task limit 4096 bytes. Each flag appears once.\n\nExample with a launcher-provisioned pipe\n  dyot run --root /work/demo --file rules.blood --provider opencode-go --key-fd 3 --prompt 'Fix the due date boundary'\n"
 
 priv fn has_controls(value: str) -> bool {
     for character in value.chars() {
@@ -72,7 +74,7 @@ priv fn is_model(value: str) -> bool {
 priv fn allows(mode: Mode, flag: str) -> bool {
     match flag {
         "--root" | "--file" => true,
-        "--model" | "--port" => mode is .Run | .Edit | .Acp,
+        "--model" | "--port" | "--provider" | "--key-fd" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
         "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .Edit,
         _ => false
@@ -80,7 +82,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
 }
 
 pub fn parse(args: [str]) -> Options fails { Invalid } {
-    let options = Options { mode: .Help, root: "", file: "", model: "", port: 11434, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
+    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", key_fd: -1, port: 11434, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
     if args.is_empty() { return move options }
     options.mode = match args[0] {
         "--help" => .Help,
@@ -100,14 +102,26 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     while index < args.len() {
         let flag = args[index]
         if !allows(options.mode, flag) { fail Invalid { message: "Unexpected flag. Use --help." } }
-        if seen.contains(flag) { fail Invalid { message: "Flag '$flag' may appear only once." } }
-        if index + 1 == args.len() { fail Invalid { message: "Flag '$flag' requires a value." } }
+        if seen.contains(flag) { fail Invalid { message: "Each flag may appear only once." } }
+        if index + 1 == args.len() { fail Invalid { message: "A flag is missing its required value." } }
         let value = args[index + 1]
-        if value.is_empty() || has_controls(value) { fail Invalid { message: "Flag '$flag' requires a nonempty value without control characters." } }
+        if value.is_empty() || has_controls(value) { fail Invalid { message: "Flag values must be nonempty and contain no control characters." } }
         match flag {
             "--root" => options.root = value.clone(),
             "--file" => options.file = value.clone(),
             "--model" => options.model = value.clone(),
+            "--provider" => {
+                if value != "opencode-go" && value != "anthropic" { fail Invalid { message: "--provider must select opencode-go or anthropic." } }
+                options.provider = value.clone()
+            },
+            "--key-fd" => {
+                for byte in std.bytes.of_str(value) {
+                    if !std.text.is_ascii_digit(byte) { fail Invalid { message: "--key-fd must be a decimal descriptor from 3 through 1023." } }
+                }
+                let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail Invalid { message: "--key-fd must be a decimal descriptor from 3 through 1023." } } }
+                if descriptor < 3 || descriptor > 1023 { fail Invalid { message: "--key-fd must be a decimal descriptor from 3 through 1023." } }
+                options.key_fd = descriptor.to_i32()
+            },
             "--port" => {
                 for byte in std.bytes.of_str(value) {
                     if !std.text.is_ascii_digit(byte) { fail Invalid { message: "--port must be an integer from 1 through 65535." } }
@@ -126,14 +140,21 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         seen.push(flag.clone())
         index = index + 2
     }
-    for flag in ["--root", "--file", "--model", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
+    for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
         let required = allows(options.mode, flag) && !(flag == "--prompt" && options.mode == .Edit)
-        if required && !seen.contains(flag) { fail Invalid { message: "Missing required flag '$flag'." } }
+        if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }
     }
     if !is_absolute(options.root) { fail Invalid { message: "--root must be an absolute physical directory without aliases or control characters." } }
     if !is_filename(options.file, false) { fail Invalid { message: "--file must be a portable source filename ending in .blood, excluding hidden, reserved and test filenames." } }
     if options.mode is .Run | .Edit | .Acp {
-        if !is_model(options.model) { fail Invalid { message: "--model must be a safe local Ollama model name. Cloud models are refused." } }
+        let hosted = seen.contains("--provider") || seen.contains("--key-fd")
+        if hosted {
+            if seen.contains("--model") || seen.contains("--port") { fail Invalid { message: "Choose either a hosted provider with --key-fd or a local model with optional --port." } }
+            if !seen.contains("--provider") || !seen.contains("--key-fd") { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
+        } else {
+            if !seen.contains("--model") { fail Invalid { message: "Select a hosted provider with --key-fd or a local model with --model." } }
+            if !is_model(options.model) { fail Invalid { message: "--model must be a safe local Ollama model name. Cloud models are refused." } }
+        }
     }
     if options.prompt.len() > 4096 { fail Invalid { message: "--prompt must contain at most 4096 bytes." } }
     if options.mode is .Verify | .Edit {

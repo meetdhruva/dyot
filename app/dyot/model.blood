@@ -1,5 +1,48 @@
 namespace dyot
 
+priv fn select_route(provider: str) -> hosted.Route fails { runtime.Rejected } {
+    match provider {
+        "opencode-go" => .OpenCodeGo,
+        "anthropic" => .Anthropic,
+        _ => fail runtime.Rejected { message: "Choose opencode-go or anthropic." }
+    }
+}
+
+priv fn transport_error(reason: inferencehttp.Error) -> str {
+    match reason {
+        .InvalidInput => "Cannot prepare a bounded request. Check the credential and input sizes.",
+        .SpawnFailed => "Cannot start /usr/bin/curl. A system HTTPS client is required.",
+        .IoFailed => "HTTPS request failed. Check connectivity and provider usage before retrying.",
+        .Cancelled => "Provider request cancelled. Delivery and usage may be unknown.",
+        .Timeout => "Provider request timed out. Check usage before retrying.",
+        .ResponseLimit => "Provider response exceeded 2 MiB.",
+        .HttpStatus(401) | .HttpStatus(403) => "Provider denied access. Check the selected account, model access and credential.",
+        .HttpStatus(429) => "Provider limit reached. Check quota before retrying.",
+        .HttpStatus(status) => "Provider returned HTTP $status. No retry was made.",
+        .MalformedResponse => "Expected a complete JSON response from the provider.",
+        .CredentialReflection => "Blocked a credential in the request or response."
+    }
+}
+
+layer HostedModel(session: inferencehttp.Session): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+    fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
+        let reply = session.complete(runtime.SYSTEM_PROMPT, request, runtime.EDIT_SCHEMA) catch {
+            hosted.Error.InvalidRequest => fail runtime.Rejected { message: "Cannot prepare the provider request." },
+            hosted.Error.MalformedReply => fail runtime.Rejected { message: "Incomplete provider reply. Check the requested model, stop reason and usage." },
+            hosted.Error.Limit => fail runtime.Rejected { message: "Provider input or response exceeded its size limit." },
+            hosted.Error.Upstream => fail runtime.Rejected { message: "Provider returned an error. No retry was made." },
+            hosted.Error.UsageOverflow => fail runtime.Rejected { message: "Reported token counts exceed the supported limit." },
+            reason => fail runtime.Rejected { message: transport_error(reason) }
+        }
+        runtime.Completion {
+            model: reply.model.clone()
+            content: reply.content.clone()
+            prompt_tokens: reply.prompt_tokens
+            output_tokens: reply.output_tokens
+        }
+    }
+}
+
 layer Ollama(model: str, port: u16): runtime.Model needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
         let input = localmodel.Request {

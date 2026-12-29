@@ -101,3 +101,108 @@ test "paths models prompt bounds and ports reject aliases and remote routes" {
     args[8] = move prompt
     assert (try parse(args)).is_err()
 }
+
+priv fn hosted_args(provider: str, descriptor: str) -> Vec<str> {
+    ["run", "--root", "/work/demo", "--file", "rules.blood", "--provider", provider.clone(), "--key-fd", descriptor.clone(), "--prompt", "Fix threshold"]
+}
+
+test "hosted selections preserve the explicit provider for every model command" {
+    for provider in ["opencode-go", "anthropic"] {
+        let run = parse(hosted_args(provider, "3"))?
+        assert run.mode == .Run && run.provider == provider && run.key_fd == 3
+        assert run.model.is_empty() && run.port == 11434
+        let acp = parse(["acp", "--root", "/work/demo", "--file", "rules.blood", "--provider", provider.clone(), "--key-fd", "1023"])?
+        assert acp.mode == .Acp && acp.provider == provider && acp.key_fd == 1023
+        let args = verify_args()
+        args[0] = "edit"
+        args.push("--provider")
+        args.push(provider.clone())
+        args.push("--key-fd")
+        args.push("27")
+        let edit = parse(args)?
+        assert edit.mode == .Edit && edit.provider == provider && edit.key_fd == 27
+        assert edit.prompt.is_empty()
+    }
+    let local = parse(run_args())?
+    assert local.provider.is_empty() && local.key_fd == -1
+    let verify = parse(verify_args())?
+    assert verify.provider.is_empty() && verify.key_fd == -1
+    assert parse([])?.key_fd == -1
+    assert HELP.contains("deepseek-v4.1-flash") && HELP.contains("claude-haiku-5-5")
+    assert HELP.contains("ACP v1 read-only") && HELP.contains("may charge")
+    assert HELP.contains("trusted launcher") && HELP.contains("fallback")
+}
+
+test "hosted descriptors accept exactly the bounded decimal range" {
+    for descriptor in 0u64..=1024 {
+        let result = try parse(hosted_args("opencode-go", std.text.show(descriptor)))
+        assert result.is_ok() == (descriptor >= 3 && descriptor <= 1023)
+    }
+    for descriptor in ["-1", "+3", "3.0", "0x3", "3e0", " 3", "3 ", "18446744073709551616", "", "three"] {
+        assert (try parse(hosted_args("anthropic", descriptor))).is_err()
+    }
+    assert parse(hosted_args("anthropic", "0003"))?.key_fd == 3
+}
+
+test "provider flags reject incomplete mixed unknown and nonmodel selections" {
+    for provider in ["unknown", "OpenCode-Go", "ANTHROPIC", "local", ""] {
+        assert (try parse(hosted_args(provider, "3"))).is_err()
+    }
+    for missing in [5u64, 7u64] {
+        let full = hosted_args("opencode-go", "3")
+        let args = Vec.new<str>()
+        for index in 0..full.len() {
+            if index != missing && index != missing + 1 { args.push(full[index].clone()) }
+        }
+        assert (try parse(args)).is_err()
+    }
+    for flag in ["--model", "--port", "--provider", "--key-fd"] {
+        let args = hosted_args("opencode-go", "3")
+        args.push(flag.clone())
+        args.push(if flag == "--model" { "local:7b" } else if flag == "--provider" { "anthropic" } else { "3" })
+        assert (try parse(args)).is_err()
+    }
+    for flag in ["--provider", "--key-fd"] {
+        let args = run_args()
+        args.push(flag.clone())
+        args.push(if flag == "--provider" { "anthropic" } else { "3" })
+        assert (try parse(args)).is_err()
+        let args = verify_args()
+        args.push(flag.clone())
+        args.push("3")
+        assert (try parse(args)).is_err()
+        for mode in ["--help", "--version"] {
+            assert (try parse([mode.clone(), flag.clone(), "3"])).is_err()
+        }
+    }
+}
+
+test "diagnostics never reproduce malformed operands unknown flags or credentials" {
+    let marker = "sensitive-example-value"
+    let cases: Vec<Vec<str>> = [
+        [marker.clone()],
+        ["run", "--sensitive-example-value", "value"],
+        ["run", marker.clone()],
+        ["run", "--key", marker.clone()],
+        ["run", "--key-fd", marker.clone()],
+        ["run", "--provider", marker.clone()],
+        ["run", "--port", marker.clone()],
+        ["run", "--root", marker.clone()],
+        ["run", "--root", "/work/demo", "--root", marker.clone()]
+    ]
+    for args in cases {
+        match try parse(args) {
+            .Ok(_) => assert false,
+            .Err(error) => {
+                assert !error.message.is_empty()
+                assert !error.message.contains(marker)
+            }
+        }
+    }
+    let args = hosted_args("opencode-go", "3")
+    args.push(marker.clone())
+    match try parse(args) {
+        .Ok(_) => assert false,
+        .Err(error) => assert !error.message.contains(marker)
+    }
+}
