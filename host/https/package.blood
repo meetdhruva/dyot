@@ -1,0 +1,6 @@
+Package {
+    name: "inferencehttp"
+    caps: [.Process, .Scheduler, .Clock]
+    test_caps: [.Process, .Scheduler, .Clock]
+    deps: [Dep { name: "hosted", caps: [] }]
+}

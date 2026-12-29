@@ -5,6 +5,7 @@ Workspace {
         "clients/acp"
         "providers/local"
         "providers/hosted"
+        "host/https"
         "host/local"
         "host/checks"
         "pkg/runtime"
