@@ -3,7 +3,10 @@ namespace hosted
 pub const MAX_JSON_DEPTH: u64 = 64
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Error { InvalidRequest, MalformedReply, Limit, Upstream, UsageOverflow }
+pub enum Error {
+    InvalidRequest, MalformedReply, Limit, Upstream, UsageOverflow,
+    OutputLimitExceeded { limit: u64, prompt_tokens: u64, output_tokens: u64 }
+}
 
 pub struct Reply {
     model: str
@@ -170,6 +173,13 @@ pub fn decode_reply(selection: Selection, body: str) -> Reply fails { Error } {
         let reply = match selection.route {
             .OpenCodeGo => decode_chat(root)?
             .Anthropic => decode_messages(root)?
+        }
+        if reply.output_tokens > selection.max_output_tokens {
+            fail Error.OutputLimitExceeded {
+                limit: selection.max_output_tokens
+                prompt_tokens: reply.prompt_tokens
+                output_tokens: reply.output_tokens
+            }
         }
         reply
     } catch { std.json.Bad { .. } => fail Error.MalformedReply, _ => ? }

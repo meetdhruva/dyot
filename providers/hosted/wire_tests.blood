@@ -112,6 +112,20 @@ test "usage rejects null missing negative and inconsistent totals" {
     assert (try decode_reply(default_selection(.Anthropic)?, messages_body().replace(",\"output_tokens\":2", ""))).is_err()
 }
 
+test "both protocols withhold over-limit replies and preserve their counts" {
+    for route in [Route.OpenCodeGo, Route.Anthropic] {
+        let go = route == .OpenCodeGo
+        let body = if go { chat_body() } else { messages_body() }
+        let selection = default_selection(route)?
+        selection.max_output_tokens = 2
+        assert decode_reply(selection, body)?.output_tokens == 2
+        selection.max_output_tokens = 1
+        let .Err(reason) = try decode_reply(selection, body) else { assert false; return }
+        let expected: u64 = if go { 7 } else { 15 }
+        assert reason == Error.OutputLimitExceeded { limit: 1, prompt_tokens: expected, output_tokens: 2 }
+    }
+}
+
 test "usage arithmetic overflow returns an error" {
     let chat = chat_body().replace("\"prompt_tokens\":7", "\"prompt_tokens\":18446744073709551615")
     assert (try decode_reply(default_selection(.OpenCodeGo)?, chat)).is_err()

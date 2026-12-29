@@ -70,6 +70,9 @@ layer HostedModel(session: inferencehttp.Session): runtime.Model needs { std.sys
             hosted.Error.Limit => fail runtime.Rejected { message: "Provider input or response exceeded its size limit." },
             hosted.Error.Upstream => fail runtime.Rejected { message: "Provider returned an error. No retry was made." },
             hosted.Error.UsageOverflow => fail runtime.Rejected { message: "Reported token counts exceed the supported limit." },
+            hosted.Error.OutputLimitExceeded { limit, prompt_tokens, output_tokens } => fail runtime.Rejected {
+                message: "Reply exceeded the $limit token output limit. Model reported $prompt_tokens input and $output_tokens output tokens."
+            },
             reason => fail runtime.Rejected { message: transport_error(reason) }
         }
         runtime.Completion {
