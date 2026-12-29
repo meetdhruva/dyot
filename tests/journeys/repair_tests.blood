@@ -1,0 +1,120 @@
+namespace journeys
+
+priv const ORIGINAL: str = "pub fn overdue(due: u64, today: u64) -> bool { due <= today }\n"
+priv const CORRECTED: str = "pub fn overdue(due: u64, today: u64) -> bool { due < today }\n"
+priv const SUITE: str = "test \"due today\" { assert !overdue(2, 2) }\n"
+
+priv fn selection() -> runtime.Selection {
+    runtime.Selection { file: "rules.blood", tests: "rules_tests.blood", output: "fixed.blood" }
+}
+
+layer Fixed: runtime.Source {
+    fn read(file: str) -> str {
+        if file == "rules.blood" { ORIGINAL } else { SUITE }
+    }
+}
+
+layer Boundary: runtime.Model {
+    fn complete(request: str) -> runtime.Completion {
+        assert request.contains("due <= today")
+        assert !request.contains("assert")
+        runtime.Completion {
+            model: "local"
+            content: r#"{"summary":"Keep today's items current","find":"due <= today","replacement":"due < today"}"#
+            prompt_tokens: 50
+            output_tokens: 12
+        }
+    }
+}
+
+layer Matched: runtime.Verifier {
+    fn compare(experiment: runtime.Experiment) -> runtime.Evidence {
+        assert experiment.baseline == ORIGINAL
+        assert experiment.candidate == CORRECTED
+        assert experiment.suite == SUITE
+        runtime.Evidence {
+            baseline_directory: "/before"
+            candidate_directory: "/after"
+            tests: ["due today"]
+            failed_before: 1
+            passed_after: 1
+        }
+    }
+}
+
+layer Created: runtime.Output {
+    fn create(file: str, source: str) -> str {
+        assert file == "fixed.blood"
+        assert source == CORRECTED
+        source.clone()
+    }
+}
+
+layer NeverCreate: runtime.Output {
+    fn create(file: str, source: str) -> str {
+        assert false
+        ""
+    }
+}
+
+layer NeverTest: runtime.Verifier {
+    fn compare(experiment: runtime.Experiment) -> runtime.Evidence fails { runtime.Rejected } {
+        assert false
+        fail runtime.Rejected { message: "verification must not start" }
+    }
+}
+
+layer Mismatched: runtime.Output {
+    fn create(file: str, source: str) -> str { "unrelated bytes" }
+}
+
+layer NoFailure: runtime.Verifier {
+    fn compare(experiment: runtime.Experiment) -> runtime.Evidence {
+        runtime.Evidence {
+            baseline_directory: "/before"
+            candidate_directory: "/after"
+            tests: ["due today"]
+            failed_before: 0
+            passed_after: 1
+        }
+    }
+}
+
+test "a proposal crosses the review boundary and yields a verified separate file" {
+    provide { Fixed, Boundary, Matched, Created } {
+        let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
+        let reviewed = runtime.read_proposal(std.json.encode(proposal))?
+        let receipt = runtime.verify(selection(), reviewed, true)?
+        assert receipt.status == "ready_for_review"
+        assert receipt.output == "fixed.blood"
+        assert receipt.evidence.failed_before == 1
+        assert receipt.evidence.passed_after == 1
+    }
+}
+
+test "declined stale and retargeted proposals cannot execute tests or create files" {
+    provide { Fixed, Boundary, NeverTest, NeverCreate } {
+        let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
+        assert (try runtime.verify(selection(), proposal, false)).is_err()
+        proposal.file = "other.blood"
+        assert (try runtime.verify(selection(), proposal, true)).is_err()
+        proposal.file = "rules.blood"
+        proposal.baseline.push("\n")
+        assert (try runtime.verify(selection(), proposal, true)).is_err()
+    }
+}
+
+test "green baseline cannot prove a repair" {
+    provide { Fixed, Boundary, NoFailure, NeverCreate } {
+        let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
+        assert (try runtime.verify(selection(), proposal, true)).is_err()
+    }
+}
+
+test "wrong output readback never confirms a change" {
+    provide { Fixed, Boundary, Matched, Mismatched } {
+        let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
+        let .Err(reason) = try runtime.verify(selection(), proposal, true) else { assert false; return }
+        assert reason.message.contains("unconfirmed")
+    }
+}

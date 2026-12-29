@@ -10,5 +10,6 @@ Workspace {
         "clients/stdio"
         "clients/tui"
         "clients/cli"
+        "tests/journeys"
     ]
 }
