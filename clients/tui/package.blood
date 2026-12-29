@@ -1,0 +1,5 @@
+Package {
+ name: "terminal"
+ caps: [.Stdio]
+ test_caps: []
+}

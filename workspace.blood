@@ -8,5 +8,6 @@ Workspace {
         "host/checks"
         "pkg/runtime"
         "clients/stdio"
+        "clients/tui"
     ]
 }
