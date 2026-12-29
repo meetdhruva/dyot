@@ -29,7 +29,7 @@ pub fn Reader.next(mut reader: Reader, mut poller: std.sys.Poller, timeout_ns: O
     .Waiting
 }
 
-fn cancel_pending(move pending: Option<std.tasks.Task<str, PromptError>>) needs { std.tasks.Tasks } {
+fn cancel_pending(move pending: Option<std.tasks.Task<Answer, PromptError>>) needs { std.tasks.Tasks } {
     match move pending { .Some(task) => std.tasks.Task.cancel(move task), .None => () }
 }
 
@@ -72,11 +72,18 @@ priv fn finish_prompt(mut adapter: acp.Adapter, session_id: str, answer: str) ne
 @derive(Copy)
 priv enum Check { Matched, Stopped, Closed }
 
-priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: SelectedFile, mut reader: Reader, mut poller: std.sys.Poller) -> Check
+priv fn with_usage(message: str, usage: Option<Usage>) -> str {
+    match usage {
+        .Some(counts) => "$message Model reported ${counts.input_tokens} input and ${counts.output_tokens} output tokens.",
+        .None => message.clone()
+    }
+}
+
+priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: SelectedFile, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     let .Some(request) = adapter.request_read(selected.path) else {
-        if adapter.fail_prompt(session_id, "Could not request the selected file") is .Some(json) { write_line(json)? }
+        if adapter.fail_prompt(session_id, with_usage("Could not request the selected file.", usage)) is .Some(json) { write_line(json)? }
         return .Stopped
     }
     write_line(request)?
@@ -85,7 +92,7 @@ priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: Sele
     loop {
         let elapsed = std.sys.Clock.now() - started
         if elapsed >= limit {
-            finish_prompt(mut adapter, session_id, "The editor read timed out. Check the selected file and try again. No files changed.")?
+            finish_prompt(mut adapter, session_id, with_usage("The editor read timed out. Check the selected file and try again. No files changed.", usage))?
             return .Stopped
         }
         match poll_active(mut adapter, mut reader, mut poller, limit - elapsed)? {
@@ -97,12 +104,12 @@ priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: Sele
                 return .Stopped
             },
             .EditorRead(.None) => {
-                finish_prompt(mut adapter, session_id, "The editor could not return the selected file. Check read access and try again. No files changed.")?
+                finish_prompt(mut adapter, session_id, with_usage("The editor could not return the selected file. Check read access and try again. No files changed.", usage))?
                 return .Stopped
             },
             .EditorRead(.Some(content)) => {
                 if content == selected.saved { return .Matched }
-                finish_prompt(mut adapter, session_id, "The editor and saved file differ. Save or resolve your edits and try again. No files changed.")?
+                finish_prompt(mut adapter, session_id, with_usage("The editor and saved file differ. Save or resolve your edits and try again. No files changed.", usage))?
                 return .Stopped
             }
         }
@@ -121,7 +128,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                 return false
             }
         }
-        match compare_editor(mut adapter, session_id, file, mut reader, mut poller)? {
+        match compare_editor(mut adapter, session_id, file, .None, mut reader, mut poller)? {
             .Matched => {
                 expected = .Some(file.saved.clone())
                 selected = .Some(file)
@@ -140,14 +147,14 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                 pending = .None
                 let .Some(task) = move finished else { return true }
                 let answer = match std.tasks.Task.join(move task) {
-                    .Ok(text) => text,
+                    .Ok(result) => result,
                     .Err(PromptError { message }) => {
                         if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
                         return false
                     }
                 }
                 if selected is .Some(file) {
-                    match compare_editor(mut adapter, session_id, file, mut reader, mut poller)? {
+                    match compare_editor(mut adapter, session_id, file, answer.usage, mut reader, mut poller)? {
                         .Matched => (),
                         .Stopped => { return false },
                         .Closed => { return true }
@@ -155,13 +162,13 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                     let current: Option<SelectedFile> = try Prompt.select(blocks)
                     if current is .Some(latest) {
                         if latest.path == file.path && latest.saved == file.saved {
-                            finish_prompt(mut adapter, session_id, answer)?
+                            finish_prompt(mut adapter, session_id, answer.text)?
                             return false
                         }
                     }
-                    finish_prompt(mut adapter, session_id, "The saved file changed or became unavailable. Check it and try again. No files changed.")?
+                    finish_prompt(mut adapter, session_id, with_usage("The saved file changed or became unavailable. Check it and try again. No files changed.", answer.usage))?
                 } else {
-                    finish_prompt(mut adapter, session_id, answer)?
+                    finish_prompt(mut adapter, session_id, answer.text)?
                 }
                 return false
             }

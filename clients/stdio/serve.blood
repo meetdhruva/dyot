@@ -11,9 +11,20 @@ pub struct SelectedFile {
     saved: str
 }
 
+@derive(Copy)
+pub struct Usage {
+    input_tokens: u64
+    output_tokens: u64
+}
+
+pub struct Answer {
+    text: str
+    usage: Option<Usage> = .None
+}
+
 pub shareable service Prompt {
     fn select(blocks: Vec<acp.Block>) -> SelectedFile fails { PromptError }
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str fails { PromptError }
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer fails { PromptError }
 }
 
 pub enum Frame { Line(str), InvalidUtf8, TooLarge }

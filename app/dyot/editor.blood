@@ -85,11 +85,14 @@ layer Editor(root: str, file: str): acpstdio.Prompt needs { runtime.Source, runt
         acpstdio.SelectedFile { path: std.path.join(root, file), saved }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str fails { acpstdio.PromptError } {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> acpstdio.Answer fails { acpstdio.PromptError } {
         let instruction = prompt_text(blocks, root, file)?
         let proposal = runtime.suggest_matching(file, instruction, expected) catch {
             runtime.Rejected { message } => fail acpstdio.PromptError { message }
         }
-        render_proposal(proposal, expected.is_some())
+        acpstdio.Answer {
+            text: render_proposal(proposal, expected.is_some())
+            usage: .Some(acpstdio.Usage { input_tokens: proposal.prompt_tokens, output_tokens: proposal.output_tokens })
+        }
     }
 }

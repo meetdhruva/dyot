@@ -5,11 +5,11 @@ layer Slow: Prompt needs { std.tasks.Tasks } {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str fails { PromptError } {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer fails { PromptError } {
         std.tasks.sleep(std.time.seconds(10)) catch {
             std.tasks.Cancelled { .. } => { fail PromptError { message: "Cancelled" } }
         }
-        "finished"
+        Answer { text: "finished" }
     }
 }
 
@@ -39,9 +39,9 @@ layer NoInference: Prompt {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer {
         assert false
-        ""
+        Answer { text: "" }
     }
 }
 
@@ -72,7 +72,32 @@ test "an unsaved buffer blocks inference without exposing its contents" {
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("editor and saved file differ")
         assert !output.contains("private edit")
+        assert !output.contains("tokens")
         assert output.contains("end_turn")
+    }
+}
+
+test "a failed second read shows reported usage without the withheld source" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test } {
+        let adapter = acp.Adapter.new()
+        for line in seed().lines() {
+            if !line.is_empty() { adapter.accept(line) }
+        }
+        adapter.open_session("session-1")
+        adapter.reads_enabled = true
+        let .Prompt { session_id, .. } = adapter.accept(prompt_record()) else { assert false; return }
+        let reader = Reader.new()
+        let reply = r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"unsaved text"}}"#
+        reader.chunk.push_str("$reply\n")
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let file = SelectedFile { path: "/tmp/project/rules.blood", saved: "private baseline" }
+        let usage = Usage { input_tokens: 312, output_tokens: 41 }
+        assert compare_editor(mut adapter, session_id, file, .Some(usage), mut reader, mut poller)? is .Stopped
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("312 input and 41 output tokens")
+        assert !output.contains("unsaved text") && !output.contains("private baseline")
+        assert output.contains("end_turn") && adapter.phase == .Idle
     }
 }
 

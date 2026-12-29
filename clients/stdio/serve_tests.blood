@@ -16,12 +16,12 @@ layer Echo: Prompt {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer {
         let answer = ""
         for block in blocks {
             match block { .Text(text) => answer.push(text), .ResourceLink { uri, name, source_json } => answer.push(name) }
         }
-        answer
+        Answer { text: move answer }
     }
 }
 
@@ -30,7 +30,7 @@ layer Broken: Prompt {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> str fails { PromptError } {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer fails { PromptError } {
         fail PromptError { message: "Provider unavailable" }
     }
 }
