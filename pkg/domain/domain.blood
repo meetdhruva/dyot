@@ -1,0 +1,103 @@
+namespace domain
+
+@derive(Copy, Eq, Show)
+pub enum ObservationState { Support, Contrary, Stale, Missing }
+
+@derive(Copy, Eq, Show)
+pub enum EvidenceState { Conflicting, Contradicted, Supported, Stale, Unknown }
+
+pub fn assess_criterion(required: [ObservationState]) -> EvidenceState {
+    let supports = false
+    let contradicts = false
+    let stale = false
+    let complete = !required.is_empty()
+    for observation in required {
+        match observation {
+            .Support => supports = true,
+            .Contrary => {
+                contradicts = true
+                complete = false
+            },
+            .Stale => {
+                stale = true
+                complete = false
+            },
+            .Missing => complete = false
+        }
+    }
+    if supports && contradicts { return .Conflicting }
+    if contradicts { return .Contradicted }
+    if complete { return .Supported }
+    if stale { return .Stale }
+    .Unknown
+}
+
+@derive(Copy, Eq, Show)
+pub enum Verdict { Blocked, InsufficientEvidence, ReadyForReview }
+
+pub fn assess_verdict(criteria: [EvidenceState], obligations_clear: bool) -> Verdict {
+    let complete = !criteria.is_empty() && obligations_clear
+    for criterion in criteria {
+        match criterion {
+            .Conflicting | .Contradicted => return .Blocked,
+            .Stale | .Unknown => complete = false,
+            .Supported => {}
+        }
+    }
+    if complete { .ReadyForReview } else { .InsufficientEvidence }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Revision { value: u64 }
+
+pub struct ProposedChange {
+    revision: Revision,
+    target: str,
+    baseline: str,
+    replacement: str
+}
+
+pub struct ValidatedChange { priv proposal: ProposedChange }
+
+pub linear struct AuthorizedChange { priv proposal: ProposedChange }
+
+pub linear struct PossibleDispatch { priv proposal: ProposedChange }
+
+@derive(Copy, Eq, Show)
+pub enum Rejection { StaleRevision, StaleBaseline, Stopped, Refused, EmptyTarget }
+
+pub fn validate_change(move proposal: ProposedChange, current_revision: Revision, current_baseline: str) -> Result<ValidatedChange, Rejection> {
+    if proposal.target.is_empty() { return .Err(.EmptyTarget) }
+    if proposal.revision != current_revision { return .Err(.StaleRevision) }
+    if proposal.baseline != current_baseline { return .Err(.StaleBaseline) }
+    .Ok(ValidatedChange { proposal: move proposal })
+}
+
+pub fn authorize_change(move change: ValidatedChange, approved: bool) -> Result<AuthorizedChange, Rejection> {
+    if !approved { return .Err(.Refused) }
+    .Ok(AuthorizedChange { proposal: move change.proposal })
+}
+
+pub fn prepare_dispatch(move change: AuthorizedChange, live_revision: Revision, live_baseline: str, stopped: bool) -> Result<PossibleDispatch, Rejection> {
+    let AuthorizedChange { proposal } = move change
+    if stopped { return .Err(.Stopped) }
+    if proposal.revision != live_revision { return .Err(.StaleRevision) }
+    if proposal.baseline != live_baseline { return .Err(.StaleBaseline) }
+    .Ok(PossibleDispatch { proposal: move proposal })
+}
+
+pub fn PossibleDispatch.target(change: PossibleDispatch) -> view str { change.proposal.target }
+pub fn PossibleDispatch.baseline(change: PossibleDispatch) -> view str { change.proposal.baseline }
+pub fn PossibleDispatch.replacement(change: PossibleDispatch) -> view str { change.proposal.replacement }
+pub fn PossibleDispatch.revision(change: PossibleDispatch) -> Revision { change.proposal.revision }
+
+@derive(Copy, Eq, Show)
+pub enum Confirmation { Applied, Lost }
+
+@derive(Copy, Eq, Show)
+pub enum Disposition { Confirmed, Unresolved }
+
+pub fn finish_dispatch(move change: PossibleDispatch, confirmation: Confirmation) -> Disposition {
+    let PossibleDispatch { proposal } = move change
+    match confirmation { .Applied => .Confirmed, .Lost => .Unresolved }
+}
