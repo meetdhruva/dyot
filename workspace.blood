@@ -9,5 +9,6 @@ Workspace {
         "pkg/runtime"
         "clients/stdio"
         "clients/tui"
+        "clients/cli"
     ]
 }
