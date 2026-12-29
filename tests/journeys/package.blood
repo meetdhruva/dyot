@@ -2,5 +2,5 @@ Package {
     name: "journeys"
     caps: []
     test_caps: []
-    deps: [Dep { name: "runtime", caps: [] }]
+    deps: [Dep { name: "runtime", caps: [] }, Dep { name: "domain", caps: [] }]
 }

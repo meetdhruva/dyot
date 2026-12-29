@@ -1,0 +1,85 @@
+namespace domain
+
+priv fn result(name: str, passed: bool) -> TestResult { TestResult { name: name.clone(), passed } }
+
+priv fn assess_regression(original: [TestResult], candidate: [TestResult]) -> Regression {
+    match assess_original(original) {
+        .Ok(failing) => failing.assess_candidate(candidate)
+        .Err(outcome) => move outcome
+    }
+}
+
+test "only valid failing original tests need a candidate" {
+    assert assess_original([result("one", true), result("two", false)]).is_ok()
+    assert assess_regression([], []) is .MissingTests
+    assert assess_regression([result("one", false)], []) is .MissingTests
+    assert assess_regression([result("one", true)], []) is .AlreadyPassing
+    assert assess_regression([result("one", true)], [result("", false)]) is .AlreadyPassing
+}
+
+test "empty names and duplicate identities invalidate either suite" {
+    let valid = [result("one", false), result("two", true)]
+    for invalid in [
+        [result("", false), result("two", true)],
+        [result("one", true), result("one", false)],
+        [result("one", false), result("one", true)]
+    ] {
+        assert assess_original(invalid).is_err()
+        assert assess_regression(invalid, valid) is .InvalidTests
+        assert assess_regression(valid, invalid) is .InvalidTests
+        assert assess_regression(invalid, []) is .InvalidTests
+    }
+}
+
+test "identity mismatch precedes passing and failure classification" {
+    let original = [result("one", false), result("two", true)]
+    for passed in [true, false] {
+        assert assess_regression(original, [result("one", passed)]) is .DifferentTests
+        assert assess_regression(original, [result("one", passed), result("renamed", passed)]) is .DifferentTests
+        assert assess_regression(original, [result("one", passed), result("two", passed), result("extra", passed)]) is .DifferentTests
+    }
+}
+
+test "reordered complete passing tests preserve candidate order and original failures" {
+    let original = [result("one", false), result("two", true), result("three", false)]
+    let candidate = [result("three", true), result("one", true), result("two", true)]
+    let regression = assess_regression(original, candidate)
+    assert regression.verdict() == .ReadyForReview
+    let .Repaired { tests, failed_before } = regression else { assert false; return }
+    assert failed_before == 2
+    assert tests.len() == 3 && tests[0] == "three" && tests[1] == "one" && tests[2] == "two"
+}
+
+test "new and persistent failures retain candidate order despite fewer failures" {
+    let original = [result("a", false), result("b", true), result("c", false), result("d", true), result("e", false), result("f", false), result("g", false)]
+    let candidate = [result("d", false), result("c", false), result("b", false), result("a", false), result("e", true), result("f", true), result("g", true)]
+    let regression = assess_regression(original, candidate)
+    assert regression.verdict() == .Blocked
+    let .Failed { new_failures, still_failing } = regression else { assert false; return }
+    assert new_failures.len() == 2 && new_failures[0] == "d" && new_failures[1] == "b"
+    assert still_failing.len() == 2 && still_failing[0] == "c" && still_failing[1] == "a"
+}
+
+test "verdict readiness is reachable exactly for complete failing to passing transitions" {
+    for original_bits in 0..4 {
+        for candidate_bits in 0..4 {
+            let original = [result("one", original_bits % 2 == 1), result("two", original_bits / 2 == 1)]
+            let candidate = [result("two", candidate_bits / 2 == 1), result("one", candidate_bits % 2 == 1)]
+            let verdict = assess_regression(original, candidate).verdict()
+            let expected: Verdict = if original_bits == 3 { .InsufficientEvidence } else if candidate_bits == 3 { .ReadyForReview } else { .Blocked }
+            assert verdict == expected
+            assert assess_original(original).is_ok() == (original_bits != 3)
+        }
+    }
+    for regression in [Regression.MissingTests, Regression.AlreadyPassing, Regression.InvalidTests, Regression.DifferentTests] {
+        assert regression.verdict() == .InsufficientEvidence
+    }
+}
+
+test "missing invalid and different suites cannot yield readiness" {
+    let original = [result("one", false)]
+    assert assess_regression(original, []).verdict() == .InsufficientEvidence
+    for candidate in [[result("", true)], [result("renamed", true)]] {
+        assert assess_regression(original, candidate).verdict() == .InsufficientEvidence
+    }
+}

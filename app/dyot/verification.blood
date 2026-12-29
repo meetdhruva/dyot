@@ -16,69 +16,72 @@ priv fn prepare_stage(scratch: str, experiment: runtime.Experiment, source: str)
     move stage
 }
 
-@derive(Copy)
-priv enum TrialVersion { Original, Candidate }
-
 priv fn stage_path(directory: str) -> str {
     let parts = directory.split("/")
     let stage = parts[parts.len() - 1]
     "--scratch/$stage"
 }
 
-priv fn explain_trial(version: TrialVersion, directory: str, error: bloodchecks.CheckError) -> str {
-    let subject = match version { .Original => "original", .Candidate => "candidate" }
+priv fn explain_regression(assessment: domain.Regression, baseline: str, candidate: Option<str>) -> str {
+    match assessment {
+        .MissingTests => {
+            let location = match candidate {
+                .None => "original in ${stage_path(baseline)}"
+                .Some(directory) => "candidate in ${stage_path(directory)}"
+            }
+            "Cannot verify the $location. Add named tests to the regression suite."
+        },
+        .AlreadyPassing => "the original suite already passes",
+        .InvalidTests => "Check that every regression test has a distinct, nonempty name.",
+        .DifferentTests => "the two runs selected different tests. Check the suite and test names",
+        .Failed { new_failures, still_failing } => {
+            let message = terminal.failed_tests(new_failures, still_failing)
+            if candidate is .Some(directory) {
+                message.push("\nCompare ${stage_path(baseline)} (original) and ${stage_path(directory)} (candidate).")
+            }
+            move message
+        },
+        .Repaired { .. } => "Cannot confirm regression evidence."
+    }
+}
+
+priv fn explain_trial(version: runtime.TrialVersion, directory: str, error: bloodchecks.CheckError) -> str {
+    let subject = match version { .Original => "original", .Candidate { .. } => "candidate" }
     let reason = match error {
         .InvalidReport => "Check that the source and suite compile with Blood ${identity.BLOOD_VERSION}.",
-        .NoTests => "Add named tests to the regression suite.",
+        .NoTests => "No tests ran. Check the suite path and add named tests.",
         .SpawnFailed => "Check the compiler path and execute permission.",
         .TimedOut => "The test process exceeded the time limit.",
         .OutputLimit => "The test report exceeded ${bloodchecks.MAX_REPORT_BYTES / 1048576} MiB.",
         .IncompleteRun => "Run every selected test to completion without cache reuse.",
-        .SuiteMismatch | .DuplicateTest => "Check the suite path and test names.",
+        .SuiteMismatch => "Check the suite path and test names.",
         .InvalidInput | .UnexpectedStatus => "Check the compiler and suite arguments."
     }
     "Cannot verify the $subject in ${stage_path(directory)}. $reason ($error)"
 }
 
-priv fn trial(compiler: str, stage: localfiles.Candidate, tests: str, version: TrialVersion) -> bloodchecks.Trial
-    needs { std.sys.Process } fails { runtime.Rejected }
-{
-    try {
-        bloodchecks.run_trial(compiler, stage.directory, tests)?
-    } catch {
-        std.sys.IoError { .. } => fail runtime.Rejected { message: "could not run the Blood VM" },
-        error => fail runtime.Rejected { message: explain_trial(version, stage.directory, error) }
-    }
-}
-
 layer Regression(compiler: str, scratch: str): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
-    fn compare(experiment: runtime.Experiment) -> runtime.Evidence fails { runtime.Rejected } {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial fails { runtime.Rejected } {
         try {
-            let original = prepare_stage(scratch, experiment, experiment.baseline)?
-            let before = trial(compiler, original, experiment.selection.tests, .Original)?
-            confirm_stage(original, experiment)?
-            if before.failure_count() == 0 { fail runtime.Rejected { message: "the original suite already passes" } }
-            let changed = prepare_stage(scratch, experiment, experiment.candidate)?
-            let after = trial(compiler, changed, experiment.selection.tests, .Candidate)?
-            confirm_stage(changed, experiment)?
-            confirm_stage(original, experiment)?
-            let tests = match bloodchecks.compare_trials(before, after) {
-                .Repaired { tests } => tests.clone(),
-                .AlreadyPassing => fail runtime.Rejected { message: "the original suite already passes" },
-                .DifferentTests => fail runtime.Rejected { message: "the two runs selected different tests. Check the suite and test names" },
-                .Failed { new_failures, still_failing } => {
-                    let message = terminal.failed_tests(new_failures, still_failing)
-                    message.push("\nCompare ${stage_path(original.directory)} (original) and ${stage_path(changed.directory)} (candidate).")
-                    fail runtime.Rejected { message }
+            let source = match version {
+                .Original => experiment.baseline.clone()
+                .Candidate { .. } => experiment.candidate.clone()
+            }
+            let stage = prepare_stage(scratch, experiment, source)?
+            let results = bloodchecks.run_trial(compiler, stage.directory, experiment.selection.tests) catch {
+                std.sys.IoError { .. } => fail runtime.Rejected { message: "could not run the Blood VM" },
+                error => fail runtime.Rejected { message: explain_trial(version, stage.directory, error) }
+            }
+            confirm_stage(stage, experiment)?
+            if version is .Candidate { baseline_directory } {
+                let original = localfiles.Candidate {
+                    directory: baseline_directory.clone()
+                    relative_path: experiment.selection.file.clone()
+                    source: experiment.baseline.clone()
                 }
+                confirm_stage(original, experiment)?
             }
-            runtime.Evidence {
-                baseline_directory: original.directory.clone()
-                candidate_directory: changed.directory.clone()
-                failed_before: before.failure_count()
-                passed_after: tests.len()
-                tests: move tests
-            }
+            runtime.Trial { directory: stage.directory.clone(), results: move results }
         } catch {
             localfiles.Refused { message } => fail runtime.Rejected { message },
             std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "could not stage and confirm local test inputs" },

@@ -1,0 +1,61 @@
+namespace domain
+
+pub struct TestResult { name: str, passed: bool }
+
+pub enum Regression {
+    MissingTests
+    AlreadyPassing
+    InvalidTests
+    DifferentTests
+    Failed { new_failures: Vec<str>, still_failing: Vec<str> }
+    Repaired { tests: Vec<str>, failed_before: u64 }
+}
+
+pub struct FailingSuite {
+    priv names: Set<str>
+    priv failures: Set<str>
+}
+
+pub fn assess_original(original: [TestResult]) -> Result<FailingSuite, Regression> {
+    if original.is_empty() { return .Err(.MissingTests) }
+    let names = Set.new<str>()
+    let failures = Set.new<str>()
+    for result in original {
+        if result.name.is_empty() || !names.insert(result.name.clone()) { return .Err(.InvalidTests) }
+        if !result.passed { failures.insert(result.name.clone()) }
+    }
+    if failures.len() == 0 { return .Err(.AlreadyPassing) }
+    .Ok(FailingSuite { names: move names, failures: move failures })
+}
+
+pub fn FailingSuite.assess_candidate(original: FailingSuite, candidate: [TestResult]) -> Regression {
+    if candidate.is_empty() { return .MissingTests }
+    let seen = Set.new<str>()
+    let different = original.names.len() != candidate.len()
+    let tests = Vec.new<str>()
+    let new_failures = Vec.new<str>()
+    let still_failing = Vec.new<str>()
+    for result in candidate {
+        if result.name.is_empty() || !seen.insert(result.name.clone()) { return .InvalidTests }
+        if !original.names.contains(result.name) { different = true }
+        tests.push(result.name.clone())
+        if !result.passed {
+            if original.failures.contains(result.name) { still_failing.push(result.name.clone()) }
+            else { new_failures.push(result.name.clone()) }
+        }
+    }
+    if different { return .DifferentTests }
+    if new_failures.is_empty() && still_failing.is_empty() {
+        return .Repaired { tests: move tests, failed_before: original.failures.len() }
+    }
+    .Failed { new_failures: move new_failures, still_failing: move still_failing }
+}
+
+pub fn Regression.verdict(regression: Regression) -> Verdict {
+    let observation: ObservationState = match regression {
+        .Failed { .. } => .Contrary,
+        .Repaired { .. } => .Support,
+        .AlreadyPassing | .MissingTests | .InvalidTests | .DifferentTests => .Missing
+    }
+    assess_verdict([assess_criterion([observation])], true)
+}

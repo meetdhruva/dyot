@@ -1,1 +1,5 @@
-Package { name: "bloodchecks", caps: [.Process] }
+Package {
+    name: "bloodchecks"
+    caps: [.Process]
+    deps: [Dep { name: "domain", caps: [] }]
+}

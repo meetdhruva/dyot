@@ -44,17 +44,21 @@ layer Unavailable: runtime.Model {
     }
 }
 
+priv fn due_today(passed: bool) -> domain.TestResult {
+    domain.TestResult { name: "due today", passed }
+}
+
 layer Matched: runtime.Verifier {
-    fn compare(experiment: runtime.Experiment) -> runtime.Evidence {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
         assert experiment.baseline == ORIGINAL
         assert experiment.candidate == CORRECTED
         assert experiment.suite == SUITE
-        runtime.Evidence {
-            baseline_directory: "/before"
-            candidate_directory: "/after"
-            tests: ["due today"]
-            failed_before: 1
-            passed_after: 1
+        match version {
+            .Original => runtime.Trial { directory: "/before", results: [due_today(false)] },
+            .Candidate { baseline_directory } => {
+                assert baseline_directory == "/before"
+                runtime.Trial { directory: "/after", results: [due_today(true)] }
+            }
         }
     }
 }
@@ -75,7 +79,7 @@ layer NeverCreate: runtime.Output {
 }
 
 layer NeverTest: runtime.Verifier {
-    fn compare(experiment: runtime.Experiment) -> runtime.Evidence fails { runtime.Rejected } {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial fails { runtime.Rejected } {
         assert false
         fail runtime.Rejected { message: "verification must not start" }
     }
@@ -86,15 +90,49 @@ layer Mismatched: runtime.Output {
 }
 
 layer NoFailure: runtime.Verifier {
-    fn compare(experiment: runtime.Experiment) -> runtime.Evidence {
-        runtime.Evidence {
-            baseline_directory: "/before"
-            candidate_directory: "/after"
-            tests: ["due today"]
-            failed_before: 0
-            passed_after: 1
-        }
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
+        assert version is .Original
+        runtime.Trial { directory: "/before", results: [due_today(true)] }
     }
+}
+
+priv fn candidate_trial(version: runtime.TrialVersion, result: domain.TestResult, directory: str) -> runtime.Trial {
+    match version {
+        .Original => runtime.Trial { directory: "/before", results: [due_today(false)] }
+        .Candidate { .. } => runtime.Trial { directory: directory.clone(), results: [result.clone()] }
+    }
+}
+
+layer StillFailing: runtime.Verifier {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
+        candidate_trial(version, due_today(false), "/after")
+    }
+}
+
+layer Renamed: runtime.Verifier {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
+        candidate_trial(version, domain.TestResult { name: "different", passed: true }, "/after")
+    }
+}
+
+layer SameDirectory: runtime.Verifier {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
+        candidate_trial(version, due_today(true), "/before")
+    }
+}
+
+priv fn refusal() -> runtime.RegressionRefusal
+    needs { runtime.Source, runtime.Model, runtime.Verifier, runtime.Output }
+    fails { runtime.Rejected }
+{
+    let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
+    let _ = runtime.verify(selection(), proposal, true) catch {
+        runtime.RegressionRefusal { assessment, baseline_directory, candidate_directory } => {
+            return runtime.RegressionRefusal { assessment, baseline_directory, candidate_directory }
+        },
+        _ => ?
+    }
+    fail runtime.Rejected { message: "expected a regression refusal" }
 }
 
 test "a proposal crosses the review boundary and yields a verified separate file" {
@@ -123,29 +161,67 @@ test "a missing completion has no inferred token count" {
     }
 }
 
+priv fn rejection_message(proposal: runtime.Proposal, approved: bool) -> str
+    needs { runtime.Source, runtime.Verifier, runtime.Output }
+    fails { runtime.RegressionRefusal }
+{
+    let _ = runtime.verify(selection(), proposal, approved) catch {
+        runtime.Rejected { message } => return message,
+        _ => ?
+    }
+    assert false
+    ""
+}
+
 test "declined stale and retargeted proposals cannot execute tests or create files" {
     provide { Fixed, Boundary, NeverTest, NeverCreate } {
         let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
-        assert (try runtime.verify(selection(), proposal, false)).is_err()
+        assert rejection_message(proposal, false)?.contains("declined")
         proposal.file = "other.blood"
-        assert (try runtime.verify(selection(), proposal, true)).is_err()
+        assert rejection_message(proposal, true)?.contains("proposed file")
         proposal.file = "rules.blood"
         proposal.baseline.push("\n")
-        assert (try runtime.verify(selection(), proposal, true)).is_err()
+        assert rejection_message(proposal, true)?.contains("current source")
     }
 }
 
-test "green baseline cannot prove a repair" {
+test "green original reaches insufficient evidence without running the candidate" {
     provide { Fixed, Boundary, NoFailure, NeverCreate } {
+        let reason = refusal()?
+        assert reason.assessment.verdict() == .InsufficientEvidence
+        assert reason.assessment is .AlreadyPassing
+        assert reason.candidate_directory.is_none()
+    }
+}
+
+test "a completed failed candidate reaches the blocked verdict without writing" {
+    provide { Fixed, Boundary, StillFailing, NeverCreate } {
+        let reason = refusal()?
+        assert reason.assessment.verdict() == .Blocked
+        let .Failed { new_failures, still_failing } = reason.assessment else { assert false; return }
+        assert new_failures.is_empty() && still_failing == ["due today"]
+        assert reason.baseline_directory == "/before" && reason.candidate_directory == .Some("/after")
+    }
+}
+
+test "a renamed passing test cannot create a verified file" {
+    provide { Fixed, Boundary, Renamed, NeverCreate } {
+        let reason = refusal()?
+        assert reason.assessment.verdict() == .InsufficientEvidence
+        assert reason.assessment is .DifferentTests
+    }
+}
+
+test "the two trials cannot share a directory" {
+    provide { Fixed, Boundary, SameDirectory, NeverCreate } {
         let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
-        assert (try runtime.verify(selection(), proposal, true)).is_err()
+        assert rejection_message(proposal, true)?.contains("separate trial directories")
     }
 }
 
 test "wrong output readback never confirms a change" {
     provide { Fixed, Boundary, Matched, Mismatched } {
         let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
-        let .Err(reason) = try runtime.verify(selection(), proposal, true) else { assert false; return }
-        assert reason.message.contains("unconfirmed")
+        assert rejection_message(proposal, true)?.contains("unconfirmed")
     }
 }
