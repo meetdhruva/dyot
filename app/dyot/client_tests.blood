@@ -1,5 +1,15 @@
 namespace dyot
 
+test "a rejected test report identifies the version and scratch copy" {
+    let message = explain_trial(.Candidate, "/private/example/.candidate-7-1", .InvalidReport)
+    assert message.contains("candidate in --scratch/.candidate-7-1")
+    assert message.contains("compile with Blood")
+    assert !message.contains("private")
+    let empty = explain_trial(.Original, "/trials/.candidate-8-0", .NoTests)
+    assert empty.contains("original in --scratch/.candidate-8-0")
+    assert empty.contains("Add named tests")
+}
+
 test "a resource link can select only the preauthorized source" {
     let link = acp.Block.ResourceLink { uri: "file:///project/rules.blood", name: "unused", source_json: "{}" }
     assert prompt_text([.Text("Fix"), link.clone(), .Text("the boundary")], "/project", "rules.blood")? == "Fix\nthe boundary"
