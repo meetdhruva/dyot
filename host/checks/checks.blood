@@ -1,0 +1,88 @@
+namespace bloodchecks
+
+@derive(Copy, Eq, Show)
+pub enum CheckError { InvalidInput, InvalidReport, IncompleteRun, UnexpectedStatus, NoTests, SuiteMismatch, DuplicateTest, TimedOut, OutputLimit, SpawnFailed }
+
+pub struct Trial { names: Vec<str>, passed: u64, failed: u64 }
+
+@derive(std.Json)
+priv struct Observation { engine: str, stop: str, ran: u64, budget_reached: bool }
+
+@derive(std.Json)
+priv struct Choice { name: str, path: str, cached: bool, refusal: str, observation: Observation }
+
+@derive(std.Json)
+priv struct Report {
+    route: str,
+    requested_engine: str,
+    listing: bool,
+    listed: u64,
+    picked: u64,
+    executed: u64,
+    cached: u64,
+    passed: u64,
+    failed: u64,
+    skipped: u64,
+    refused: u64,
+    omitted: u64,
+    ok: bool,
+    exit_code: u64,
+    choices: Vec<Choice>
+}
+
+priv fn valid_suite(suite: str) -> bool {
+    !suite.is_empty() && suite.ends_with("_tests.blood") && !suite.contains("/") && !suite.contains("\\") && !suite.starts_with("-") && !suite.contains("\u{0}")
+}
+
+pub fn run_trial(compiler: str, stage: str, suite: str) -> Trial needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
+    if !compiler.starts_with("/") || !stage.starts_with("/") || compiler.contains("\u{0}") || stage.contains("\u{0}") || !valid_suite(suite) { fail .InvalidInput }
+    let command = std.sys.command(compiler)
+    command.cwd = stage.clone()
+    command.args = ["test", "--json", "--engine", "vm", "--offline", "--timeout", "5", suite.clone()]
+    command.env = .Some(["BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_OFFLINE=1"])
+    command.timeout_ns = 15000000000
+    let output = std.sys.run_bytes(command, 1048576)?
+    if output.spawn.is_some() { fail .SpawnFailed }
+    if output.timed_out { fail .TimedOut }
+    if output.truncated { fail .OutputLimit }
+    let status = match output.status { .Code(code) => code.to_u64(), _ => { fail .UnexpectedStatus } }
+    let text = std.text.from_utf8(output.stdout) catch { std.Malformed => { fail .InvalidReport } }
+    parse_trial(text, status, suite)?
+}
+
+priv fn parse_trial(text: str, status: u64, suite: str) -> Trial fails { CheckError } {
+    let report = std.json.decode<Report>(text) catch { std.json.Bad { .. } => { fail .InvalidReport } }
+    if !valid_suite(suite) || report.route != "query-v2" || report.requested_engine != "vm" || report.listing || report.listed != 0 { fail .InvalidReport }
+    let count = report.choices.len()
+    if count == 0 { fail .NoTests }
+    if report.picked != count || report.executed != count || report.cached != 0 || report.skipped != 0 || report.refused != 0 || report.omitted != 0 { fail .IncompleteRun }
+    let names = Vec.new<str>()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for choice in report.choices {
+        if choice.path != suite { fail .SuiteMismatch }
+        if choice.name.is_empty() || names.contains(choice.name) { fail .DuplicateTest }
+        if choice.cached || !choice.refusal.is_empty() || choice.observation.engine != "vm" || choice.observation.ran == 0 || choice.observation.budget_reached { fail .IncompleteRun }
+        match choice.observation.stop {
+            "Complete" => passed = passed + 1,
+            "Failed" => failed = failed + 1,
+            _ => { fail .IncompleteRun }
+        }
+        names.push(choice.name.clone())
+    }
+    if report.passed != passed || report.failed != failed { fail .InvalidReport }
+    let expected_status: u64 = if failed > 0 { 1 } else { 0 }
+    if status != expected_status || report.exit_code != status || report.ok != (failed == 0) { fail .UnexpectedStatus }
+    Trial { names: move names, passed, failed }
+}
+
+pub fn proves_repair(before: Trial, after: Trial) -> bool {
+    let count = before.names.len()
+    if before.failed == 0 || before.failed > count || before.passed > count || before.passed + before.failed != count || after.failed != 0 || after.passed == 0 || count != after.names.len() || after.passed != count { return false }
+    let seen = Vec.new<str>()
+    for name in before.names {
+        if name.is_empty() || seen.contains(name) || !after.names.contains(name) { return false }
+        seen.push(name.clone())
+    }
+    true
+}
