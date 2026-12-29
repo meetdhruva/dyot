@@ -165,9 +165,9 @@ priv fn check_content(content: str, key: str) fails { Error } {
 pub fn Session.complete(session: Session, system_prompt: str, request: str, schema: str) -> hosted.Reply
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { hosted.Error, Error }
 {
-    let body = hosted.encode_request(session.route, system_prompt, request, schema)?
-    let response = post(session.route, session.key, session.session_id, body)?
-    let reply = hosted.decode_reply(session.route, response)?
+    let body = hosted.encode_request(session.selection, system_prompt, request, schema)?
+    let response = post(session.selection.route(), session.key, session.session_id, body)?
+    let reply = hosted.decode_reply(session.selection, response)?
     check_content(reply.content, session.key)?
     move reply
 }

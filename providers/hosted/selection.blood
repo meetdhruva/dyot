@@ -1,0 +1,151 @@
+namespace hosted
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Route { OpenCodeGo, Anthropic }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Thinking { Default, Off, Low, Medium, High, Xhigh, Max }
+
+pub struct Preferences {
+    provider: str
+    model: str = ""
+    thinking: str = ""
+    max_output_tokens: str = ""
+}
+
+pub struct Selection {
+    priv route: Route
+    priv model: str
+    priv thinking: Thinking
+    priv max_output_tokens: u64
+}
+
+pub struct InvalidSelection { message: str }
+
+pub fn Selection.route(selection: Selection) -> Route { selection.route }
+pub fn Selection.model_id(selection: Selection) -> str { selection.model.clone() }
+pub fn Selection.thinking_mode(selection: Selection) -> Thinking { selection.thinking }
+pub fn Selection.output_limit(selection: Selection) -> u64 { selection.max_output_tokens }
+
+priv const DEFAULT_OUTPUT_TOKENS: u64 = 768
+priv const MAX_OUTPUT_TOKENS: u64 = 8192
+
+priv struct Model {
+    id: str
+    preferred: bool = false
+    modes: Vec<Thinking>
+}
+
+priv struct Provider {
+    id: str
+    route: Route
+    default_thinking: Thinking
+    models: Vec<Model>
+}
+
+priv fn providers() -> Vec<Provider> {
+    let flash: Vec<Thinking> = [Thinking.Off, .Low, .High, .Max]
+    let adaptive: Vec<Thinking> = [Thinking.Low, .Medium, .High, .Xhigh, .Max]
+    [
+        Provider {
+            id: "opencode-go"
+            route: .OpenCodeGo
+            default_thinking: .Off
+            models: [
+                Model { id: "deepseek-v4.1-flash", preferred: true, modes: flash.clone() },
+                Model { id: "deepseek-v4-pro", modes: [.Off, .High, .Max] },
+                Model { id: "deepseek-v4.1-flash-fast", modes: move flash }
+            ]
+        },
+        Provider {
+            id: "anthropic"
+            route: .Anthropic
+            default_thinking: .Default
+            models: [
+                Model { id: "claude-haiku-5-5", preferred: true, modes: [.Off, .Low, .Medium, .High, .Xhigh, .Max] },
+                Model { id: "claude-sonnet-5-6", modes: adaptive.clone() },
+                Model { id: "claude-opus-5-6", modes: move adaptive }
+            ]
+        }
+    ]
+}
+
+pub fn effort_name(thinking: Thinking) -> str {
+    match thinking {
+        .Default => "default"
+        .Off => "off"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .Xhigh => "xhigh"
+        .Max => "max"
+    }
+}
+
+priv fn choices(model: Model) -> str {
+    let names = ""
+    for mode in model.modes {
+        if !names.is_empty() { names.push("|") }
+        names.push(effort_name(mode))
+    }
+    names
+}
+
+priv fn select_output_limit(value: str) -> u64 fails { InvalidSelection } {
+    if value.is_empty() { return DEFAULT_OUTPUT_TOKENS }
+    let invalid = InvalidSelection { message: "--max-output-tokens must be a decimal number from 1 through $MAX_OUTPUT_TOKENS." }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(byte) { fail invalid.clone() }
+    }
+    let count = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => fail invalid.clone() }
+    if count == 0 || count > MAX_OUTPUT_TOKENS { fail invalid.clone() }
+    count
+}
+
+priv fn select_thinking(model: Model, value: str, fallback: Thinking) -> Thinking fails { InvalidSelection } {
+    if value.is_empty() { return fallback }
+    for mode in model.modes {
+        if effort_name(mode) == value { return mode }
+    }
+    fail InvalidSelection { message: "Unsupported --thinking for ${model.id}. Choose ${choices(model)} or omit the flag." }
+}
+
+priv fn unknown_provider() -> InvalidSelection {
+    InvalidSelection { message: "Unknown --provider. Use dyot models to list supported providers." }
+}
+
+pub fn resolve(preferences: Preferences) -> Selection fails { InvalidSelection } {
+    for route in providers() {
+        if route.id != preferences.provider { continue }
+        for candidate in route.models {
+            if preferences.model.is_empty() {
+                if !candidate.preferred { continue }
+            } else if candidate.id != preferences.model { continue }
+            return Selection {
+                route: route.route
+                model: candidate.id.clone()
+                thinking: select_thinking(candidate, preferences.thinking, route.default_thinking)?
+                max_output_tokens: select_output_limit(preferences.max_output_tokens)?
+            }
+        }
+        fail InvalidSelection { message: "Unknown --model for ${route.id}. Use dyot models --provider ${route.id} to list supported models." }
+    }
+    fail unknown_provider()
+}
+
+pub fn describe(provider: str) -> str fails { InvalidSelection } {
+    let text = ""
+    for route in providers() {
+        if !provider.is_empty() && route.id != provider { continue }
+        if !text.is_empty() { text.push("\n") }
+        let default_mode = if route.default_thinking == .Default { "provider default" } else { effort_name(route.default_thinking) }
+        text.push("${route.id}   (default thinking: $default_mode)\n")
+        for model in route.models {
+            let preferred = if model.preferred { " (default)" } else { "" }
+            text.push("  ${model.id}$preferred   --thinking ${choices(model)}\n")
+        }
+    }
+    if text.is_empty() { fail unknown_provider() }
+    text.push("\n--max-output-tokens 1..$MAX_OUTPUT_TOKENS (default $DEFAULT_OUTPUT_TOKENS, includes thinking)\n")
+    text
+}

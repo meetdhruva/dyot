@@ -1,7 +1,7 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, Edit, Acp }
+pub enum Mode { Help, Version, Run, Verify, Edit, Acp, Models }
 
 pub struct Invalid { message: str }
 
@@ -11,6 +11,8 @@ pub struct Options {
     file: str,
     model: str,
     provider: str,
+    thinking: str,
+    max_output_tokens: str,
     key_fd: i32,
     port: u16,
     prompt: str,
@@ -71,8 +73,9 @@ priv fn is_model(value: str) -> bool {
 
 priv fn allows(mode: Mode, flag: str) -> bool {
     match flag {
-        "--root" | "--file" => true,
-        "--model" | "--port" | "--provider" | "--key-fd" => mode is .Run | .Edit | .Acp,
+        "--root" | "--file" => mode is .Run | .Edit | .Acp | .Verify,
+        "--provider" => mode is .Run | .Edit | .Acp | .Models,
+        "--model" | "--port" | "--key-fd" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
         "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .Edit,
         _ => false
@@ -80,7 +83,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
 }
 
 pub fn parse(args: [str]) -> Options fails { Invalid } {
-    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
+    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", thinking: "", max_output_tokens: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
     if args.is_empty() { return move options }
     options.mode = match args[0] {
         "--help" => .Help,
@@ -89,12 +92,14 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "verify" => .Verify,
         "edit" => .Edit,
         "acp" => .Acp,
+        "models" => .Models,
         _ => { fail Invalid { message: "Unknown command. Use --help." } }
     }
     if options.mode is .Help | .Version {
         if args.len() != 1 { fail Invalid { message: "--help and --version accept no arguments." } }
         return move options
     }
+    let descriptor_error = "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}."
     let seen = Vec.new<str>()
     let index: u64 = 1
     while index < args.len() {
@@ -108,16 +113,15 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--root" => options.root = value.clone(),
             "--file" => options.file = value.clone(),
             "--model" => options.model = value.clone(),
-            "--provider" => {
-                if value != "opencode-go" && value != "anthropic" { fail Invalid { message: "--provider must select opencode-go or anthropic." } }
-                options.provider = value.clone()
-            },
+            "--provider" => options.provider = value.clone(),
+            "--thinking" => options.thinking = value.clone(),
+            "--max-output-tokens" => options.max_output_tokens = value.clone(),
             "--key-fd" => {
                 for byte in std.bytes.of_str(value) {
-                    if !std.text.is_ascii_digit(byte) { fail Invalid { message: "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}." } }
+                    if !std.text.is_ascii_digit(byte) { fail Invalid { message: descriptor_error.clone() } }
                 }
-                let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail Invalid { message: "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}." } } }
-                if descriptor < inference.MIN_KEY_FD.to_u64() || descriptor > inference.MAX_KEY_FD.to_u64() { fail Invalid { message: "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}." } }
+                let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail Invalid { message: descriptor_error.clone() } } }
+                if descriptor < inference.MIN_KEY_FD.to_u64() || descriptor > inference.MAX_KEY_FD.to_u64() { fail Invalid { message: descriptor_error.clone() } }
                 options.key_fd = descriptor.to_i32()
             },
             "--port" => {
@@ -138,6 +142,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         seen.push(flag.clone())
         index = index + 2
     }
+    if options.mode == .Models { return move options }
     for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
         let required = allows(options.mode, flag) && !(flag == "--prompt" && options.mode == .Edit)
         if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }
@@ -147,9 +152,10 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     if options.mode is .Run | .Edit | .Acp {
         let hosted = seen.contains("--provider") || seen.contains("--key-fd")
         if hosted {
-            if seen.contains("--model") || seen.contains("--port") { fail Invalid { message: "Choose either a hosted provider with --key-fd or a local model with optional --port." } }
+            if seen.contains("--port") { fail Invalid { message: "--port applies only to local model selection." } }
             if !seen.contains("--provider") || !seen.contains("--key-fd") { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
         } else {
+            if seen.contains("--thinking") || seen.contains("--max-output-tokens") { fail Invalid { message: "Thinking and output-token controls require a hosted provider." } }
             if !seen.contains("--model") { fail Invalid { message: "Select a hosted provider with --key-fd or a local model with --model." } }
             if !is_model(options.model) { fail Invalid { message: "--model must be a safe local Ollama model name. Cloud models are refused." } }
         }

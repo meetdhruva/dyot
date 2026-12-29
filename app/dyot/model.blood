@@ -1,10 +1,11 @@
 namespace dyot
 
-priv fn select_route(provider: str) -> hosted.Route fails { runtime.Rejected } {
-    match provider {
-        "opencode-go" => .OpenCodeGo,
-        "anthropic" => .Anthropic,
-        _ => fail runtime.Rejected { message: "Choose opencode-go or anthropic." }
+priv fn preferences(options: dyotcli.Options) -> hosted.Preferences {
+    hosted.Preferences {
+        provider: options.provider.clone()
+        model: options.model.clone()
+        thinking: options.thinking.clone()
+        max_output_tokens: options.max_output_tokens.clone()
     }
 }
 
