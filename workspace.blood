@@ -4,6 +4,7 @@ Workspace {
         "pkg/domain"
         "clients/acp"
         "providers/local"
+        "providers/hosted"
         "host/local"
         "host/checks"
         "pkg/runtime"

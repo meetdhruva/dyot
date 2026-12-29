@@ -1,0 +1,148 @@
+namespace hosted
+
+fn chat_body() -> str {
+    r#"{"model":"deepseek-v4.1-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"proposal","reasoning_content":"not returned"}}],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"#
+}
+
+fn messages_body() -> str {
+    r#"{"model":"claude-haiku-5-5","role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"not returned","signature":"synthetic"},{"type":"redacted_thinking","data":"synthetic"},{"type":"text","text":"proposal"}],"usage":{"input_tokens":7,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":2}}"#
+}
+
+test "route models are pinned" {
+    assert model(.OpenCodeGo) == "deepseek-v4.1-flash"
+    assert model(.Anthropic) == "claude-haiku-5-5"
+}
+
+test "chat request encodes exact nonstreaming options and quoted messages" {
+    let text = encode_request(.OpenCodeGo, "policy\"\n", "request\"\n", r#"{"type":"object"}"#)?
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    assert root.field("model")?.as_str()? == model(.OpenCodeGo)
+    assert root.field("max_tokens")?.as_u64()? == 768
+    assert !root.field("stream")?.as_bool()?
+    assert root.field("thinking")?.field("type")?.as_str()? == "disabled"
+    assert root.field("response_format")?.field("type")?.as_str()? == "json_object"
+    let messages = root.field("messages")?
+    assert messages.index(0)?.field("role")?.as_str()? == "system"
+    assert messages.index(0)?.field("content")?.as_str()? == "policy\"\n"
+    assert messages.index(1)?.field("role")?.as_str()? == "user"
+    assert messages.index(1)?.field("content")?.as_str()? == "request\"\n"
+    assert root.get_field("tools")?.is_none()
+}
+
+test "messages request carries schema and one user message" {
+    let text = encode_request(.Anthropic, "policy", "request", r#"{"type":"object","additionalProperties":false}"#)?
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    assert root.field("model")?.as_str()? == model(.Anthropic)
+    assert root.field("max_tokens")?.as_u64()? == 768
+    assert root.field("system")?.as_str()? == "policy"
+    let messages = root.field("messages")?
+    assert messages.next_elem()?.is_some()
+    assert messages.next_elem()?.is_none()
+    assert root.field("messages")?.index(0)?.field("content")?.as_str()? == "request"
+    let format = root.field("output_config")?.field("format")?
+    assert format.field("type")?.as_str()? == "json_schema"
+    assert format.field("schema")?.field("additionalProperties")?.as_bool()? == false
+    assert root.get_field("tools")?.is_none()
+}
+
+test "schema rejects truncation injection nonobjects and duplicates" {
+    for schema in ["", "[]", "null", "{", "{} {}", r#"{"type":"object","type":"array"}"#] {
+        assert (try encode_request(.Anthropic, "", "", schema)).is_err()
+        assert (try encode_request(.OpenCodeGo, "", "", schema)).is_err()
+    }
+}
+
+test "chat terminal response returns text and numeric usage" {
+    let reply = decode_reply(.OpenCodeGo, chat_body())?
+    assert reply.model == model(.OpenCodeGo)
+    assert reply.content == "proposal"
+    assert reply.prompt_tokens == 7
+    assert reply.output_tokens == 2
+}
+
+test "messages returns one text and sums cached input usage" {
+    let reply = decode_reply(.Anthropic, messages_body())?
+    assert reply.model == model(.Anthropic)
+    assert reply.content == "proposal"
+    assert reply.prompt_tokens == 15
+    assert reply.output_tokens == 2
+    let uncached = messages_body().replace(",\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":5", "")
+    assert decode_reply(.Anthropic, uncached)?.prompt_tokens == 7
+}
+
+test "routes reject mismatched models" {
+    assert (try decode_reply(.OpenCodeGo, messages_body())).is_err()
+    assert (try decode_reply(.Anthropic, chat_body())).is_err()
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("deepseek-v4.1-flash", "other"))).is_err()
+}
+
+test "partial and truncated replies fail" {
+    for reason in ["length", "tool_calls", "content_filter", ""] {
+        assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"stop\"", std.json.encode(reason)))).is_err()
+    }
+    for reason in ["max_tokens", "tool_use", "pause_turn", "refusal", "stop_sequence", ""] {
+        assert (try decode_reply(.Anthropic, messages_body().replace("end_turn", reason))).is_err()
+    }
+    let body = chat_body()
+    assert (try decode_reply(.OpenCodeGo, body[0..body.len() - 1])).is_err()
+    assert (try decode_reply(.OpenCodeGo, "$body {}" )).is_err()
+}
+
+test "tools roles missing text and multiple choices fail" {
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"assistant\"", "\"tool\""))).is_err()
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"content\":\"proposal\"", "\"tool_calls\":[],\"content\":\"proposal\""))).is_err()
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"content\":\"proposal\"", "\"content\":null"))).is_err()
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("}],\"usage\"", "},{}],\"usage\""))).is_err()
+    assert (try decode_reply(.Anthropic, messages_body().replace("\"type\":\"text\"", "\"type\":\"tool_use\""))).is_err()
+    assert (try decode_reply(.Anthropic, messages_body().replace("\"text\":\"proposal\"", "\"text\":null"))).is_err()
+    assert (try decode_reply(.Anthropic, messages_body().replace("}],\"usage\"", "},{\"type\":\"text\",\"text\":\"second\"}],\"usage\""))).is_err()
+}
+
+test "usage rejects null missing negative and inconsistent totals" {
+    for value in ["null", "-1", "\"7\"", "1.5"] {
+        assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"prompt_tokens\":7", "\"prompt_tokens\":$value"))).is_err()
+        assert (try decode_reply(.Anthropic, messages_body().replace("\"cache_read_input_tokens\":5", "\"cache_read_input_tokens\":$value"))).is_err()
+    }
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"completion_tokens\":2,", ""))).is_err()
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"total_tokens\":9", "\"total_tokens\":8"))).is_err()
+    assert (try decode_reply(.Anthropic, messages_body().replace(",\"output_tokens\":2", ""))).is_err()
+}
+
+test "usage arithmetic overflow returns an error" {
+    let chat = chat_body().replace("\"prompt_tokens\":7", "\"prompt_tokens\":18446744073709551615")
+    assert (try decode_reply(.OpenCodeGo, chat)).is_err()
+    let messages = messages_body().replace("\"input_tokens\":7", "\"input_tokens\":18446744073709551615")
+    assert (try decode_reply(.Anthropic, messages)).is_err()
+}
+
+test "duplicate escaped keys and upstream errors fail without raw error text" {
+    let duplicate = chat_body().replace("\"model\":", "\"m\\u006fdel\":\"other\",\"model\":")
+    assert (try decode_reply(.OpenCodeGo, duplicate)).is_err()
+    let nested = chat_body().replace("\"prompt_tokens\":7", "\"prompt_tokens\":7,\"prompt_tokens\":8")
+    assert (try decode_reply(.OpenCodeGo, nested)).is_err()
+    let result = try decode_reply(.Anthropic, r#"{"error":{"message":"synthetic secret"}}"#)
+    assert result.is_err()
+    match result {
+        .Err(.Upstream) => {}
+        _ => assert false
+    }
+}
+
+
+test "refusals invalid choice indexes and missing text are rejected" {
+    let refusal = chat_body().replace("\"content\":\"proposal\"", "\"refusal\":\"declined\",\"content\":\"proposal\"")
+    assert (try decode_reply(.OpenCodeGo, refusal)).is_err()
+    assert decode_reply(.OpenCodeGo, refusal.replace("\"declined\"", "null"))?.content == "proposal"
+    assert (try decode_reply(.OpenCodeGo, chat_body().replace("\"index\":0", "\"index\":1"))).is_err()
+    let missing = messages_body().replace(",{\"type\":\"text\",\"text\":\"proposal\"}", "")
+    assert (try decode_reply(.Anthropic, missing)).is_err()
+    assert (try decode_reply(.Anthropic, messages_body().replace("\"signature\":\"synthetic\"", "\"signature\":null"))).is_err()
+}
+
+test "request and response byte limits are enforced" {
+    let large = ""
+    for _ in 0..8193 { large.push("01234567890123456789012345678901") }
+    assert (try encode_request(.Anthropic, large, "", "{}" )).is_err()
+    for _ in 0..3 { let copy = large.clone(); large.push(copy) }
+    assert (try decode_reply(.Anthropic, large)).is_err()
+}

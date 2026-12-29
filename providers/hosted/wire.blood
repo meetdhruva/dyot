@@ -1,0 +1,151 @@
+namespace hosted
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Route { OpenCodeGo, Anthropic }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Error { InvalidRequest, MalformedReply, Limit, Upstream, UsageOverflow }
+
+pub struct Reply {
+    model: str
+    content: str
+    prompt_tokens: u64
+    output_tokens: u64
+}
+
+pub fn model(route: Route) -> str {
+    match route {
+        .OpenCodeGo => "deepseek-v4.1-flash"
+        .Anthropic => "claude-haiku-5-5"
+    }
+}
+
+fn validate_value(cursor: std.json.Cursor, depth: u64) fails { Error, std.json.Bad } {
+    if depth > 64 { fail Error.Limit }
+    match cursor.kind()? {
+        .Object => {
+            let fields = cursor
+            let keys: Set<str> = Set.new()
+            loop {
+                let .Some(field) = fields.next_field()? else { break }
+                if !keys.insert(field.key_str()?) { fail Error.MalformedReply }
+                validate_value(field.value, depth + 1)?
+            }
+        }
+        .Array => {
+            let items = cursor
+            loop {
+                let .Some(value) = items.next_elem()? else { break }
+                validate_value(value, depth + 1)?
+            }
+        }
+        _ => { let value = cursor; value.skip_value()? }
+    }
+}
+
+fn validate_json(body: str) fails { Error, std.json.Bad } {
+    let validation = std.json.Cursor.new(std.bytes.of_str(body))
+    validation.skip_value()?
+    if !validation.at_end() { fail Error.MalformedReply }
+    validate_value(std.json.Cursor.new(std.bytes.of_str(body)), 0)?
+}
+
+pub fn encode_request(route: Route, system_prompt: str, request: str, schema: str) -> str fails { Error } {
+    if system_prompt.len() > 262144 || request.len() > 262144 || schema.len() > 262144 { fail .Limit }
+    if system_prompt.len() + request.len() + schema.len() > 262144 { fail .Limit }
+    try {
+        validate_json(schema)?
+        if std.json.Cursor.new(std.bytes.of_str(schema)).kind()? != .Object { fail Error.InvalidRequest }
+    } catch { std.json.Bad { .. } | Error.MalformedReply => fail Error.InvalidRequest, _ => ? }
+    let selected_model = std.json.encode(model(route))
+    let system = std.json.encode(system_prompt)
+    let user = std.json.encode(request)
+    match route {
+        .OpenCodeGo => "{\"model\":$selected_model,\"max_tokens\":768,\"messages\":[{\"role\":\"system\",\"content\":$system},{\"role\":\"user\",\"content\":$user}],\"stream\":false,\"thinking\":{\"type\":\"disabled\"},\"response_format\":{\"type\":\"json_object\"}}"
+        .Anthropic => "{\"model\":$selected_model,\"max_tokens\":768,\"system\":$system,\"messages\":[{\"role\":\"user\",\"content\":$user}],\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":$schema}}}"
+    }
+}
+
+fn reject_tool_fields(message: std.json.Cursor) fails { Error, std.json.Bad } {
+    if message.get_field("tool_calls")?.is_some() || message.get_field("function_call")?.is_some() { fail Error.MalformedReply }
+    if message.get_field("refusal")? is .Some(value) {
+        if value.kind()? != .Null { fail Error.MalformedReply }
+    }
+}
+
+fn usage_sum(left: u64, right: u64) -> u64 fails { Error } {
+    left.checked_add(right) catch { std.Overflow { .. } => fail Error.UsageOverflow }
+}
+
+fn optional_usage(usage: std.json.Cursor, field: str) -> u64 fails { std.json.Bad } {
+    if usage.get_field(field)? is .Some(value) { value.as_u64()? } else { 0 }
+}
+
+fn decode_chat(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad } {
+    let choices = root.field("choices")?
+    let .Some(choice) = choices.next_elem()? else { fail Error.MalformedReply }
+    if choices.next_elem()?.is_some() { fail Error.MalformedReply }
+    if choice.get_field("index")? is .Some(value) {
+        if value.as_u64()? != 0 { fail Error.MalformedReply }
+    }
+    if choice.field("finish_reason")?.as_str()? != "stop" { fail Error.MalformedReply }
+    let message = choice.field("message")?
+    if message.field("role")?.as_str()? != "assistant" { fail Error.MalformedReply }
+    reject_tool_fields(message)?
+    let content = message.field("content")?.as_str()?
+    if content.is_empty() { fail Error.MalformedReply }
+    let usage = root.field("usage")?
+    let prompt_tokens = usage.field("prompt_tokens")?.as_u64()?
+    let output_tokens = usage.field("completion_tokens")?.as_u64()?
+    let total_tokens = usage_sum(prompt_tokens, output_tokens)?
+    if usage.get_field("total_tokens")? is .Some(value) {
+        if value.as_u64()? != total_tokens { fail Error.MalformedReply }
+    }
+    Reply { model: root.field("model")?.as_str()?, content, prompt_tokens, output_tokens }
+}
+
+fn decode_messages(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad } {
+    if root.field("role")?.as_str()? != "assistant" || root.field("stop_reason")?.as_str()? != "end_turn" { fail Error.MalformedReply }
+    reject_tool_fields(root)?
+    let blocks = root.field("content")?
+    let content: Option<str> = .None
+    loop {
+        let .Some(block) = blocks.next_elem()? else { break }
+        let kind = block.field("type")?.as_str()?
+        if kind == "text" {
+            if content.is_some() { fail Error.MalformedReply }
+            let text = block.field("text")?.as_str()?
+            if text.is_empty() { fail Error.MalformedReply }
+            content = .Some(text)
+        } else if kind == "thinking" {
+            let _ = block.field("thinking")?.as_str()?
+            let _ = block.field("signature")?.as_str()?
+        } else if kind == "redacted_thinking" {
+            let _ = block.field("data")?.as_str()?
+        } else { fail Error.MalformedReply }
+    }
+    let .Some(text) = content else { fail Error.MalformedReply }
+    let usage = root.field("usage")?
+    let base_tokens = usage.field("input_tokens")?.as_u64()?
+    let creation_tokens = optional_usage(usage, "cache_creation_input_tokens")?
+    let read_tokens = optional_usage(usage, "cache_read_input_tokens")?
+    let prompt_tokens = usage_sum(usage_sum(base_tokens, creation_tokens)?, read_tokens)?
+    let output_tokens = usage.field("output_tokens")?.as_u64()?
+    let _ = usage_sum(prompt_tokens, output_tokens)?
+    Reply { model: root.field("model")?.as_str()?, content: text, prompt_tokens, output_tokens }
+}
+
+pub fn decode_reply(route: Route, body: str) -> Reply fails { Error } {
+    if body.len() > 2097152 { fail .Limit }
+    try {
+        validate_json(body)?
+        let root = std.json.Cursor.new(std.bytes.of_str(body))
+        if root.get_field("error")?.is_some() { fail Error.Upstream }
+        if root.field("model")?.as_str()? != model(route) { fail Error.MalformedReply }
+        let reply = match route {
+            .OpenCodeGo => decode_chat(root)?
+            .Anthropic => decode_messages(root)?
+        }
+        reply
+    } catch { std.json.Bad { .. } => fail Error.MalformedReply, _ => ? }
+}
