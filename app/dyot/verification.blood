@@ -1,0 +1,57 @@
+namespace dyot
+
+priv fn confirm_stage(stage: localfiles.Candidate, experiment: runtime.Experiment)
+    needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno, std.Malformed, runtime.Rejected }
+{
+    let _ = localfiles.verify_candidate(stage, runtime.MAX_SOURCE_BYTES)?
+    let tests = localfiles.read_source(stage.directory, experiment.selection.tests, runtime.MAX_SOURCE_BYTES)?
+    if tests != experiment.suite { fail runtime.Rejected { message: "regression suite changed in scratch" } }
+}
+
+priv fn prepare_stage(scratch: str, experiment: runtime.Experiment, source: str) -> localfiles.Candidate
+    needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno, std.Malformed }
+{
+    let stage = localfiles.stage_source(scratch, experiment.selection.file, source, runtime.MAX_SOURCE_BYTES)?
+    let _ = localfiles.create_output(stage.directory, experiment.selection.tests, experiment.suite, runtime.MAX_SOURCE_BYTES)?
+    move stage
+}
+
+priv fn trial(compiler: str, directory: str, tests: str) -> bloodchecks.Trial
+    needs { std.sys.Process } fails { runtime.Rejected }
+{
+    try {
+        bloodchecks.run_trial(compiler, directory, tests)?
+    } catch {
+        std.sys.IoError { .. } => fail runtime.Rejected { message: "could not run the Blood VM" },
+        error => fail runtime.Rejected { message: "Blood VM did not produce complete test evidence ($error)" }
+    }
+}
+
+layer Regression(compiler: str, scratch: str): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
+    fn compare(experiment: runtime.Experiment) -> runtime.Evidence fails { runtime.Rejected } {
+        try {
+            let original = prepare_stage(scratch, experiment, experiment.baseline)?
+            let before = trial(compiler, original.directory, experiment.selection.tests)?
+            confirm_stage(original, experiment)?
+            if before.failed == 0 { fail runtime.Rejected { message: "the original suite already passes" } }
+            let changed = prepare_stage(scratch, experiment, experiment.candidate)?
+            let after = trial(compiler, changed.directory, experiment.selection.tests)?
+            confirm_stage(changed, experiment)?
+            confirm_stage(original, experiment)?
+            if !bloodchecks.proves_repair(before, after) {
+                fail runtime.Rejected { message: "the candidate did not pass the same failing suite" }
+            }
+            runtime.Evidence {
+                baseline_directory: original.directory.clone()
+                candidate_directory: changed.directory.clone()
+                tests: after.names.clone()
+                failed_before: before.failed
+                passed_after: after.passed
+            }
+        } catch {
+            localfiles.Refused { message } => fail runtime.Rejected { message },
+            std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "could not stage and confirm local test inputs" },
+            _ => ?
+        }
+    }
+}

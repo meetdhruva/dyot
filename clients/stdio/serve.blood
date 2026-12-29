@@ -102,7 +102,7 @@ pub fn serve(root: str) needs { std.sys.Stdio, Prompt } fails { std.sys.IoError,
                     .Line(line) => dispatch(mut adapter, root, line)?,
                     .InvalidUtf8 => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
                     .TooLarge => {
-                        write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB; connection closed"))?
+                        write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB. Connection closed."))?
                         return
                     }
                 }

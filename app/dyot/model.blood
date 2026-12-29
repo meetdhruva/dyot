@@ -1,0 +1,27 @@
+namespace dyot
+
+layer Ollama(model: str, port: u16): runtime.Model needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
+        let input = localmodel.Request {
+            model: model.clone()
+            system_prompt: runtime.SYSTEM_PROMPT
+            request: request.clone()
+            schema: runtime.EDIT_SCHEMA
+        }
+        let reply = localmodel.chat(port, input) catch {
+            localmodel.Error.InvalidRequest => fail runtime.Rejected { message: "model request rejected" },
+            localmodel.Error.Limit => fail runtime.Rejected { message: "model response exceeds the byte limit" },
+            localmodel.Error.Cancelled => fail runtime.Rejected { message: "local model request cancelled" },
+            localmodel.Error.Timeout => fail runtime.Rejected { message: "local model timed out" },
+            localmodel.Error.Server { .. } => fail runtime.Rejected { message: "local model request failed. Check the installed model name" },
+            localmodel.Error.MalformedReply => fail runtime.Rejected { message: "incomplete or unexpected model reply" },
+            std.sys.IoError { .. } => fail runtime.Rejected { message: "cannot reach the loopback model server" }
+        }
+        runtime.Completion {
+            model: reply.model.clone()
+            content: reply.content.clone()
+            prompt_tokens: reply.prompt_tokens
+            output_tokens: reply.output_tokens
+        }
+    }
+}

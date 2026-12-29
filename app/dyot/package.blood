@@ -1,0 +1,17 @@
+Package {
+    name: "dyot"
+    entry: "dyot.main"
+    version: "0.1.0-dev"
+    caps: [.Env, .Stdio, .Fs, .Process, .Scheduler, .Net, .Clock]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "cli", caps: [] }
+        Dep { name: "terminal", caps: [.Stdio] }
+        Dep { name: "runtime", caps: [] }
+        Dep { name: "acp", caps: [] }
+        Dep { name: "acpstdio", caps: [] }
+        Dep { name: "localfiles", caps: [.Fs], allow_ffi: true }
+        Dep { name: "bloodchecks", caps: [.Process] }
+        Dep { name: "localmodel", caps: [.Net, .Clock, .Scheduler] }
+    ]
+}

@@ -11,5 +11,6 @@ Workspace {
         "clients/tui"
         "clients/cli"
         "tests/journeys"
+        "app/dyot"
     ]
 }

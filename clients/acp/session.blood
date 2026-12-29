@@ -74,7 +74,7 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
         let .Some(cwd) = get_string(params, "cwd") else { return .Reply(encode_error(id, -32602, "Missing cwd")) }
         if !cwd.starts_with("/") || cwd.contains("\u{0}") { return .Reply(encode_error(id, -32602, "cwd must be an absolute local path")) }
         let .Some(servers) = params.get("mcpServers") else { return .Reply(encode_error(id, -32602, "Missing mcpServers")) }
-        if !servers.is_array() || servers.len() != 0 { return .Reply(encode_error(id, -32602, "MCP descriptors are unsupported; use an empty mcpServers array")) }
+        if !servers.is_array() || servers.len() != 0 { return .Reply(encode_error(id, -32602, "Provide an empty mcpServers array. MCP descriptors are unsupported.")) }
         if has_nonempty_array(params, "additionalDirectories") || has_value(params, "systemPrompt") || has_value(params, "configOptions") {
             return .Reply(encode_error(id, -32602, "Additional roots, system prompts and configuration options are unsupported"))
         }
@@ -107,7 +107,7 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
         adapter.phase = .Prompting
         return .Prompt { id: request_id, session_id: adapter.session_id.clone(), blocks }
     }
-    .Reply(encode_error(id, -32601, "Unsupported method; authentication and optional session features are unavailable"))
+    .Reply(encode_error(id, -32601, "This session does not support that method."))
 }
 
 pub fn Adapter.open_session(mut adapter: Adapter, session_id: str) -> Option<str> {

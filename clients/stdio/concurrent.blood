@@ -71,7 +71,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                     let abandoned = move pending
                     pending = .None
                     cancel_pending(move abandoned)
-                    write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB; connection closed"))?
+                    write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB. Connection closed."))?
                     return true
                 },
                 .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
@@ -112,7 +112,7 @@ pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.tas
             },
             .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
             .Record(.TooLarge) => {
-                write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB; connection closed"))?
+                write_line(acp.encode_error(.None, -32600, "Message exceeds 4 MiB. Connection closed."))?
                 return
             },
             .Record(.Line(line)) => {
