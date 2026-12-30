@@ -99,6 +99,11 @@ priv fn run(options: dyotcli.Options) -> u8
         print_result("dyot ${identity.VERSION}")?
         return 0
     }
+    if options.mode == .Inspect {
+        let queries = runtime.read_queries(read_document("inspection request", runtime.MAX_QUERY_BYTES)?)?
+        print_result(inspect_project(options.root, queries)?)?
+        return 0
+    }
     let selected: Option<hosted.Plan> = if options.provider.is_empty() {
         .None
     } else {

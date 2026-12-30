@@ -34,6 +34,32 @@ test "a bare pair excludes other sources and refuses new project metadata" {
     }
 }
 
+test "inspection requires a manifest and only exposes captured declared bytes" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "declared")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        project_pair(dir)?
+        let bare: Option<ProjectFiles> = try capture_declared(root)
+        assert bare.is_none()
+        create_at(dir, "package.blood", STANDALONE_PACKAGE)?
+        create_at(dir, "notes.txt", "private")?
+        let saved = capture_declared(root)?
+        saved.confirm_current(root)?
+        let manifest = saved.manifest()
+        assert manifest.files.len() == 3 && manifest.layout == "package"
+        assert manifest.files[0].sha256 == identity.sha256(STANDALONE_PACKAGE)
+        assert saved.source("package.blood") == .Some(STANDALONE_PACKAGE)
+        assert saved.source("notes.txt").is_none()
+        create_at(dir, "other.blood", "pub const VALUE: u64 = 2")?
+        assert saved.source("other.blood").is_none()
+        let stale: Option<()> = try saved.confirm_current(root)
+        assert stale.is_none()
+        assert capture_declared(root)?.manifest().digest() != manifest.digest()
+    }
+}
+
 test "a package preserves nested inputs and notices a new source" {
     provide { std.os.Libc } {
         let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "package")?
