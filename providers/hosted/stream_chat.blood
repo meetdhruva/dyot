@@ -15,7 +15,9 @@ priv fn chat_usage(root: std.json.Cursor) -> inference.TokenUsage fails { Error,
         if cached.is_some() && value.is_some() && cached != value { fail Error.MalformedReply }
         if value.is_some() { cached = value }
     }
-    if optional_number(root, "prompt_cache_miss_tokens")? is .Some(miss) && cached is .Some(hit) {
+    let uncached = optional_number(root, "prompt_cache_miss_tokens")?
+    subset(uncached, prompt)?
+    if uncached is .Some(miss) && cached is .Some(hit) {
         if usage_sum(hit, miss)? != prompt { fail Error.MalformedReply }
     }
     subset(reasoning, output)?

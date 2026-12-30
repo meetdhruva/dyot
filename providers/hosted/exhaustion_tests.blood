@@ -74,3 +74,15 @@ test "output exhaustion direct model identities retain refusal without accepting
         }
     }
 }
+
+test "uncached tokens cannot exceed prompt usage when the cache hit count is absent" {
+    let selection = default_selection(.OpenCodeGo)?
+    let complete = chat_body().replace("\"prompt_tokens\":7", "\"prompt_tokens\":7,\"prompt_cache_miss_tokens\":7")
+    let stopped = complete.replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"")
+    let bad = stopped.replace("\"prompt_cache_miss_tokens\":7", "\"prompt_cache_miss_tokens\":8")
+    assert (try decode_reply(selection, complete)).is_ok()
+    assert (try decode_reply(selection, stopped)) is .Err(Error.OutputExhausted { usage: .Some(_), .. })
+    assert (try decode_reply(selection, bad)) is .Err(Error.OutputExhausted { usage: .None, .. })
+    let inconsistent = chat_stream().replace("\"prompt_cache_hit_tokens\":3,\"prompt_cache_miss_tokens\":4", "\"prompt_cache_miss_tokens\":8")
+    assert (try decode_fragmented(selection, inconsistent, 7)).is_err()
+}
