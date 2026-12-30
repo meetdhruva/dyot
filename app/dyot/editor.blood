@@ -65,7 +65,7 @@ priv fn render_proposal(proposal: runtime.Proposal, editor_checked: bool) -> str
         text.push("\n\n**After** ${preview_value(proposal.replacement, start)}")
     }
     text.push("\n\n**Model summary** ${preview_value(proposal.summary, 0)}")
-    text.push("\n\n${preview_value(proposal.model, 0)} used ${proposal.prompt_tokens} input and ${proposal.output_tokens} output tokens.")
+    text.push("\n\n${preview_value(model_label(proposal), 0)} used ${proposal.prompt_tokens} input and ${proposal.output_tokens} output tokens.")
     if editor_checked {
         text.push("\n\nThe editor and saved file matched at both checks.")
     } else {

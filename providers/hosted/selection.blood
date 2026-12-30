@@ -45,6 +45,7 @@ pub struct Connection {
 pub struct Selection {
     priv connection: Connection
     priv protocol: inference.Protocol
+    priv live_catalog: bool = false
     priv model: str
     priv thinking: inference.Thinking
     priv max_output_tokens: u64
@@ -54,6 +55,7 @@ pub struct InvalidSelection { message: str }
 pub struct CatalogError { message: str }
 
 pub fn Selection.connection(selection: Selection) -> Connection { selection.connection.clone() }
+pub fn Selection.catalog_source(selection: Selection) -> str { if selection.live_catalog { "live" } else { "bundled" } }
 pub fn Selection.route(selection: Selection) -> Route { selection.connection.route }
 pub fn Selection.provider_id(selection: Selection) -> str { selection.route().provider_id() }
 pub fn Selection.protocol(selection: Selection) -> inference.Protocol { selection.protocol }

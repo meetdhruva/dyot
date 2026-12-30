@@ -11,6 +11,18 @@ pub fn Protocol.minimum_output_tokens(protocol: Protocol) -> u64 {
     if protocol == .Responses { 16 } else { 1 }
 }
 
+pub fn protocol_for(id: str) -> Option<Protocol> {
+    for protocol in [Protocol.ChatCompletions, Protocol.Messages, Protocol.Responses] {
+        if protocol.id() == id { return .Some(protocol) }
+    }
+    .None
+}
+
+pub fn Protocol.supports_mode(protocol: Protocol, name: str) -> bool {
+    if name == effort_name(.Default) { return protocol == .Messages }
+    protocol.effort(name).is_some()
+}
+
 @derive(Copy, std.Eq, std.Show)
 pub enum Thinking { Default, Off, None, Low, Medium, High, Xhigh, Max }
 

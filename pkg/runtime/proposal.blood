@@ -23,6 +23,7 @@ pub struct Completion {
     content: str
     prompt_tokens: u64
     output_tokens: u64
+    route: Option<Attribution> = .None
 }
 
 @derive(std.Json)
@@ -36,6 +37,8 @@ pub struct Proposal {
     model: str
     prompt_tokens: u64
     output_tokens: u64
+    @std.Json(omit_empty)
+    route: Option<Attribution> = .None
 }
 
 @derive(Show)
@@ -64,12 +67,13 @@ pub fn encode_task(task: Task) -> str fails { Rejected } {
     std.json.encode(task)
 }
 
-priv fn object(text: str, count: u64) -> std.json.Doc fails { Rejected } {
+priv fn object(text: str) -> std.json.Doc fails { Rejected } {
     if text.len() > MAX_PROPOSAL_BYTES { reject("proposal exceeds its byte limit")? }
-    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 2, surrogates: .Reject }) catch {
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 3, surrogates: .Reject }) catch {
         std.json.Bad { .. } => fail Rejected { message: "expected one JSON object" }
     }
-    if !doc.root().is_object() || doc.root().len() != count { reject("unexpected proposal fields")? }
+    if !doc.root().is_object() { reject("expected one JSON object")? }
+    check_unique_fields(doc.root())?
     move doc
 }
 
@@ -109,7 +113,12 @@ pub fn apply_edit(proposal: Proposal) -> str fails { Rejected } {
 }
 
 priv fn check_proposal(proposal: Proposal) fails { Rejected } {
+    validate_text(proposal.baseline, MAX_SOURCE_BYTES)?
+    validate_text(proposal.find, MAX_SOURCE_BYTES)?
+    validate_text(proposal.replacement, MAX_SOURCE_BYTES)?
     validate_text(proposal.summary, MAX_SUMMARY_BYTES)?
+    let _ = proposal.prompt_tokens.checked_add(proposal.output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "token counts overflow" } }
+    if proposal.route is .Some(route) { check_attribution(route, proposal.model, proposal.output_tokens)? }
     validate_text(proposal.model, inference.MAX_MODEL_ID_BYTES)?
     validate_text(proposal.file, domain.MAX_PROJECT_PATH_BYTES)?
     if proposal.summary.trim().is_empty() || proposal.model.is_empty() || proposal.file.is_empty() {
@@ -120,8 +129,9 @@ priv fn check_proposal(proposal: Proposal) fails { Rejected } {
 }
 
 pub fn propose(task: Task, reply: Completion) -> Proposal fails { Rejected } {
-    let doc = object(reply.content, 3)?
+    let doc = object(reply.content)?
     let node = doc.root()
+    if node.len() != 3 { reject("unexpected reply fields")? }
     let find = field(node, "find")?
     let replacement = field(node, "replacement")?
     let proposal = Proposal {
@@ -134,14 +144,17 @@ pub fn propose(task: Task, reply: Completion) -> Proposal fails { Rejected } {
         model: reply.model.clone()
         prompt_tokens: reply.prompt_tokens
         output_tokens: reply.output_tokens
+        route: reply.route.clone()
     }
     check_proposal(proposal)?
     move proposal
 }
 
 pub fn read_proposal(text: str) -> Proposal fails { Rejected } {
-    let doc = object(text, 9)?
+    let doc = object(text)?
     let node = doc.root()
+    let count = if node.get("route").is_some() { 10u64 } else { 9u64 }
+    if node.len() != count { reject("unexpected proposal fields")? }
     let proposal = Proposal {
         status: field(node, "status")?
         file: field(node, "file")?
@@ -152,6 +165,7 @@ pub fn read_proposal(text: str) -> Proposal fails { Rejected } {
         model: field(node, "model")?
         prompt_tokens: count_tokens(node, "prompt_tokens")?
         output_tokens: count_tokens(node, "output_tokens")?
+        route: read_attribution(node)?
     }
     check_proposal(proposal)?
     move proposal

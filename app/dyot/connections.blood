@@ -1,5 +1,11 @@
 namespace dyot
 
+priv fn model_label(proposal: runtime.Proposal) -> str {
+    let .Some(route) = proposal.route else { return proposal.model.clone() }
+    let account = if route.connection.is_empty() { "" } else { "${route.connection} / " }
+    "${proposal.model} ($account${route.provider} / ${route.protocol}, effort ${route.thinking})"
+}
+
 priv fn launch_options(args: [str]) -> dyotcli.Options needs { std.os.Libc } fails { dyotcli.Invalid } {
     let options = dyotcli.parse(args)?
     if options.connections_path.is_empty() { return move options }

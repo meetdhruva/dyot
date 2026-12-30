@@ -1,0 +1,58 @@
+namespace runtime
+
+@derive(std.Json)
+pub struct Attribution {
+    connection: str
+    provider: str
+    protocol: str
+    requested_model: str
+    thinking: str
+    max_output_tokens: u64
+    catalog: str
+}
+
+priv fn check_unique_fields(node: std.json.DocNode) fails { Rejected } {
+    if !node.is_object() { return }
+    let fields = node.fields()
+    let keys: Set<str> = Set.new()
+    loop {
+        let .Some(entry) = fields.next(node) else { break }
+        if !keys.insert(entry.key_str()) { reject("duplicate proposal field")? }
+        check_unique_fields(entry.value)?
+    }
+}
+
+priv fn attribution_text(text: str, max_bytes: u64) fails { Rejected } {
+    if text.is_empty() || text.len() > max_bytes { reject("invalid attribution text length")? }
+    for scalar in text.chars() {
+        let direction = scalar == 1564 || scalar == 8206 || scalar == 8207 || (scalar >= 8234 && scalar <= 8238) || (scalar >= 8294 && scalar <= 8297)
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) || scalar == 8232 || scalar == 8233 || direction { reject("attribution contains a display control")? }
+    }
+}
+
+priv fn check_attribution(route: Attribution, model: str, output_tokens: u64) fails { Rejected } {
+    if !route.connection.is_empty() && !inference.is_connection_name(route.connection) { reject("invalid attribution connection")? }
+    if !inference.is_connection_name(route.provider) { reject("invalid attribution provider")? }
+    attribution_text(route.requested_model, inference.MAX_MODEL_ID_BYTES)?
+    if route.requested_model != model { reject("attribution does not match the returned model")? }
+    if route.catalog != "bundled" && route.catalog != "live" { reject("invalid attribution catalog")? }
+    let .Some(protocol) = inference.protocol_for(route.protocol) else { fail Rejected { message: "invalid attribution protocol" } }
+    if !protocol.supports_mode(route.thinking) { reject("incompatible attribution thinking mode")? }
+    if route.max_output_tokens < protocol.minimum_output_tokens() || route.max_output_tokens > inference.MAX_OUTPUT_TOKENS || output_tokens > route.max_output_tokens {
+        reject("invalid attribution output allowance")?
+    }
+}
+
+priv fn read_attribution(node: std.json.DocNode) -> Option<Attribution> fails { Rejected } {
+    let .Some(route) = node.get("route") else { return .None }
+    if !route.is_object() || route.len() != 7 { reject("unexpected attribution fields")? }
+    .Some(Attribution {
+        connection: field(route, "connection")?
+        provider: field(route, "provider")?
+        protocol: field(route, "protocol")?
+        requested_model: field(route, "requested_model")?
+        thinking: field(route, "thinking")?
+        max_output_tokens: count_tokens(route, "max_output_tokens")?
+        catalog: field(route, "catalog")?
+    })
+}

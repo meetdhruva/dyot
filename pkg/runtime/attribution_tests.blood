@@ -1,0 +1,94 @@
+namespace runtime
+
+priv fn attributed_proposal() -> Proposal fails { Rejected } {
+    let proposal = proposed_change()?
+    proposal.route = .Some(Attribution {
+        connection: "work"
+        provider: "example-host"
+        protocol: "messages"
+        requested_model: "offline"
+        thinking: "high"
+        max_output_tokens: 768
+        catalog: "bundled"
+    })
+    proposal
+}
+
+test "attribution round trips safe session labels and remains optional" {
+    let proposal = read_proposal(std.json.encode(attributed_proposal()?))?
+    let .Some(route) = proposal.route else { assert false; return }
+    assert route.connection == "work" && route.provider == "example-host"
+    assert route.protocol == "messages" && route.requested_model == proposal.model
+    assert route.thinking == "high" && route.max_output_tokens == 768 && route.catalog == "bundled"
+    let plain = std.json.encode(proposed_change()?)
+    assert !plain.contains("\"route\"")
+    assert read_proposal(plain)?.route.is_none()
+    let completion = completion(r#"{"summary":"Already correct","find":"","replacement":""}"#)
+    completion.route = proposal.route.clone()
+    assert propose(example_task(), completion)?.route.is_some()
+}
+
+test "attribution cannot change the edit" {
+    let plain = proposed_change()?
+    let attributed = attributed_proposal()?
+    assert apply_edit(plain)? == apply_edit(attributed)?
+    let .Some(route) = attributed.route else { assert false; return }
+    route.connection = ""
+    route.catalog = "live"
+    attributed.route = .Some(route)
+    assert read_proposal(std.json.encode(attributed))?.route.is_some()
+}
+
+test "attribution rejects open schemas duplicates controls models and bounds" {
+    let json = std.json.encode(attributed_proposal()?)
+    for raw in [
+        json.replace("\"connection\":\"work\"", "\"connection\":\"work\",\"extra\":true"),
+        json.replace("\"connection\":\"work\",", ""),
+        json.replace("\"connection\":\"work\"", "\"connection\":\"work\",\"connection\":\"home\""),
+        json.replace("\"connection\":\"work\"", "\"connect\\u0069on\":\"home\",\"connection\":\"work\""),
+        json.replace("\"connection\":\"work\"", "\"connection\":\"work\\t\""),
+        json.replace("\"provider\":\"example-host\"", "\"provider\":\"example\\n-host\""),
+        json.replace("\"provider\":\"example-host\"", "\"provider\":\"example\\u0085-host\""),
+        json.replace("\"provider\":\"example-host\"", "\"provider\":\"example\\u202e-host\""),
+        json.replace("\"requested_model\":\"offline\"", "\"requested_model\":\"other\""),
+        json.replace("\"thinking\":\"high\"", "\"thinking\":\"unknown\""),
+        json.replace("\"protocol\":\"messages\"", "\"protocol\":\"unknown\""),
+        json.replace("\"catalog\":\"bundled\"", "\"catalog\":\"unknown\""),
+        json.replace("\"max_output_tokens\":768", "\"max_output_tokens\":0"),
+        json.replace("\"max_output_tokens\":768", "\"max_output_tokens\":8193"),
+        json.replace("\"max_output_tokens\":768", "\"max_output_tokens\":11"),
+        json.replace("\"max_output_tokens\":768", "\"max_output_tokens\":-1"),
+        json.replace("\"prompt_tokens\":51", "\"prompt_tokens\":18446744073709551615"),
+        json.replace("\"output_tokens\":12", "\"output_tokens\":-1"),
+        json.replace("\"connection\":\"work\"", "\"connection\":\"work\",\"provider\":\"other\""),
+        json.replace("\"connection\":\"work\"", "\"connection\":false"),
+        json.replace("\"route\":{", "\"route\":null,\"route\":{"),
+        std.json.encode(proposed_change()?).replace("\"status\":", "\"extra\":true,\"status\":")
+    ] {
+        assert raw != json
+        assert (try read_proposal(raw)).is_err()
+    }
+}
+
+test "completion attribution cannot be supplied by the model reply" {
+    let raw = r#"{"summary":"Already correct","find":"","replacement":"","route":{"connection":"work"}}"#
+    assert (try propose(example_task(), completion(raw))).is_err()
+    let reply = completion(r#"{"summary":"Already correct","find":"","replacement":""}"#)
+    let attributed = attributed_proposal()?
+    reply.route = attributed.route.clone()
+    reply.model = "other"
+    assert (try propose(example_task(), reply)).is_err()
+}
+
+test "attribution preserves exact opaque model spelling" {
+    let proposal = attributed_proposal()?
+    let .Some(route) = proposal.route else { assert false; return }
+    for id in ["Vendor/Model-X", "UPPERCASE", "opaque.model:20261230"] {
+        proposal.model = id.clone()
+        route.requested_model = id.clone()
+        proposal.route = .Some(route.clone())
+        let parsed = read_proposal(std.json.encode(proposal))?
+        let .Some(received) = parsed.route else { assert false; return }
+        assert parsed.model == id && received.requested_model == id
+    }
+}

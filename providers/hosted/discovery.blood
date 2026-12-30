@@ -83,6 +83,7 @@ pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { Invali
         check_model(model, thinking, query.max_output_tokens)?
         return Selection {
             connection: query.connection.clone()
+            live_catalog: true
             protocol: model.protocol
             model: model.id.clone()
             thinking

@@ -89,11 +89,21 @@ layer HostedModel(session: inferencehttp.Session): runtime.Model needs { std.sys
             },
             reason => fail runtime.Rejected { message: transport_error(reason) }
         }
+        let selection = session.selection()
         runtime.Completion {
             model: reply.model.clone()
             content: reply.content.clone()
             prompt_tokens: reply.prompt_tokens
             output_tokens: reply.output_tokens
+            route: .Some(runtime.Attribution {
+                connection: selection.connection().name.clone()
+                provider: selection.provider_id()
+                protocol: selection.protocol_id()
+                requested_model: selection.model_id()
+                thinking: inference.effort_name(selection.thinking_mode())
+                max_output_tokens: selection.output_limit()
+                catalog: selection.catalog_source()
+            })
         }
     }
 }

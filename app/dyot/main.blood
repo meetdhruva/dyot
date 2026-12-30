@@ -25,7 +25,7 @@ priv fn approve(options: dyotcli.Options, proposal: runtime.Proposal, project_fi
         summary: proposal.summary.clone()
         find: proposal.find.clone()
         replacement: proposal.replacement.clone()
-        model: proposal.model.clone()
+        model: model_label(proposal)
         prompt_tokens: proposal.prompt_tokens
         output_tokens: proposal.output_tokens
     })?
