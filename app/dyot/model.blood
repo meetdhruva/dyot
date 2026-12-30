@@ -79,9 +79,14 @@ priv fn transport_error(reason: inferencehttp.Error) -> str {
     }
 }
 
-layer HostedModel(session: inferencehttp.Session): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+@derive(Copy)
+priv enum TaskMode { SingleFile, Investigation }
+
+layer HostedModel(session: inferencehttp.Session, mode: TaskMode): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
-        let reply = session.complete(runtime.system_prompt(), request, runtime.EDIT_SCHEMA) catch {
+        let prompt = match mode { .SingleFile => runtime.system_prompt(), .Investigation => runtime.agent_system_prompt() }
+        let schema = match mode { .SingleFile => runtime.EDIT_SCHEMA, .Investigation => runtime.ACTION_SCHEMA }
+        let reply = session.complete(prompt, request, schema) catch {
             hosted.Error.InvalidRequest => fail runtime.Rejected { message: "Cannot prepare the provider request." },
             hosted.Error.MalformedReply => fail runtime.Rejected { message: "Incomplete provider reply. Check the requested model, stop reason and usage." },
             hosted.Error.Limit => fail runtime.Rejected { message: "Provider input or response exceeded its size limit." },

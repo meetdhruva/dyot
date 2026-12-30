@@ -106,6 +106,15 @@ priv fn run(move launch: dyotcli.Options) -> u8
         return 0
     }
     validate_paths(launch)?
+    if launch.mode is .Apply | .Recover {
+        let record = read_document("project review", runtime.MAX_REVIEW_BYTES)?
+        if launch.mode == .Recover {
+            print_result(std.json.encode(recover_interrupted(launch.root, record, launch.approval)?))?
+        } else {
+            print_result(std.json.encode(save_approved(project_paths(launch), record, launch.approval, .Imported)?))?
+        }
+        return 0
+    }
     let options = if launch.pick { pick_model(move launch)? } else { move launch }
     let selected: Option<hosted.Plan> = if options.provider.is_empty() {
         .None
@@ -130,11 +139,16 @@ priv fn run(move launch: dyotcli.Options) -> u8
             }
         }
         let session = start_session(plan, options)?
+        if options.mode == .Solve { return solve_terminal(options, session)? }
+        if options.agent {
+            serve_project(options, session)?
+            return 0
+        }
         if options.allow_model_switch {
             serve_model_options(options, session)?
             return 0
         }
-        provide { HostedModel(session) } {
+        provide { HostedModel(session, .SingleFile) } {
             request_proposal(options, prepared)?
         }
     }

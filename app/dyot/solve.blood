@@ -1,0 +1,69 @@
+namespace dyot
+
+priv fn project_paths(options: dyotcli.Options) -> ProjectPaths {
+    ProjectPaths { root: options.root.clone(), scratch: options.scratch.clone(), compiler: options.compiler.clone() }
+}
+
+layer QuietEvents: runtime.AgentEvents {
+    fn before(action: str) fails { runtime.Rejected } {
+        check_cancellation()?
+    }
+}
+
+layer ReviewEvents: runtime.AgentEvents needs { std.sys.Stdio } {
+    fn before(action: str) fails { runtime.Rejected } {
+        check_cancellation()?
+        let activity = match action {
+            "list" => "Listing project files",
+            "search" => "Searching the project",
+            "read" => "Reading source",
+            "patch" => "Staging a change in memory",
+            "check" => "Checking the project in private copies",
+            "finish" => "Preparing the result",
+            _ => "Requesting the next action"
+        }
+        std.sys.Stdio.eprintln("dyot  $activity")
+    }
+}
+
+priv fn solve_project(paths: ProjectPaths, instruction: str, session: inferencehttp.Session)
+    -> runtime.ProjectOffer
+    needs { std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock, runtime.AgentEvents }
+    fails { runtime.Rejected }
+{
+    let input = capture_inputs(paths)?
+    let project = input.files.manifest()
+    let result = provide { FrozenSources(input.files), ProjectTrials(input), HostedModel(session, .Investigation) } {
+        provide { ProjectChecks(project) } {
+            runtime.investigate(instruction, project)?
+        }
+    }
+    confirm_inputs(input)?
+    runtime.project_offer(paths.root, project, input.compiler_sha256, result)?
+}
+
+priv fn solve_terminal(options: dyotcli.Options, session: inferencehttp.Session) -> u8
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock }
+    fails { std.sys.IoError, runtime.Rejected, terminal.Refused }
+{
+    let instruction = if options.prompt.is_empty() { terminal.ask_task()? } else { options.prompt.clone() }
+    let paths = project_paths(options)
+    let offer = if options.review {
+        provide { ReviewEvents } { solve_project(paths, instruction, session)? }
+    } else {
+        provide { QuietEvents } { solve_project(paths, instruction, session)? }
+    }
+    let record = std.json.encode(offer)
+    if !options.review || !offer.review.is_some() {
+        print_result(record)?
+        if offer.status == "blocked" { return 1 }
+        return 0
+    }
+    if !terminal.approve_project(offer, paths.compiler, paths.scratch)? {
+        print_result("{\"status\":\"declined\"}")?
+        return 3
+    }
+    let saved = save_approved(paths, record, offer.approval_sha256, .InProcess)?
+    print_result(std.json.encode(saved))?
+    0
+}

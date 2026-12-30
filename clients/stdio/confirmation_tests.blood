@@ -32,7 +32,7 @@ priv fn confirmation_with_input(input: str) -> bool
     reader.chunk.push_str(input)
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
-    let closed = confirm_saved(mut adapter, "session-1", "opaque-saved-result", .Some(Usage { input_tokens: 91, output_tokens: 17 }), mut reader, mut poller)?
+    let closed = confirm_saved(mut adapter, "session-1", SavedChange { record: "opaque-saved-result", notice: "Recovery in review.json" }, .Some(Usage { input_tokens: 91, output_tokens: 17 }), mut reader, mut poller)?
     assert adapter.phase == .Idle
     closed
 }
@@ -44,6 +44,7 @@ test "saved confirmation completes without exposing its opaque input" {
         assert output.contains("saved-file tests passed")
         assert output.contains("91 input and 17 output tokens")
         assert output.contains("end_turn")
+        assert output.contains("Recovery in review.json")
         assert !output.contains("opaque-saved-result")
         assert !output.contains("session/request_permission")
     }
@@ -59,6 +60,7 @@ test "saved confirmation failure preserves saved state and recovery information"
         assert output.contains("-32603")
         assert !output.contains("No saved changes were applied")
         assert !output.contains("end_turn")
+        assert output.contains("Recovery in review.json")
         assert !output.contains("opaque-saved-result")
     }
 }
@@ -84,14 +86,15 @@ test "EOF interrupts saved verification without replaying a save" {
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("verification was interrupted")
         assert output.contains("cancelled")
+        assert output.contains("Recovery in review.json")
         assert !output.contains("opaque-saved-result")
     }
 }
 
 layer SavedResult: Approval {
-    fn apply(payload: str) -> str {
+    fn apply(payload: str) -> SavedChange {
         assert payload == "opaque-private-payload"
-        "opaque-saved-result"
+        SavedChange { record: "opaque-saved-result", notice: "Recovery in review.json" }
     }
 }
 
@@ -114,15 +117,16 @@ test "review summary and usage precede permission and confirmation follows save"
             if line.contains("session/request_permission") { assert summary_seen; permission_seen = true; before_permission = false }
         }
         assert permission_seen && output.contains("saved-file tests passed")
+        assert output.contains("Recovery in review.json")
         assert !output.contains("opaque-saved-result") && !output.contains("opaque-private-payload")
     }
 }
 
 layer CancelAfterSave: Approval needs { std.sys.Stdio.CaptureControl } {
-    fn apply(payload: str) -> str {
+    fn apply(payload: str) -> SavedChange {
         assert payload == "opaque-private-payload"
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session-1\"}}\n")
-        "opaque-saved-result"
+        SavedChange { record: "opaque-saved-result", notice: "Recovery in review.json" }
     }
 }
 
@@ -153,6 +157,7 @@ test "cancellation arriving after save interrupts final verification without rep
         assert output.contains("verification was interrupted")
         assert output.contains("cancelled") && !output.contains("end_turn")
         assert !output.contains("No saved changes were applied")
+        assert output.contains("Recovery in review.json")
         assert !output.contains("opaque-saved-result")
         let permission_requests: u64 = 0
         for line in output.lines() { if line.contains("session/request_permission") { permission_requests += 1 } }

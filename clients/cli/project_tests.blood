@@ -1,0 +1,107 @@
+namespace dyotcli
+
+priv fn solve_args() -> Vec<str> {
+    ["solve", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--prompt", "Fix issue", "--provider", "openai", "--key-fd", "3"]
+}
+
+priv fn without_flag(args: Vec<str>, flag: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let index: u64 = 0
+    while index < args.len() {
+        if args[index] == flag { index += 2 }
+        else { result.push(args[index].clone()); index += 1 }
+    }
+    move result
+}
+
+test "solve requires explicit project paths task and hosted credentials" {
+    let options = parse(solve_args())?
+    assert options.mode == .Solve && !options.review && !options.agent
+    assert options.root == "/work/demo" && options.compiler == "/tools/blood" && options.scratch == "/work/scratch"
+    assert options.file.is_empty() && options.tests.is_empty() && options.output.is_empty()
+    for flag in ["--root", "--compiler", "--scratch", "--prompt", "--provider", "--key-fd"] {
+        assert (try parse(without_flag(solve_args(), flag))).is_err()
+    }
+    for flag in ["--file", "--tests", "--output", "--approval", "--agent", "--allow-model-switch"] {
+        let args = solve_args()
+        args.push(flag.clone())
+        args.push("value")
+        assert (try parse(args)).is_err()
+    }
+    let local = without_flag(without_flag(solve_args(), "--provider"), "--key-fd")
+    local.push("--model")
+    local.push("model")
+    assert (try parse(local)).is_err()
+}
+
+test "solve review permits omitted task and named interactive selection" {
+    let args = without_flag(solve_args(), "--prompt")
+    args.push("--review")
+    assert parse(args)?.review
+    let named = without_flag(without_flag(args, "--provider"), "--key-fd")
+    for value in ["--bind", "work=openai:3", "--pick"] { named.push(value.clone()) }
+    let selected = parse(named)?
+    assert selected.review && selected.pick && selected.prompt.is_empty()
+    let missing_review = without_flag(without_flag(solve_args(), "--provider"), "--key-fd")
+    for value in ["--bind", "work=openai:3", "--pick"] { missing_review.push(value.clone()) }
+    assert (try parse(missing_review)).is_err()
+    let repeated = solve_args()
+    repeated.push("--review")
+    repeated.push("--review")
+    assert (try parse(repeated)).is_err()
+}
+
+test "ACP agent excludes a selected file and requires compiler scratch and hosted route" {
+    let args = without_flag(solve_args(), "--prompt")
+    args[0] = "acp"
+    args.push("--agent")
+    args.push("--allow-model-switch")
+    let options = parse(args)?
+    assert options.mode == .Acp && options.agent && options.allow_model_switch
+    assert options.file.is_empty()
+    for flag in ["--compiler", "--scratch", "--provider", "--key-fd"] { assert (try parse(without_flag(args, flag))).is_err() }
+    let selected_file = args.clone()
+    selected_file.push("--file")
+    selected_file.push("rules.blood")
+    assert (try parse(selected_file)).is_err()
+    let old_acp = ["acp", "--root", "/work/demo", "--file", "rules.blood", "--model", "model", "--compiler", "/tools/blood"]
+    assert (try parse(old_acp)).is_err()
+}
+
+priv fn approval_digest() -> str { "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+
+test "apply and recover accept only their exact approval inputs" {
+    let apply: Vec<str> = ["apply", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--approval", approval_digest()]
+    let recover: Vec<str> = ["recover", "--root", "/work/demo", "--approval", approval_digest()]
+    assert parse(apply)?.mode == .Apply
+    assert parse(recover)?.mode == .Recover
+    assert parse(recover)?.compiler.is_empty() && parse(recover)?.scratch.is_empty()
+    for args in [apply.clone(), recover.clone()] {
+        for flag in ["--root", "--approval"] { assert (try parse(without_flag(args, flag))).is_err() }
+        for flag in ["--provider", "--key-fd", "--connection", "--bind", "--connections", "--model", "--prompt", "--tests", "--output", "--catalog", "--port", "--thinking", "--max-output-tokens", "--review", "--pick", "--agent"] {
+            let changed = args.clone()
+            changed.push(flag.clone())
+            changed.push("3")
+            assert (try parse(changed)).is_err()
+        }
+    }
+    for flag in ["--compiler", "--scratch"] { assert (try parse(without_flag(apply, flag))).is_err() }
+    for value in ["", "abc", "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"] {
+        let changed = recover.clone()
+        changed[4] = value.clone()
+        assert (try parse(changed)).is_err()
+    }
+    assert (try parse(["recover", "--root", "/work/demo", "--approval", approval_digest(), "--compiler", "/tools/blood"])).is_err()
+}
+
+test "project commands reject aliased or relative physical paths" {
+    for path in ["relative", "/work/../other", "/work//other", "/work/", "/work/./other", "/work\\other", "/work/~other", "/work\nother"] {
+        for flag in ["--root", "--compiler", "--scratch"] {
+            let args = solve_args()
+            for index in 0..args.len() { if args[index] == flag { args[index + 1] = path.clone() } }
+            assert (try parse(args)).is_err()
+        }
+    }
+    let text = help("catalog")
+    for expected in ["dyot solve", "dyot apply", "dyot recover", "acp --agent", "project paths", "cost money", "trusted compiler", "No project file is saved without exact approval"] { assert text.contains(expected) }
+}

@@ -72,12 +72,14 @@ pub struct Change { path: str, before: str, after: str }
 
 pub struct Review { changes: Vec<Change>, payload: str }
 
+pub struct SavedChange { record: str, notice: str = "" }
+
 pub service Approval {
-    fn apply(payload: str) -> str fails { PromptError }
+    fn apply(payload: str) -> SavedChange fails { PromptError }
 }
 
 layer NoApproval: Approval {
-    fn apply(payload: str) -> str fails { PromptError } {
+    fn apply(payload: str) -> SavedChange fails { PromptError } {
         fail PromptError { message: "This connection cannot apply a review." }
     }
 }
@@ -86,6 +88,8 @@ pub shareable service Confirmation {
     fn confirm(saved: str) -> str fails { PromptError }
 }
 
-layer PassthroughConfirmation: Confirmation {
-    fn confirm(saved: str) -> str { saved.clone() }
+layer NoConfirmation: Confirmation {
+    fn confirm(saved: str) -> str fails { PromptError } {
+        fail PromptError { message: "This connection cannot verify saved project changes." }
+    }
 }

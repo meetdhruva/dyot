@@ -1,13 +1,5 @@
 namespace acpstdio
 
-pub fn serve_agent(root: str, menu: Option<acp.ModelMenu>)
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval }
-    fails { std.sys.IoError, InvalidRoot, InvalidMenu }
-{
-    let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
-    provide { PassthroughConfirmation } { serve_adapter(root, mut adapter, true)? }
-}
-
 pub fn serve_project_agent(root: str, menu: Option<acp.ModelMenu>)
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation }
     fails { std.sys.IoError, InvalidRoot, InvalidMenu }
@@ -80,14 +72,6 @@ priv fn await_permission(mut adapter: acp.Adapter, session_id: str, usage: Optio
     }
 }
 
-priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval } fails { std.sys.IoError }
-{
-    provide { PassthroughConfirmation } {
-        approve_project_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
-    }
-}
-
 priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval, Confirmation } fails { std.sys.IoError }
 {
@@ -140,7 +124,7 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
             return false
         }
     }
-    if applied.is_empty() {
+    if applied.record.is_empty() {
         if adapter.fail_prompt(session_id, "The apply operation returned no outcome. Inspect saved files before retrying.") is .Some(json) { write_line(json)? }
         return false
     }

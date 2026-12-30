@@ -19,12 +19,14 @@ priv fn failed_confirmation(mut adapter: acp.Adapter, session_id: str, usage: Op
     if adapter.fail_prompt(session_id, summary) is .Some(json) { write_line(json)? }
 }
 
-priv fn confirm_saved(mut adapter: acp.Adapter, session_id: str, saved: str, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
+priv fn confirm_saved(mut adapter: acp.Adapter, session_id: str, saved: SavedChange, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Confirmation } fails { std.sys.IoError }
 {
-    write_line(acp.encode_text_update(session_id, "The reviewed files were saved. Verifying the saved files."))?
+    let update = "The reviewed files were saved. Verifying the saved files."
+    if !saved.notice.is_empty() { update.push(" "); update.push(saved.notice) }
+    write_line(acp.encode_text_update(session_id, update))?
     scope(max_concurrency = 1) {
-        let pending = Option.Some(fork { Confirmation.confirm(saved)? })
+        let pending = Option.Some(fork { Confirmation.confirm(saved.record)? })
         defer cancel_confirmation(move pending)
         loop {
             match poll_active(mut adapter, mut reader, mut poller, 0)? {

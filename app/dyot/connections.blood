@@ -59,6 +59,10 @@ priv fn pick_model(move options: dyotcli.Options) -> dyotcli.Options
 {
     let choices = model_choices(options.bindings)?
     if options.prompt.is_empty() { options.prompt = terminal.ask_task()? }
-    let pick = terminal.pick(choices, std.path.join(options.root, options.file), options.prompt)?
+    let pick = if options.mode == .Solve {
+        terminal.pick_project(choices, terminal.ProjectScope { root: options.root.clone(), compiler: options.compiler.clone(), scratch: options.scratch.clone() }, options.prompt)?
+    } else {
+        terminal.pick(choices, std.path.join(options.root, options.file), options.prompt)?
+    }
     apply_pick(move options, choices, pick)?
 }

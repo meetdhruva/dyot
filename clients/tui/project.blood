@@ -1,0 +1,46 @@
+namespace terminal
+
+pub fn approve_project(offer: runtime.ProjectOffer, compiler: str, scratch: str) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError, Refused }
+{
+    let .Some(plan) = offer.review else { fail Refused { message: "the project has no verified change to approve" } }
+    if offer.status != "ready_for_review" || plan.changes.is_empty() || offer.approval_sha256 != plan.digest() {
+        fail Refused { message: "the project review is incomplete or its approval digest differs" }
+    }
+    if std.json.encode(offer).len() + compiler.len() + scratch.len() > runtime.MAX_REVIEW_BYTES {
+        fail Refused { message: "the project review exceeds ${runtime.MAX_REVIEW_BYTES} bytes" }
+    }
+    print_line("Dyot  /  Review project changes")?
+    print_line("Project   ${safe_text(plan.root)}")?
+    print_line("Summary   ${safe_text(offer.summary)}")?
+    print_line("Model     ${safe_text(offer.model)}")?
+    print_line("Usage     ${offer.model_calls} model calls, ${offer.prompt_tokens} prompt tokens, ${offer.output_tokens} output tokens")?
+    if offer.route is .Some(route) {
+        print_line("Account   ${safe_text(route.connection)} (${safe_text(route.provider)})")?
+    }
+    print_line("Compiler  ${safe_text(compiler)}")?
+    print_line("Scratch   ${safe_text(scratch)}")?
+    print_line("Project SHA-256   ${safe_text(plan.project_sha256)}")?
+    print_line("Compiler SHA-256  ${safe_text(plan.compiler_sha256)}")?
+    print_line("Baseline SHA-256  ${safe_text(plan.evidence.baseline_sha256)}")?
+    print_line("Candidate SHA-256 ${safe_text(plan.evidence.candidate_sha256)}")?
+    print_line("\nVerification suites (${plan.evidence.suites.len()})")?
+    for suite in plan.evidence.suites { print_line("  ${safe_text(suite)}")? }
+    print_line("Reproduced failures (${plan.evidence.failed_before.len()})")?
+    for failed in plan.evidence.failed_before { print_line("  ${safe_text(failed)}")? }
+    print_line("Passing candidate tests (${plan.evidence.tests.len()})")?
+    for passed in plan.evidence.tests { print_line("  ${safe_text(passed)}")? }
+    print_line("\nComplete file contents follow as escaped bytes. Empty quotes mean an empty file.")?
+    for change in plan.changes {
+        print_line("\nFile ${safe_text(change.path)}")?
+        print_line("- \"${safe_text(change.before)}\"")?
+        print_line("+ \"${safe_text(change.after)}\"")?
+    }
+    print_line("\nApproval SHA-256 ${safe_text(offer.approval_sha256)}")?
+    print_line("Save only these exact changes after rechecking the project and compiler.")?
+    print_line("Testing runs the trusted compiler on project code without a process sandbox.")?
+    print_line("An interrupted save requires the retained review JSON and its approval SHA-256 for dyot recover.")?
+    print_line("Type yes to save. Every other response or EOF declines. Nothing is saved implicitly.")?
+    let line = read_line()?
+    line.ended && line.text == "yes"
+}

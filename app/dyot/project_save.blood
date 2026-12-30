@@ -1,0 +1,115 @@
+namespace dyot
+
+@derive(Copy)
+priv enum ApprovalSource { Imported, InProcess }
+
+@derive(std.Json)
+priv struct SaveResult {
+    status: str
+    approval_sha256: str
+    initial_project_sha256: str
+    saved_project_sha256: str
+    compiler_sha256: str
+    evidence: runtime.ProjectProof
+    changed_files: Vec<str>
+    recovery: str
+}
+
+@derive(std.Json)
+priv struct RecoveryResult {
+    status: str
+    project_sha256: str
+    recovery: str
+}
+
+priv fn confirm_saved(paths: ProjectPaths, plan: SaveResult)
+    needs { std.os.Libc, std.sys.Process }
+    fails { runtime.Rejected }
+{
+    let saved = capture_inputs(paths)?
+    if saved.files.manifest().digest() != plan.evidence.candidate_sha256 || saved.compiler_sha256 != plan.compiler_sha256 {
+        fail runtime.Rejected { message: "saved project or compiler differs from the verified candidate" }
+    }
+    let rerun = provide { ProjectTrials(saved) } {
+        runtime.Trials.run(plan.evidence.suites, [])?
+    }
+    if !rerun.diagnostic.is_empty() || rerun.results.len() != plan.evidence.tests.len() {
+        fail runtime.Rejected { message: "could not repeat the approved suite on saved bytes" }
+    }
+    for index in 0..rerun.results.len() {
+        if !rerun.results[index].passed || rerun.results[index].name != plan.evidence.tests[index] {
+            fail runtime.Rejected { message: "saved tests failed or differed from the approved run" }
+        }
+    }
+    confirm_inputs(saved)?
+}
+
+priv fn confirm_imported(input: CapturedProject, plan: runtime.RepairPlan)
+    needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+{
+    let result = provide { ProjectTrials(input) } {
+        runtime.judge_project(input.files.manifest(), plan.tests, plan.changes)?
+    }
+    if result.verdict != "ready_for_review" || result.evidence != std.json.encode(plan.evidence) {
+        fail runtime.Rejected { message: "the independent check could not reproduce the reviewed evidence" }
+    }
+}
+
+priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource)
+    -> SaveResult needs { std.os.Libc, std.sys.Process }
+    fails { runtime.Rejected }
+{
+    let plan = runtime.read_approved(record, approval)?
+    let input = capture_inputs(paths)?
+    plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
+    if source is .Imported { confirm_imported(input, plan)? }
+    let changed_files: Vec<str> = []
+    for change in plan.changes { changed_files.push(change.path.clone()) }
+    check_cancellation()?
+    confirm_inputs(input)?
+    let recovery = input.files.apply_reviewed_with_record(paths.root, paths.scratch, plan.changes, record) catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "could not confirm the save. Check the project and its recovery marker before retrying" }
+    }
+    SaveResult {
+        status: "saved_unverified"
+        approval_sha256: approval.clone()
+        initial_project_sha256: plan.project_sha256.clone()
+        saved_project_sha256: plan.evidence.candidate_sha256.clone()
+        compiler_sha256: plan.compiler_sha256.clone()
+        evidence: plan.evidence.clone()
+        changed_files: move changed_files
+        recovery
+    }
+}
+
+priv fn verify_saved(paths: ProjectPaths, move saved: SaveResult) -> SaveResult
+    needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+{
+    confirm_saved(paths, saved) catch {
+        runtime.Rejected { message } => fail runtime.Rejected {
+            message: "Files were saved but verification is incomplete. $message. Review retained copies in ${saved.recovery} before taking further action."
+        }
+    }
+    saved.status = "verified"
+    move saved
+}
+
+priv fn save_approved(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource)
+    -> SaveResult needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+{
+    verify_saved(paths, move write_reviewed(paths, record, approval, source)?)?
+}
+
+priv fn recover_interrupted(root: str, record: str, approval: str) -> RecoveryResult
+    needs { std.os.Libc } fails { runtime.Rejected }
+{
+    let plan = runtime.read_approved(record, approval)?
+    if plan.root != root { fail runtime.Rejected { message: "the recovery record belongs to another root" } }
+    let _ = runtime.test_extensions(plan.changes)?
+    let recovery = localfiles.recover_reviewed(root, plan.changes, plan.project_sha256) catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "check the pending recovery marker and retained copies before retrying" }
+    }
+    RecoveryResult { status: "restored", project_sha256: plan.project_sha256.clone(), recovery }
+}

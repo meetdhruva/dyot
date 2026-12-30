@@ -40,6 +40,15 @@ priv fn select_turn(initial: hosted.Selection, choice: acp.ModelChoice) -> hoste
     selection
 }
 
+priv fn editor_session(session: inferencehttp.Session, picked: acp.ModelChoice) -> inferencehttp.Session fails { acpstdio.PromptError } {
+    let selection = select_turn(session.selection(), picked) catch {
+        hosted.InvalidSelection { message } => fail acpstdio.PromptError { message }
+    }
+    session.for_turn(selection) catch {
+        inferencehttp.CredentialError { message } => fail acpstdio.PromptError { message }
+    }
+}
+
 layer ConfiguredEditor(root: str, file: str, session: inferencehttp.Session): acpstdio.Prompt
     needs { runtime.Source, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 {
@@ -49,13 +58,8 @@ layer ConfiguredEditor(root: str, file: str, session: inferencehttp.Session): ac
 
     fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
         let .Some(picked) = choice else { fail acpstdio.PromptError { message: "A model selection is required for this session." } }
-        let selection = select_turn(session.selection(), picked) catch {
-            hosted.InvalidSelection { message } => fail acpstdio.PromptError { message }
-        }
-        let turn = session.for_turn(selection) catch {
-            inferencehttp.CredentialError { message } => fail acpstdio.PromptError { message }
-        }
-        provide { HostedModel(turn) } {
+        let turn = editor_session(session, picked)?
+        provide { HostedModel(turn, .SingleFile) } {
             answer_editor(root, file, blocks, expected)?
         }
     }

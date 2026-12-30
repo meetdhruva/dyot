@@ -1,14 +1,26 @@
 namespace acpstdio
 
+layer PassthroughConfirmation: Confirmation {
+    fn confirm(saved: str) -> str { saved.clone() }
+}
+
+priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval } fails { std.sys.IoError }
+{
+    provide { PassthroughConfirmation } {
+        approve_project_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
+    }
+}
+
 layer ApplyReviewed: Approval {
-    fn apply(payload: str) -> str {
+    fn apply(payload: str) -> SavedChange {
         assert payload == "opaque-private-payload"
-        "Applied two reviewed saved-file changes."
+        SavedChange { record: "Applied two reviewed saved-file changes." }
     }
 }
 
 layer NeverApply: Approval {
-    fn apply(payload: str) -> str { assert false; "Unexpected apply" }
+    fn apply(payload: str) -> SavedChange { assert false; SavedChange { record: "" } }
 }
 
 priv fn review_answer() -> Answer {
@@ -168,7 +180,7 @@ test "agent investigation does not select a file even with editor read capabilit
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}"#)
         std.sys.Stdio.Capture.feed_text("\n")
         std.sys.Stdio.Capture.feed_text(prompt_record())
-        serve_agent("/tmp/project", .None)?
+        provide { PassthroughConfirmation } { serve_project_agent("/tmp/project", .None)? }
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("Investigation completed without selecting a file.")
         assert output.contains("end_turn")
@@ -191,7 +203,7 @@ test "empty investigation outcomes are errors" {
 }
 
 layer EmptyApply: Approval {
-    fn apply(payload: str) -> str { "" }
+    fn apply(payload: str) -> SavedChange { SavedChange { record: "" } }
 }
 
 test "empty apply outcome is an error without claiming no changes" {

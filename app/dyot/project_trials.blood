@@ -1,0 +1,117 @@
+namespace dyot
+
+priv struct ProjectPaths {
+    root: str
+    scratch: str
+    compiler: str
+}
+
+priv struct CapturedProject {
+    paths: ProjectPaths
+    files: localfiles.ProjectFiles
+    compiler_sha256: str
+}
+
+priv fn capture_inputs(paths: ProjectPaths) -> CapturedProject
+    needs { std.os.Libc } fails { runtime.Rejected }
+{
+    try {
+        localfiles.require_idle_project(paths.root)?
+        let files = localfiles.capture_declared(paths.root)?
+        let _ = runtime.project_suites(files.manifest())?
+        CapturedProject {
+            paths: paths.clone()
+            files: move files
+            compiler_sha256: localfiles.compiler_sha256(paths.compiler)?
+        }
+    } catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "cannot capture the declared project or compiler" },
+        _ => ?
+    }
+}
+
+priv fn confirm_inputs(input: CapturedProject) needs { std.os.Libc } fails { runtime.Rejected } {
+    try {
+        localfiles.require_idle_project(input.paths.root)?
+        input.files.confirm_current(input.paths.root)?
+        if localfiles.compiler_sha256(input.paths.compiler)? != input.compiler_sha256 {
+            fail runtime.Rejected { message: "the compiler changed during the task" }
+        }
+    } catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "cannot confirm current project and compiler bytes" },
+        _ => ?
+    }
+}
+
+priv fn check_cancellation() fails { runtime.Rejected } {
+    if std.tasks.scope_cancelled() { fail runtime.Rejected { message: "task cancelled" } }
+}
+
+priv fn suite_diagnostic(suite: str, error: bloodchecks.CheckError) -> str {
+    let reason = match error {
+        .InvalidReport => "Check that the source and tests compile with Blood ${identity.BLOOD_VERSION}.",
+        .NoTests => "Add distinct named tests.",
+        .SpawnFailed => "Cannot launch the compiler.",
+        .TimedOut => "The suite exceeded its time limit.",
+        .OutputLimit => "The report exceeded its byte limit.",
+        .IncompleteRun => "Every test must run to completion without cache reuse.",
+        .SuiteMismatch => "The reported suite differs from the selected path.",
+        .InvalidInput | .UnexpectedStatus => "Check the suite path and compiler status."
+    }
+    "Cannot verify $suite. $reason"
+}
+
+priv fn run_suites(input: CapturedProject, suites: Vec<str>, directory: str, changes: Vec<domain.Change>)
+    -> runtime.ProjectRun needs { std.os.Libc, std.sys.Process }
+    fails { localfiles.Refused, std.os.Errno, runtime.Rejected }
+{
+    let results = Vec.new<domain.TestResult>()
+    let notes = ""
+    for suite in suites {
+        check_cancellation()?
+        let observed = bloodchecks.observe_trial(input.paths.compiler, directory, suite) catch {
+            std.sys.IoError { .. } => fail runtime.Rejected { message: "cannot run the Blood VM" },
+            error => return runtime.ProjectRun { results: [], diagnostic: suite_diagnostic(suite, error) }
+        }
+        input.files.confirm_trial(directory, changes)?
+        if observed.results.is_empty() {
+            return runtime.ProjectRun { results: [], diagnostic: "$suite. ${observed.diagnostic}" }
+        }
+        if !observed.diagnostic.is_empty() && notes.len() < 1024 { notes.push(" $suite. ${observed.diagnostic}.") }
+        for result in observed.results {
+            if result.name.trim().is_empty() || result.name.len() > 1024 || result.name.contains("\n") || result.name.contains("\r") {
+                fail runtime.Rejected { message: "expected bounded, single-line test names" }
+            }
+            results.push(domain.TestResult { name: "$suite > ${result.name}", passed: result.passed })
+        }
+    }
+    results.sort_by(|left, right| std.text.cmp(left.name, right.name))
+    runtime.ProjectRun { results: move results, notes: move notes }
+}
+
+layer ProjectTrials(input: CapturedProject): runtime.Trials needs { std.os.Libc, std.sys.Process } {
+    fn run(suites: Vec<str>, changes: Vec<domain.Change>) -> runtime.ProjectRun fails { runtime.Rejected } {
+        try {
+            check_cancellation()?
+            confirm_inputs(input)?
+            let directory = input.files.stage_trial(input.paths.scratch, changes)?
+            let trial = run_suites(input, suites, directory, changes)?
+            input.files.confirm_trial(directory, changes)?
+            confirm_inputs(input)?
+            check_cancellation()?
+            move trial
+        } catch {
+            localfiles.Refused { message } => fail runtime.Rejected { message },
+            std.os.Errno { .. } => fail runtime.Rejected { message: "cannot stage or confirm the private trial" },
+            _ => ?
+        }
+    }
+}
+
+layer ProjectChecks(project: identity.ProjectInputs): runtime.Checks needs { runtime.Trials } {
+    fn check(tests: str, changes: Vec<domain.Change>) -> runtime.CheckResult fails { runtime.Rejected } {
+        runtime.judge_project(project, tests, changes)?
+    }
+}
