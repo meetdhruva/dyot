@@ -1,0 +1,111 @@
+namespace runtime
+
+priv fn original_inputs() -> identity.ProjectInputs {
+    inspection_fixture(
+        ["helpers/clock_tests.blood", "rules.blood", "rules_tests.blood"],
+        ["test \"epoch\" { assert true }\n", "value <= 1", "test \"early\" { assert true }\n"]
+    )
+}
+
+priv fn proposed_inputs() -> Vec<domain.Change> {
+    let suite = "test \"early\" { assert true }\n"
+    [
+        domain.Change { path: "rules.blood", before: "value <= 1", after: "value < 1" },
+        domain.Change { path: "rules_tests.blood", before: suite.clone(), after: "${suite}test \"today\" { assert false }\n" }
+    ]
+}
+
+layer ProjectScenarios(variant: str): Trials {
+    fn run(suites: Vec<str>, changes: Vec<domain.Change>) -> ProjectRun fails { Rejected } {
+        if variant == "host refusal" { fail Rejected { message: "snapshot changed" } }
+        let candidate = changes.len() == 2
+        let extended = !changes.is_empty()
+        if extended { assert changes[changes.len() - 1].path == "rules_tests.blood" }
+        if candidate && variant == "syntax" {
+            return ProjectRun { results: [], diagnostic: "Compiler reported unbound_name" }
+        }
+        let results: Vec<domain.TestResult> = []
+        if suites.contains("helpers/clock_tests.blood") {
+            results.push(domain.TestResult { name: "helpers/clock_tests.blood > epoch", passed: !(candidate && variant == "dependency") })
+        }
+        let early = domain.TestResult { name: "rules_tests.blood > early", passed: extended || variant != "disturbed" }
+        results.push(early.clone())
+        if variant == "duplicate" { results.push(early.clone()) }
+        if extended && !(candidate && variant == "missing") {
+            let name = if candidate && variant == "different" { "tomorrow" } else { "today" }
+            results.push(domain.TestResult { name: "rules_tests.blood > $name", passed: variant == "green" || (candidate && variant != "still failing") })
+        }
+        ProjectRun { results: move results }
+    }
+}
+
+priv fn project_outcome(variant: str) -> CheckResult fails { Rejected } {
+    provide { ProjectScenarios(variant) } { judge_project(original_inputs(), "rules_tests.blood", proposed_inputs())? }
+}
+
+test "project trial compares the same regression addition to both sources across all suites" {
+    let verdict = project_outcome("correct")?
+    assert verdict.verdict == "ready_for_review"
+    let proof = std.json.decode<ProjectProof>(verdict.evidence)?
+    assert proof.tests.len() == 3
+    assert proof.suites.len() == 2
+    assert proof.failed_before.len() == 1
+    assert proof.failed_before[0] == "rules_tests.blood > today"
+    let project = original_inputs()
+    let changes = proposed_inputs()
+    assert proof.candidate_sha256 == changed_manifest(project, changes)?.digest()
+    assert proof.baseline_sha256 == changed_manifest(project, test_extensions(changes)?)?.digest()
+    assert proof.baseline_sha256 != project.digest()
+    assert proof.candidate_sha256 != proof.baseline_sha256
+}
+
+test "project trial distinguishes remaining and newly introduced failures across packages" {
+    let dependency = project_outcome("dependency")?
+    let remaining = project_outcome("still failing")?
+    assert dependency.verdict == "failed"
+    assert dependency.summary.contains("helpers/clock_tests.blood > epoch")
+    assert dependency.evidence.is_empty()
+    assert remaining.verdict == "failed"
+    assert remaining.summary.contains("rules_tests.blood > today")
+    assert remaining.evidence.is_empty()
+}
+
+test "project trial with insufficient evidence cannot approve a save" {
+    for variant in ["green", "duplicate", "different", "missing", "disturbed", "syntax"] {
+        let verdict = project_outcome(variant)?
+        assert verdict.verdict == "blocked"
+        assert verdict.evidence.is_empty()
+    }
+    assert project_outcome("syntax")?.summary.contains("unbound_name")
+    assert (try project_outcome("host refusal")).is_err()
+}
+
+test "project trial refuses modifications to existing tests and undeclared or stale sources" {
+    let changes = proposed_inputs()
+    changes[1].after = "test \"replaced\" { assert true }"
+    assert (try test_extensions(changes)).is_err()
+    changes[1].after = "${changes[1].before}pub fn bypass() {}"
+    assert (try test_extensions(changes)).is_err()
+    changes[1].path = "workspace.blood"
+    assert (try test_extensions(changes)).is_err()
+    changes[1].path = "RULES.blood"
+    assert (try test_extensions(changes)).is_err()
+    changes[1].path = "missing.blood"
+    assert (try changed_manifest(original_inputs(), changes)).is_err()
+    changes[1].path = "rules_tests.blood"
+    changes[0].before = "stale"
+    assert (try changed_manifest(original_inputs(), changes)).is_err()
+}
+
+test "selected suite must reproduce the issue even if another suite fails" {
+    provide { ProjectScenarios("correct") } {
+        for path in ["helpers/clock_tests.blood", "unknown_tests.blood"] {
+            let result = judge_project(original_inputs(), path, proposed_inputs())?
+            assert result.verdict == "blocked"
+            assert result.evidence.is_empty()
+        }
+        let tests_only = judge_project(original_inputs(), "rules_tests.blood", test_extensions(proposed_inputs())?)?
+        assert tests_only.verdict == "failed"
+        assert tests_only.evidence.is_empty()
+    }
+}

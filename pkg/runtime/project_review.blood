@@ -1,0 +1,183 @@
+namespace runtime
+
+pub const MAX_REVIEW_BYTES: u64 = 2097152
+pub const MAX_PROJECT_SUITES: u64 = 16
+
+@derive(std.Json, Eq)
+pub struct ProjectProof {
+    baseline_sha256: str
+    candidate_sha256: str
+    suites: Vec<str>
+    tests: Vec<str>
+    failed_before: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct RepairPlan {
+    root: str
+    project_sha256: str
+    compiler_sha256: str
+    tests: str
+    changes: Vec<domain.Change>
+    evidence: ProjectProof
+}
+
+@derive(std.Json)
+pub struct ProjectOffer {
+    status: str
+    summary: str
+    model: str
+    model_calls: u64
+    prompt_tokens: u64
+    output_tokens: u64
+    route: Option<Attribution>
+    review: Option<RepairPlan>
+    approval_sha256: str
+}
+
+pub fn RepairPlan.digest(plan: RepairPlan) -> str {
+    identity.sha256("dyot.approval.v1\n${std.json.encode(plan)}")
+}
+
+priv fn only_test_blocks(suffix: str) -> bool {
+    let at = 0u64
+    let count = 0u64
+    while at < suffix.len() {
+        if std.text.is_ascii_space(suffix.byte(at)) { at += 1; continue }
+        if !suffix[at..suffix.len()].starts_with("test \"") { return false }
+        at += 6
+        let depth = 0u64
+        let quoted = true
+        let closed = false
+        while at < suffix.len() {
+            let byte = suffix.byte(at)
+            at += 1
+            if quoted {
+                if byte == 92 { at += 1; continue }
+                if byte == 34 { quoted = false }
+                if byte == 36 || byte == 10 || byte == 13 { return false }
+            } else if depth == 0 {
+                if byte == 123 { depth = 1 }
+                else if !std.text.is_ascii_space(byte) { return false }
+            } else if byte == 34 { quoted = true }
+            else if byte == 123 { depth += 1 }
+            else if byte == 125 {
+                depth -= 1
+                if depth == 0 { closed = true; break }
+            } else if byte == 47 && at < suffix.len() && (suffix.byte(at) == 47 || suffix.byte(at) == 42) {
+                return false
+            }
+        }
+        if !closed { return false }
+        count += 1
+    }
+    count > 0
+}
+
+pub fn test_extensions(changes: Vec<domain.Change>) -> Vec<domain.Change> fails { Rejected } {
+    let extensions: Vec<domain.Change> = []
+    let paths: Set<str> = Set.new()
+    if changes.len() > MAX_AGENT_CALLS { reject("too many files in one review")? }
+    for change in changes {
+        if !paths.insert(std.text.ascii_lower_str(change.path)) { reject("duplicate review path")? }
+        validate_text(change.before, MAX_SOURCE_BYTES)?
+        validate_text(change.after, MAX_SOURCE_BYTES)?
+        if change.before == change.after || change.after.trim().is_empty() { reject("every change must leave a modified, nonempty file")? }
+        if domain.is_source_path(change.path, true) {
+            if !change.after.starts_with(change.before) { reject("preserve the complete original suite")? }
+            let suffix = change.after[change.before.len()..change.after.len()]
+            if !only_test_blocks(suffix) { reject("append only named regression tests with plain strings and no comments or declarations outside the tests")? }
+            extensions.push(change.clone())
+        } else if !domain.is_source_path(change.path, false) {
+            reject("only declared source files and regression suites can change")?
+        }
+    }
+    move extensions
+}
+
+pub fn project_suites(project: identity.ProjectInputs) -> Vec<str> fails { Rejected } {
+    let suites: Vec<str> = []
+    for file in project.files {
+        if domain.is_source_path(file.path, true) { suites.push(file.path.clone()) }
+    }
+    if suites.is_empty() { reject("the declared project has no regression suites")? }
+    if suites.len() > MAX_PROJECT_SUITES { reject("the project exceeds the $MAX_PROJECT_SUITES suite check limit")? }
+    move suites
+}
+
+pub fn RepairPlan.validate(plan: RepairPlan, root: str, project: identity.ProjectInputs, compiler_sha256: str)
+    fails { Rejected }
+{
+    if root != plan.root || project.digest() != plan.project_sha256 { reject("the project or its root changed since review")? }
+    if compiler_sha256 != plan.compiler_sha256 { reject("the compiler changed since review")? }
+    if !identity.is_sha256(compiler_sha256) { reject("invalid compiler identity")? }
+    let extensions = test_extensions(plan.changes)?
+    if extensions.len() == plan.changes.len() { reject("a repair requires a source change")? }
+    if changed_manifest(project, extensions)?.digest() != plan.evidence.baseline_sha256 ||
+       changed_manifest(project, plan.changes)?.digest() != plan.evidence.candidate_sha256 {
+        reject("the measured project inputs differ from the reviewed evidence")?
+    }
+    let suites = project_suites(project)?
+    if !suites.contains(plan.tests) || plan.evidence.suites != suites { reject("reviewed suites differ from the project")? }
+    if plan.evidence.failed_before.is_empty() || plan.evidence.tests.is_empty() { reject("review requires a reproduced failure")? }
+}
+
+pub fn project_offer(root: str, project: identity.ProjectInputs, compiler_sha256: str, result: AgentResult)
+    -> ProjectOffer fails { Rejected }
+{
+    let offer = ProjectOffer {
+        status: result.status.clone()
+        summary: result.summary.clone()
+        model: result.model.clone()
+        model_calls: result.model_calls
+        prompt_tokens: result.prompt_tokens
+        output_tokens: result.output_tokens
+        route: result.route.clone()
+        review: .None
+        approval_sha256: ""
+    }
+    if result.status == "ready_for_review" {
+        let proof = std.json.decode<ProjectProof>(result.evidence) catch {
+            std.json.Bad { .. } => fail Rejected { message: "host verification evidence is incomplete" }
+        }
+        let plan = RepairPlan {
+            root: root.clone()
+            project_sha256: project.digest()
+            compiler_sha256: compiler_sha256.clone()
+            tests: result.tests.clone()
+            changes: result.changes.clone()
+            evidence: move proof
+        }
+        plan.validate(root, project, compiler_sha256)?
+        offer.approval_sha256 = plan.digest()
+        offer.review = .Some(move plan)
+    }
+    if std.json.encode(offer).len() + 1 > MAX_REVIEW_BYTES { reject("review exceeds its byte limit")? }
+    move offer
+}
+
+pub fn read_approved(text: str, approval: str) -> RepairPlan fails { Rejected } {
+    if !identity.is_sha256(approval) { reject("provide the SHA-256 of the reviewed change")? }
+    if text.len() > MAX_REVIEW_BYTES { reject("review exceeds its byte limit")? }
+    let invalid = Rejected { message: "expected a complete Dyot project review" }
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 7, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail invalid
+    }
+    let root = doc.root()
+    check_unique_fields(root)?
+    let .Some(plan) = root.get("review") else { fail invalid }
+    let .Some(changes) = plan.get("changes") else { fail invalid }
+    let .Some(proof) = plan.get("evidence") else { fail invalid }
+    if root.len() != 9 || plan.len() != 6 || proof.len() != 5 || changes.len() > MAX_AGENT_CALLS { fail invalid }
+    for index in 0..changes.len() {
+        let .Some(change) = changes.at(index) else { fail invalid }
+        if change.len() != 3 { fail invalid }
+        check_unique_fields(change)?
+    }
+    let offer = doc.decode<ProjectOffer>() catch { std.json.Bad { .. } => fail invalid }
+    let .Some(review) = offer.review else { fail invalid }
+    if offer.status != "ready_for_review" || offer.approval_sha256 != approval || review.digest() != approval {
+        reject("the review does not match the approved change")?
+    }
+    review.clone()
+}

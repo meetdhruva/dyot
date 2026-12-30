@@ -1,0 +1,95 @@
+namespace runtime
+
+priv fn sample_offer() -> ProjectOffer fails { Rejected } {
+    let checked = project_outcome("correct")?
+    let result = AgentResult {
+        status: checked.verdict.clone()
+        summary: checked.summary.clone()
+        changes: proposed_inputs()
+        tests: "rules_tests.blood"
+        evidence: checked.evidence.clone()
+        model: "test"
+        model_calls: 4
+        prompt_tokens: 48
+        output_tokens: 22
+    }
+    project_offer("/work", original_inputs(), identity.sha256("compiler"), result)?
+}
+
+test "approval binds exact changes selected root compiler and both measured projects" {
+    let offer = sample_offer()?
+    let input = std.json.encode(offer)
+    let plan = read_approved(input, offer.approval_sha256)?
+    let project = original_inputs()
+    let compiler = identity.sha256("compiler")
+    plan.validate("/work", project, compiler)?
+    assert plan.digest() == offer.approval_sha256
+    assert (try plan.validate("/other", project, compiler)).is_err()
+    assert (try plan.validate("/work", project, identity.sha256("updated"))).is_err()
+    let original = plan.evidence.baseline_sha256.clone()
+    plan.evidence.baseline_sha256 = plan.project_sha256.clone()
+    assert (try plan.validate("/work", project, compiler)).is_err()
+    plan.evidence.baseline_sha256 = original
+    plan.changes[0].after = "value < 2"
+    assert plan.digest() != offer.approval_sha256
+    assert (try plan.validate("/work", project, compiler)).is_err()
+}
+
+test "approval refuses changed bodies duplicate keys new fields and unreviewed records" {
+    let offer = sample_offer()?
+    let input = std.json.encode(offer)
+    assert (try read_approved(input, identity.sha256("wrong"))).is_err()
+    assert (try read_approved(input, "")).is_err()
+    for invalid in [
+        input.replace("value < 1", "value < 2"),
+        input.replace("\"status\":", "\"status\":\"blocked\",\"status\":"),
+        input.replace("\"after\":", "\"after\":\"other\",\"after\":"),
+        input.replace("\"changes\":", "\"unseen\":1,\"changes\":"),
+        input.replace("\"tests\":", "\"tests\":[],\"tests\":"),
+        input.replace("\"ready_for_review\"", "\"blocked\""),
+        input.replace("\"project_sha256\":", "\"ignored\":"),
+        input.replace("/work", "/other"),
+        "[]", "{}"
+    ] {
+        assert invalid != input
+        assert (try read_approved(invalid, offer.approval_sha256)).is_err()
+    }
+}
+
+test "an explanation carries neither a review nor an approval digest" {
+    let result = AgentResult {
+        status: "explanation"
+        summary: "The boundary is correct."
+        changes: []
+        tests: ""
+        evidence: ""
+        model: "test"
+        model_calls: 1
+        prompt_tokens: 50
+        output_tokens: 10
+    }
+    let offer = project_offer("/work", original_inputs(), identity.sha256("compiler"), result)?
+    assert offer.review.is_none()
+    assert offer.approval_sha256.is_empty()
+    assert (try read_approved(std.json.encode(offer), identity.sha256("wrong"))).is_err()
+    result.status = "ready_for_review"
+    assert (try project_offer("/work", original_inputs(), identity.sha256("compiler"), result)).is_err()
+}
+
+test "a review requires at least one real regression suite within the run limit" {
+    let empty = inspection_fixture(["rule.blood"], ["rule"])
+    assert (try project_suites(empty)).is_err()
+    let project = original_inputs()
+    for index in 0..MAX_PROJECT_SUITES {
+        project.files.push(identity.FileDigest { path: "other${index}_tests.blood", sha256: identity.sha256("test") })
+    }
+    assert (try project_suites(project)).is_err()
+}
+
+test "regression additions only introduce complete test blocks" {
+    let valid = "test \"braces }\" { if true { assert \"{\" != \"}\" } }\n"
+    assert only_test_blocks("$valid$valid")
+    for invalid in ["", "test \"unclosed\" {", "pub fn unrelated() {}", "${valid}pub const OTHER: u64 = 1", "${valid}test \"open\" {"] {
+        assert !only_test_blocks(invalid)
+    }
+}
