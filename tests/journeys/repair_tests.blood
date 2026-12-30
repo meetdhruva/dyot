@@ -257,3 +257,75 @@ test "wrong output readback never confirms a change" {
         assert rejection_message(proposal, true)?.contains("unconfirmed")
     }
 }
+
+priv fn reviewed_boundary_proposal() -> runtime.Proposal {
+    runtime.Proposal {
+        status: "proposed"
+        file: "rules.blood"
+        baseline: ORIGINAL
+        summary: "Keep today's items current"
+        find: "due <= today"
+        replacement: "due < today"
+        model: "local"
+        prompt_tokens: 50
+        output_tokens: 12
+    }
+}
+
+layer NeverRead: runtime.Source {
+    fn read(file: str) -> str { assert false; "" }
+}
+
+layer ChangedVerificationSource(mode: u64): runtime.Source {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn read(file: str) -> str fails { runtime.Rejected } {
+        let index = calls.fetch_add(1, .Relaxed)
+        if mode == 0 && index == 3 { return CORRECTED }
+        if mode == 1 && index == 2 { return "$SUITE\n" }
+        if mode == 2 && index == 3 { fail runtime.Rejected { message: "source unavailable after verification" } }
+        if file == "rules.blood" { ORIGINAL } else { SUITE }
+    }
+}
+
+layer FailedVerification: runtime.Verifier {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial fails { runtime.Rejected } {
+        fail runtime.Rejected { message: "compiler unavailable" }
+    }
+}
+
+layer LostOutputResponse: runtime.Output {
+    fn create(file: str, source: str) -> str fails { runtime.Rejected } {
+        assert file == "fixed.blood" && source == CORRECTED
+        fail runtime.Rejected { message: "write response lost" }
+    }
+}
+
+test "declining verification performs no reads trials or output" {
+    provide { NeverRead, NeverTest, NeverCreate } {
+        assert rejection_message(reviewed_boundary_proposal(), false)? == "verification declined"
+    }
+}
+
+test "a verification failure cannot reach the output boundary" {
+    provide { Fixed, FailedVerification, NeverCreate } {
+        assert rejection_message(reviewed_boundary_proposal(), true)? == "compiler unavailable"
+    }
+}
+
+test "changed inputs and missing final reads cannot dispatch verified output" {
+    for mode in 0..3 {
+        provide { ChangedVerificationSource(mode), Matched, NeverCreate } {
+            let message = rejection_message(reviewed_boundary_proposal(), true)?
+            if mode == 0 { assert message == "source changed during verification" }
+            if mode == 1 { assert message == "regression suite changed during verification" }
+            if mode == 2 { assert message == "source unavailable after verification" }
+        }
+    }
+}
+
+test "a lost write response is unresolved rather than a verified repair" {
+    provide { Fixed, Matched, LostOutputResponse } {
+        assert rejection_message(reviewed_boundary_proposal(), true)? == "output creation unconfirmed. Inspect the target before retrying"
+    }
+}

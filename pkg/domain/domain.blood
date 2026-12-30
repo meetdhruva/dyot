@@ -57,33 +57,12 @@ pub struct ProposedChange {
     replacement: str
 }
 
-pub struct ValidatedChange { priv proposal: ProposedChange }
-
-pub linear struct AuthorizedChange { priv proposal: ProposedChange }
-
-pub linear struct PossibleDispatch { priv proposal: ProposedChange }
+pub linear struct PossibleDispatch { priv owner: Attempt, priv proposal: ProposedChange, priv disposition: Disposition }
 
 @derive(Copy, Eq, Show)
-pub enum Rejection { StaleRevision, StaleBaseline, Stopped, Refused, EmptyTarget }
-
-pub fn validate_change(move proposal: ProposedChange, current_revision: Revision, current_baseline: str) -> Result<ValidatedChange, Rejection> {
-    if proposal.target.is_empty() { return .Err(.EmptyTarget) }
-    if proposal.revision != current_revision { return .Err(.StaleRevision) }
-    if proposal.baseline != current_baseline { return .Err(.StaleBaseline) }
-    .Ok(ValidatedChange { proposal: move proposal })
-}
-
-pub fn authorize_change(move change: ValidatedChange, approved: bool) -> Result<AuthorizedChange, Rejection> {
-    if !approved { return .Err(.Refused) }
-    .Ok(AuthorizedChange { proposal: move change.proposal })
-}
-
-pub fn prepare_dispatch(move change: AuthorizedChange, live_revision: Revision, live_baseline: str, stopped: bool) -> Result<PossibleDispatch, Rejection> {
-    let AuthorizedChange { proposal } = move change
-    if stopped { return .Err(.Stopped) }
-    if proposal.revision != live_revision { return .Err(.StaleRevision) }
-    if proposal.baseline != live_baseline { return .Err(.StaleBaseline) }
-    .Ok(PossibleDispatch { proposal: move proposal })
+pub enum Rejection {
+    StaleRevision, StaleBaseline, Stopped, Refused, EmptyTarget,
+    DecisionRequired, DecisionResolved, RevisionExhausted
 }
 
 pub fn PossibleDispatch.target(change: PossibleDispatch) -> view str { change.proposal.target }
@@ -96,8 +75,3 @@ pub enum Confirmation { Applied, Lost }
 
 @derive(Copy, Eq, Show)
 pub enum Disposition { Confirmed, Unresolved }
-
-pub fn finish_dispatch(move change: PossibleDispatch, confirmation: Confirmation) -> Disposition {
-    let PossibleDispatch { proposal } = move change
-    match confirmation { .Applied => .Confirmed, .Lost => .Unresolved }
-}

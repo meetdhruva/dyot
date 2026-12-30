@@ -1,0 +1,12 @@
+namespace runtime
+
+priv fn create_verified(move attempt: domain.Attempt, baseline: str) -> domain.AttemptState needs { Output } fails { Rejected } {
+    let .Ok(dispatch) = attempt.dispatch(baseline) else {
+        fail Rejected { message: "source changed during verification" }
+    }
+    let confirmed = try {
+        Output.create(dispatch.target().to_owned(), dispatch.replacement().to_owned())? == dispatch.replacement()
+    } catch { Rejected { .. } => false }
+    let _ = dispatch.observe(if confirmed { .Applied } else { .Lost })
+    dispatch.finish()
+}
