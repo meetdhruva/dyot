@@ -62,6 +62,8 @@ pub struct State {
     scroll: u32 = 0,
     activity_scroll: u32 = 0,
     follow_activity: bool = true,
+    activity_columns: u16 = 80,
+    activity_width_method: ui.tokens.WidthMethod = .Unicode,
     review: Option<Review> = .None,
     resume_id: str = "",
     resume_preview: str = "",
@@ -72,7 +74,12 @@ pub struct State {
 pub fn State.new() -> State { State { composer: tui.TextInputState.multiline(), filter: tui.TextInputState.single_line() } }
 
 priv fn add_activity(mut state: State, text: str) {
-    if state.activity.len() >= 256 { let _ = state.activity.try_remove(0) }
+    if state.activity.len() >= 256 {
+        if state.activity.try_remove(0) is .Some(removed) && !state.follow_activity {
+            let rows = activity_line_rows(removed, state.activity_columns, state.activity_width_method)
+            state.activity_scroll = if state.activity_scroll > rows { state.activity_scroll - rows } else { 0 }
+        }
+    }
     state.activity.push(text.clone())
 }
 

@@ -34,13 +34,28 @@ priv fn backend_selection(initial: hosted.Selection, route: str) -> hosted.Selec
     fail InteractiveFailure { message: "Select a displayed model and effort on the bound connection." }
 }
 
+priv fn backend_phase(state: runtime.SessionState) -> str {
+    let outcome = state.status.clone()
+    if state.pending.is_empty() { return if state.stopped { "$outcome | stopped" } else { outcome } }
+    let pending = "pending ${state.pending}"
+    if state.stopped { "$pending | stopped | $outcome" } else { "$pending | $outcome" }
+}
+
 priv fn backend_session_choice(state: runtime.SessionState) -> interactive.Choice {
     let heading = dyotcli.plain(state.task)
     let end = std.num.min(heading.len(), 100)
     while !std.text.is_char_boundary(heading, end) { end -= 1 }
     let title = if end == heading.len() { heading.clone() } else { "${heading[0..end]}…" }
-    let phase = if state.pending.is_empty() { state.status.clone() } else { "pending ${state.pending}" }
-    interactive.Choice { id: state.objective_id.clone(), label: "$title | $phase | r${state.revision} | ${state.objective_id}" }
+    let phase = backend_phase(state)
+    interactive.Choice { id: state.objective_id.clone(), label: "$phase | $title | r${state.revision} | ${state.objective_id}" }
+}
+
+priv fn backend_preview(state: runtime.SessionState, project_state: str, writer_present: bool, description: str) -> str {
+    let inputs = if project_state == "changed" { "stale (changed)" } else { project_state.clone() }
+    let writer = if writer_present { "active | inspect only" } else { "available" }
+    let action = if state.pending.is_empty() { "no pending action" } else { "pending ${state.pending}" }
+    let stopped = if state.stopped { "Stopped | " } else { "" }
+    "State: ${state.status}\n$stopped$action\nInputs: $inputs\nWriter: $writer\nSelecting starts no work.\n\n$description"
 }
 
 priv fn backend_rows(store: sessionstore.Store) -> Vec<interactive.Choice>
@@ -51,15 +66,19 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Interac
     rows
 }
 
-priv fn backend_snapshot(store: sessionstore.Store, state: runtime.SessionState, route: str, review: bool) -> InteractiveSnapshot
+priv fn backend_snapshot(store: sessionstore.Store, state: runtime.SessionState, route: str, review: bool, inspect: bool = false) -> InteractiveSnapshot
 needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { InteractiveFailure } {
     let view = session_view(store, state, "show", false) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+    let description = dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)
     let snapshot = InteractiveSnapshot {
         context: backend_context(state, route), task_text: state.task.clone()
-        messages: [.Sessions(backend_rows(store)?), .Activity(dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)),
+        messages: [.Sessions(backend_rows(store)?), .Activity(description.clone()),
             .Usage(dyotcli.describe_usage(state)),
             .Status { text: view.next_action.clone(), busy: false }]
         accept_next: state.pending.is_empty() && !view.writer_present && (state.status == "verified" || state.status == "explanation" || state.status == "already_correct")
+    }
+    if inspect {
+        snapshot.messages.push(.ResumePreview { id: state.session_id.clone(), text: backend_preview(state, view.project_state, view.writer_present, description) })
     }
     if review && state.status == "ready_for_review" && !state.stopped && state.pending.is_empty() && !view.writer_present && view.project_state == "baseline" && !state.read_only {
         snapshot.review_id = state.approval_sha256.clone()
@@ -155,13 +174,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             else { return InteractiveSnapshot { context: context.clone(), messages: [.Sessions(backend_rows(store)?)] } }
         }
         let state = sessionstore.show(store, objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-        let snapshot = backend_snapshot(store, state, context.route_id, false)?
-        let preview = "Selecting this session makes no model call and saves nothing.\n\n"
-        for message in snapshot.messages {
-            if message is .Activity(text) { preview.push(text) }
-        }
-        snapshot.messages.push(.ResumePreview { id: state.session_id.clone(), text: move preview })
-        snapshot
+        backend_snapshot(store, state, context.route_id, false, true)?
     }
 
     fn reconcile(request: InteractiveRequest) -> InteractiveSnapshot fails { InteractiveFailure } {

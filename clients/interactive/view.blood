@@ -1,20 +1,27 @@
 namespace interactive
 
+priv fn activity_line_rows(text: str, columns: u16, method: ui.tokens.WidthMethod) -> u32 {
+    let rows = 0u32
+    let at = 0u64
+    while at <= text.len() {
+        let _ = ui.tokens.next_wrapped_line_with(text, std.num.max(columns.to_u64(), 1), mut at, method)
+        rows += 1
+    }
+    rows
+}
+
 priv fn activity_height(state: State, columns: u16, method: ui.tokens.WidthMethod) -> u32 {
     let rows = 0u32
     for text in state.activity {
-        let at = 0u64
-        while at <= text.len() {
-            let _ = ui.tokens.next_wrapped_line_with(text, std.num.max(columns.to_u64(), 1), mut at, method)
-            rows += 1
-        }
+        rows += activity_line_rows(text, columns, method)
     }
     rows
 }
 
 pub fn draw(mut state: State, mut view: tui.View<Message>) {
+    state.activity_columns = view.cols
+    state.activity_width_method = view.width_method
     let compact = view.rows < 12 || view.cols < 48
-    let short = view.rows < 10
     let show_usage = view.rows >= 10
     let fault_rows = if state.fault.is_empty() { 0u32 } else if compact { 1u32 } else { 2u32 }
     let footer_rows = if view.rows < 10 { 1u32 } else { 2u32 }
@@ -69,7 +76,9 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
                 }
             }
         } else {
-            let title = if state.panel == .Diff { "Review   Ctrl+Y approve once | n decline" } else { "Resume preview   Ctrl+Y select this task" }
+            let title = if state.panel == .Diff {
+                if compact { "Review | Ctrl+Y approve | n deny" } else { "Review   Ctrl+Y approve once | n decline" }
+            } else if compact { "Inspect | Ctrl+Y select" } else { "Resume preview   Ctrl+Y select this task" }
             v.text(title, height: .fixed(1), bold: true)
             v.scroll("review", width: .Fill, height: .Fill, offset_y: state.scroll, focusable: false) { v =>
                 if state.panel == .Diff {
@@ -81,8 +90,8 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
             }
         }
         let help = if state.panel == .Sessions {
-            if compact { "Esc back | Ctrl+Q quit" } else { "Enter inspect | PgUp newer | PgDn older | Ctrl+S refresh | Esc back | Ctrl+Q quit" }
-        } else if compact && !short { "Ctrl+C stop | Ctrl+Q quit | Ctrl+S sessions" } else if compact { "Ctrl+Q quit | Ctrl+S sessions" } else { "Ctrl+S sessions | Ctrl+R routes | Ctrl+D diff | Esc back | Ctrl+C stop | Ctrl+Q quit" }
+            if compact { "Esc back | Ctrl+C stop | Ctrl+Q" } else { "Enter inspect | PgUp/PgDn page | Ctrl+S refresh | Esc back | Ctrl+C stop | Ctrl+Q quit" }
+        } else if compact && state.panel != .Compose { "Esc back | Ctrl+C stop | Ctrl+Q" } else if compact { "Ctrl+C stop | Ctrl+Q | Ctrl+S" } else { "Ctrl+S sessions | Ctrl+R routes | Ctrl+D diff | Esc back | Ctrl+C stop | Ctrl+Q quit" }
         v.text(help, height: .fixed(footer_rows.to_u16()), wrap: true)
     }
 }

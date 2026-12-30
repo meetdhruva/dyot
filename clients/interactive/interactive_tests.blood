@@ -177,3 +177,72 @@ test "external shutdown keeps its exit status without approving a proposal" {
     assert state.composer.text() == "unsent draft"
     assert state.review is .Some(_)
 }
+
+test "capped activity keeps a scrolled event anchored through wrapped eviction" {
+    let state = State.new()
+    let removed = "A long Unicode observation 中中中中中中中中中中 with a second wrapped line and a final marker"
+    let _ = update(mut state, .Activity(removed.clone()))
+    for index in 1..256u64 { let _ = update(mut state, .Activity("event-$index-END")) }
+    let app = tui.TestApp.new_mono<Message>(32u16, 8u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    state.follow_activity = false
+    let rows = activity_line_rows(removed, 32u16, state.activity_width_method)
+    state.activity_scroll = rows + 10
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("event-11-END")
+    let _ = update(mut state, .Activity("incoming progress"))
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert state.activity_scroll == 10
+    assert app.contains("event-11-END")
+    let _ = key(mut state, 'e', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = update(mut state, .Activity("newest tail marker"))
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert state.follow_activity && app.contains("newest tail marker")
+}
+
+test "evicting the viewed activity clamps to the earliest retained event" {
+    let state = State.new()
+    for index in 0..256u64 { let _ = update(mut state, .Activity("event-$index-END")) }
+    state.follow_activity = false
+    state.activity_scroll = 0
+    let _ = update(mut state, .Activity("incoming progress"))
+    let app = tui.TestApp.new_mono<Message>(80u16, 24u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert state.activity_scroll == 0 && !state.follow_activity
+    assert app.contains("event-1-END") && !app.contains("event-0-END")
+}
+
+test "narrow session inspection keeps blocked state and interrupt visible" {
+    for columns in [32u16, 80u16] {
+        let state = State.new()
+        let _ = paste(mut state, "unsent 中 correction")
+        let _ = update(mut state, .ResumePreview { id: "preview", text: "State: saved_unverified\nStopped | pending save\nInputs: stale (changed)\nWriter: active | inspect only\nSelecting starts no work.\n\nRepair a very long Unicode task 中中中中中中中中中中中中中中中中中中" })
+        let app = tui.TestApp.new_mono<Message>(columns, if columns == 32 { 8u16 } else { 24u16 })
+        let _ = app.draw() { v => draw(mut state, mut v) }
+        assert app.contains("saved_unverified")
+        assert app.contains("Stopped | pending save")
+        assert app.contains("Inputs: stale")
+        assert app.contains("active | inspect only")
+        assert app.contains("Ctrl+C")
+        assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+        let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+        assert state.composer.text() == "unsent 中 correction"
+    }
+}
+
+
+test "long Unicode session rows keep pending and stopped state visible" {
+    for columns in [32u16, 80u16] {
+        let state = State.new()
+        let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+        let _ = update(mut state, .SessionPage(SessionPage { request: 1, rows: [Choice { id: "objective", label: "pending save | stopped | uncertain | Repair overdue invoices 中中中中中中中中中中中中中中中中中中中中中中 | r2 | objective" }, Choice { id: "saved", label: "saved_unverified | stopped | Long Unicode title 中中中中中中中" }, Choice { id: "verified", label: "verified | stopped | Long Unicode title 中中中中中中中" }, Choice { id: "baseline", label: "baseline_observed | stopped | Long Unicode title 中中中中中中中" }] }))
+        let app = tui.TestApp.new_mono<Message>(columns, if columns == 32 { 8u16 } else { 24u16 })
+        let _ = app.draw() { v => draw(mut state, mut v) }
+        assert app.contains("pending save | stopped")
+        assert app.contains("saved_unverified | stopped")
+        assert app.contains("verified | stopped")
+        assert app.contains("baseline_observed | stopped")
+        assert app.contains("Ctrl+C")
+        assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("objective"))
+    }
+}

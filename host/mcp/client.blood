@@ -114,9 +114,11 @@ pub fn inspect(installation: Installation) -> CatalogOutcome
         let pump = new_pump()?
         let result = try discover(mut child, mut client, mut pump, installation, std.sys.Clock.now(), MAX_DEADLINE_NS)
         cancel_pending(mut child, mut client, pump)
-        stop_child(mut child)
+        let shutdown = stop_child(mut child, mut pump)
         check_installation(installation)?
-        result?
+        let catalog = match move result { .Ok(value) => move value, .Err(failure) => fail shutdown_failure(failure, shutdown) }
+        if !shutdown.is_empty() { fail Failure { kind: .Transport, execution: .NotStarted, message: shutdown } }
+        move catalog
     }
     match move inspected { .Ok(catalog) => .Discovered { catalog }, .Err(failure) => .Blocked { failure } }
 }
@@ -135,8 +137,12 @@ pub fn invoke(installation: Installation, invocation: Invocation) -> Outcome
         let result = try invoke_connected(mut child, mut client, mut pump, installation, invocation, std.sys.Clock.now())
         dispatched = pump.tool_dispatched
         cancel_pending(mut child, mut client, pump)
-        stop_child(mut child)
-        result?
+        let shutdown = stop_child(mut child, mut pump)
+        let observation = match move result { .Ok(value) => move value, .Err(failure) => fail shutdown_failure(failure, shutdown) }
+        let (stderr, omitted_stderr_bytes) = shutdown_diagnostics(pump, shutdown)
+        observation.stderr = stderr
+        observation.omitted_stderr_bytes = omitted_stderr_bytes
+        move observation
     }
     match move invoked {
         .Ok(observation) => .Observed { observation },
