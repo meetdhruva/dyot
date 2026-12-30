@@ -1,5 +1,21 @@
 namespace dyotcli
 
+test "only an explicitly enabled ACP launch can switch models on its hosted account" {
+    let args: Vec<str> = ["acp", "--root", "/project", "--file", "rule.blood", "--bind", "work=openai:3", "--connection", "work"]
+    assert !parse(args)?.allow_model_switch
+    args.push("--allow-model-switch")
+    assert parse(args)?.allow_model_switch
+    args.push("--allow-model-switch")
+    assert (try parse(args)).is_err()
+    let local = ["acp", "--root", "/project", "--file", "rule.blood", "--model", "model", "--allow-model-switch"]
+    assert (try parse(local)).is_err()
+    let live = ["acp", "--root", "/project", "--file", "rule.blood", "--model", "model", "--provider", "openai", "--key-fd", "3", "--catalog", "live", "--allow-model-switch"]
+    assert (try parse(live)).is_err()
+    let run = run_args()
+    run.push("--allow-model-switch")
+    assert (try parse(run)).is_err()
+}
+
 priv fn run_args() -> Vec<str> { ["run", "--root", "/work/demo", "--file", "rules.blood", "--model", "qwen2.5-coder:7b", "--prompt", "Fix threshold"] }
 priv fn verify_args() -> Vec<str> { ["verify", "--root", "/work/demo", "--file", "rules.blood", "--tests", "rules_tests.blood", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--output", "reviewed.blood"] }
 

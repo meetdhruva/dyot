@@ -30,6 +30,7 @@ pub struct Adapter {
     reads_enabled: bool = false
     read_sequence: u64 = 0
     pending_read: Option<Id> = .None
+    menu: Option<ModelMenu> = .None
 }
 
 pub fn Adapter.new() -> Adapter { Adapter {} }
@@ -111,6 +112,7 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
         adapter.phase = .Opening
         return .NewSession { id: request_id, cwd }
     }
+    if method == "session/set_config_option" { return set_config_option(mut adapter, node, params, id) }
     if method == "session/prompt" {
         if adapter.phase != .Idle { return .Reply(encode_error(id, -32600, "Session must be idle before a prompt")) }
         if get_string(params, "sessionId") != .Some(adapter.session_id.clone()) { return .Reply(encode_error(id, -32602, "Unknown session")) }
@@ -144,7 +146,8 @@ pub fn Adapter.open_session(mut adapter: Adapter, session_id: str) -> Option<str
     adapter.pending_id = .None
     adapter.session_id = session_id.clone()
     adapter.phase = .Idle
-    .Some(encode_result(id, "{\"sessionId\":${std.json.encode(session_id)}}"))
+    let controls = match adapter.menu { .Some(menu) => ",\"configOptions\":${menu.encode_options()}", .None => "" }
+    .Some(encode_result(id, "{\"sessionId\":${std.json.encode(session_id)}$controls}"))
 }
 
 pub fn Adapter.reject_session(mut adapter: Adapter, message: str) -> Option<str> {

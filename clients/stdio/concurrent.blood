@@ -119,6 +119,7 @@ priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: Sele
 pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Block>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt } fails { std.sys.IoError }
 {
+    let choice = adapter.model_choice()
     let selected: Option<SelectedFile> = .None
     let expected: Option<str> = .None
     if adapter.reads_enabled {
@@ -138,7 +139,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
         }
     }
     scope(max_concurrency = 1) {
-        let pending = Option.Some(fork { Prompt.run(blocks, expected)? })
+        let pending = Option.Some(fork { Prompt.run(blocks, expected, choice)? })
         defer cancel_pending(move pending)
         loop {
             let is_finished = if pending is .Some(task) { task.is_finished() } else { false }
@@ -189,11 +190,25 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
 
 pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot } {
+    let adapter = acp.Adapter.new()
+    serve_adapter(root, mut adapter)?
+}
+
+@derive(Copy)
+pub struct InvalidMenu {}
+
+pub fn serve_configured(root: str, menu: Option<acp.ModelMenu>) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
+    fails { std.sys.IoError, InvalidRoot, InvalidMenu } {
+    let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
+    serve_adapter(root, mut adapter)?
+}
+
+priv fn serve_adapter(root: str, mut adapter: acp.Adapter) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
+    fails { std.sys.IoError, InvalidRoot } {
     if !root.starts_with("/") || root.contains("\u{0}") { fail InvalidRoot {} }
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    let adapter = acp.Adapter.new()
     let reader = Reader.new()
     loop {
         match reader.next(mut poller, .None)? {

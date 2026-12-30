@@ -30,7 +30,7 @@ test "a resource link can select only the preauthorized source" {
 
 test "an editor proposal remains one copyable JSON object inside the code block" {
     provide { EditorSource, EditorModel, Editor("/project", "example.blood") } {
-        let answer = acpstdio.Prompt.run([.Text("Update the value")], .None)?
+        let answer = acpstdio.Prompt.run([.Text("Update the value")], .None, .None)?
         let .Some(counts) = answer.usage else { assert false; return }
         assert counts.input_tokens == 10 && counts.output_tokens == 2
         let parts = answer.text.split("```")
@@ -88,8 +88,8 @@ test "an editor can only compare the approved file and inference rejects a stale
         let file = acpstdio.Prompt.select(blocks)?
         assert file.path == "/project/example.blood"
         assert file.saved == "pub const VALUE: u64 = 1"
-        assert (try acpstdio.Prompt.run(blocks, .Some("older contents"))).is_err()
-        assert acpstdio.Prompt.run(blocks, .Some(file.saved))?.text.contains("matched at both checks")
+        assert (try acpstdio.Prompt.run(blocks, .Some("older contents"), .None)).is_err()
+        assert acpstdio.Prompt.run(blocks, .Some(file.saved), .None)?.text.contains("matched at both checks")
         let link = acp.Block.ResourceLink { uri: "file:///project/other.blood", name: "other", source_json: "{}" }
         assert (try acpstdio.Prompt.select([.Text("fix"), link])).is_err()
     }

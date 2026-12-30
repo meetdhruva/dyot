@@ -15,6 +15,7 @@ pub struct Options {
     connections_path: str,
     bindings: Vec<inference.Binding>,
     pick: bool,
+    allow_model_switch: bool = false,
     live_catalog: bool,
     thinking: str,
     max_output_tokens: str,
@@ -64,6 +65,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
         "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--pick" => mode == .Edit,
+        "--allow-model-switch" => mode == .Acp,
         "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
         "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
@@ -98,8 +100,8 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         let flag = args[index]
         if !allows(options.mode, flag) { fail Invalid { message: "Unexpected flag. Use --help." } }
         if flag != "--bind" && seen.contains(flag) { fail Invalid { message: "Each flag may appear only once." } }
-        if flag == "--pick" {
-            options.pick = true
+        if flag == "--pick" || flag == "--allow-model-switch" {
+            if flag == "--pick" { options.pick = true } else { options.allow_model_switch = true }
             seen.push(flag.clone())
             index = index + 1
             continue
@@ -184,6 +186,9 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     if !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
     if options.mode is .Run | .Edit | .Acp {
         let hosted = named || seen.contains("--provider") || seen.contains("--key-fd")
+        if options.allow_model_switch && (!hosted || options.live_catalog) {
+            fail Invalid { message: "--allow-model-switch requires a hosted account and the bundled catalog." }
+        }
         if hosted {
             if seen.contains("--port") { fail Invalid { message: "--port applies only to local model selection." } }
             if !named && (!seen.contains("--provider") || !seen.contains("--key-fd")) { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }

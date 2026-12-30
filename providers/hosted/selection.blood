@@ -55,6 +55,7 @@ pub struct InvalidSelection { message: str }
 pub struct CatalogError { message: str }
 
 pub fn Selection.connection(selection: Selection) -> Connection { selection.connection.clone() }
+pub fn Selection.is_bundled(selection: Selection) -> bool { !selection.live_catalog }
 pub fn Selection.catalog_source(selection: Selection) -> str { if selection.live_catalog { "live" } else { "bundled" } }
 pub fn Selection.route(selection: Selection) -> Route { selection.connection.route }
 pub fn Selection.provider_id(selection: Selection) -> str { selection.route().provider_id() }

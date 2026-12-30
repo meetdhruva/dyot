@@ -130,6 +130,10 @@ priv fn run(move launch: dyotcli.Options) -> u8
             }
         }
         let session = start_session(plan, options)?
+        if options.allow_model_switch {
+            serve_model_options(options, session)?
+            return 0
+        }
         provide { HostedModel(session) } {
             request_proposal(options, prepared)?
         }

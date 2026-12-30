@@ -1,0 +1,111 @@
+namespace acp
+
+@derive(Eq, Show)
+pub struct ModelOption {
+    model: str
+    name: str
+    modes: Vec<str>
+    default_mode: str
+}
+
+@derive(Eq, Show)
+pub struct ModelChoice { model: str, thinking: str }
+
+@derive(Eq, Show)
+pub struct ModelMenu { options: Vec<ModelOption>, current: ModelChoice }
+
+priv fn safe_label(value: str) -> bool {
+    if value.is_empty() || value.len() > 4096 { return false }
+    for scalar in value.chars() {
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) || scalar == 1564 || scalar == 8206 || scalar == 8207 || (scalar >= 8232 && scalar <= 8238) || (scalar >= 8294 && scalar <= 8297) { return false }
+    }
+    true
+}
+
+pub fn ModelMenu.valid(menu: ModelMenu) -> bool {
+    if menu.options.is_empty() || menu.options.len() > 256 { return false }
+    let models: Vec<str> = []
+    let current_valid = false
+    for option in menu.options {
+        if !safe_label(option.model) || !safe_label(option.name) || models.contains(option.model) || option.modes.is_empty() || option.modes.len() > 32 { return false }
+        models.push(option.model.clone())
+        let modes: Vec<str> = []
+        for mode in option.modes {
+            if !safe_label(mode) || modes.contains(mode) { return false }
+            modes.push(mode.clone())
+        }
+        if !modes.contains(option.default_mode) { return false }
+        if option.model == menu.current.model { current_valid = modes.contains(menu.current.thinking) }
+    }
+    current_valid
+}
+
+pub fn Adapter.configured(menu: Option<ModelMenu>) -> Option<Adapter> {
+    if menu is .Some(options) {
+        if !options.valid() { return .None }
+    }
+    .Some(Adapter { menu: menu.clone() })
+}
+
+pub fn Adapter.model_choice(adapter: Adapter) -> Option<ModelChoice> {
+    match adapter.menu { .Some(menu) => .Some(menu.current.clone()), .None => .None }
+}
+
+pub fn ModelMenu.encode_options(menu: ModelMenu) -> str {
+    let models = ""
+    let modes = ""
+    for option in menu.options {
+        if !models.is_empty() { models.push(",") }
+        models.push("{\"value\":${std.json.encode(option.model)},\"name\":${std.json.encode(option.name)}}")
+        if option.model == menu.current.model {
+            for mode in option.modes {
+                if !modes.is_empty() { modes.push(",") }
+                modes.push("{\"value\":${std.json.encode(mode)},\"name\":${std.json.encode(mode)}}") }
+        }
+    }
+    "[{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":${std.json.encode(menu.current.model)},\"options\":[$models]},{\"id\":\"thought_level\",\"name\":\"Thinking\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":${std.json.encode(menu.current.thinking)},\"options\":[$modes]}]"
+}
+
+priv fn has_only_fields(node: std.json.DocNode, allowed: Vec<str>) -> bool {
+    if !unique_fields(node) { return false }
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if !allowed.contains(field.key_str()) { return false }
+    }
+    true
+}
+
+priv fn set_config_option(mut adapter: Adapter, node: std.json.DocNode, params: std.json.DocNode, id: Option<Id>) -> Event {
+    let .Some(menu) = adapter.menu.clone() else { return .Reply(encode_error(id, -32601, "Model switching is disabled")) }
+    if adapter.session_id.is_empty() { return .Reply(encode_error(id, -32600, "Open a session before changing configuration")) }
+    if !has_only_fields(node, ["jsonrpc", "id", "method", "params"]) || !has_only_fields(params, ["sessionId", "configId", "value", "_meta"]) { return .Reply(encode_error(id, -32602, "Invalid configuration fields")) }
+    if params.get("_meta") is .Some(meta) {
+        if !meta.is_object() && !meta.is_null() { return .Reply(encode_error(id, -32602, "Invalid configuration metadata")) }
+    }
+    if get_string(params, "sessionId") != .Some(adapter.session_id.clone()) { return .Reply(encode_error(id, -32602, "Unknown session")) }
+    let .Some(config) = get_string(params, "configId") else { return .Reply(encode_error(id, -32602, "Missing configId")) }
+    let .Some(value) = get_string(params, "value") else { return .Reply(encode_error(id, -32602, "Missing configuration value")) }
+    let choice = menu.current.clone()
+    if config == "model" {
+        let found = false
+        for option in menu.options {
+            if option.model == value {
+                found = true
+                if value != choice.model { choice = ModelChoice { model: value.clone(), thinking: option.default_mode.clone() } }
+            }
+        }
+        if !found { return .Reply(encode_error(id, -32602, "Unavailable model")) }
+    } else if config == "thought_level" {
+        let found = false
+        for option in menu.options {
+            if option.model == choice.model { found = option.modes.contains(value) }
+        }
+        if !found { return .Reply(encode_error(id, -32602, "Unavailable thinking mode")) }
+        choice.thinking = value.clone()
+    } else { return .Reply(encode_error(id, -32602, "Unknown configuration option")) }
+    let .Some(request_id) = id else { return .Ignore }
+    menu.current = choice
+    let response = encode_result(request_id, "{\"configOptions\":${menu.encode_options()}}")
+    adapter.menu = .Some(menu)
+    .Reply(response)
+}
