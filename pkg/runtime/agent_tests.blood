@@ -1,0 +1,431 @@
+namespace runtime
+
+priv fn agent_action(op: str) -> AgentAction {
+    AgentAction { op: op.clone(), path: "", text: "", before: "", after: "", tests: "", summary: "Investigate", start_line: 0, line_count: 0 }
+}
+
+priv fn agent_read(path: str) -> AgentAction {
+    let action = agent_action("read")
+    action.path = path.clone()
+    action.start_line = 1
+    action.line_count = 100
+    move action
+}
+
+priv fn agent_edit(path: str, before: str, after: str) -> AgentAction {
+    let action = agent_action("patch")
+    action.path = path.clone()
+    action.before = before.clone()
+    action.after = after.clone()
+    move action
+}
+
+priv fn agent_check() -> AgentAction {
+    let action = agent_action("check")
+    action.tests = "rules_tests.blood"
+    move action
+}
+
+priv fn agent_project() -> identity.ProjectInputs {
+    inspection_fixture(["package.blood", "rules.blood", "rules_tests.blood"], ["manifest", "pub fn allowed(v: u64) -> bool { v <= 1 }\n", "test \"zero\" { assert allowed(0) }\n"])
+}
+
+layer AgentFixtureSource: Source {
+    fn read(path: str) -> str fails { Rejected } {
+        match path {
+            "package.blood" => "manifest",
+            "rules.blood" => "pub fn allowed(v: u64) -> bool { v <= 1 }\n",
+            "rules_tests.blood" => "test \"zero\" { assert allowed(0) }\n",
+            _ => { fail Rejected { message: "missing fixture source" } }
+        }
+    }
+}
+
+layer AgentScript(actions: Vec<AgentAction>): Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        assert request.contains("Boundary issue")
+        assert !request.contains("PRIVATE_HOST_PROOF")
+        let count = calls.fetch_add(1, .Relaxed)
+        let index = if count < actions.len() { count } else { actions.len() - 1 }
+        Completion { model: "offline", content: std.json.encode(actions[index]), prompt_tokens: 31, output_tokens: 17 }
+    }
+}
+
+layer AgentProgress: AgentEvents {
+    fn before(action: str) {}
+}
+
+layer AgentFixtureChecks: Checks {
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult {
+        assert tests == "rules_tests.blood"
+        let fixed = false
+        for change in changes { if change.path == "rules.blood" && change.after.contains("v < 1") { fixed = true } }
+        CheckResult { verdict: if fixed { "ready_for_review" } else { "failed" }, summary: if fixed { "Boundary fails before and passes after" } else { "Boundary still fails" }, evidence: "PRIVATE_HOST_PROOF" }
+    }
+}
+
+priv fn agent_run(actions: Vec<AgentAction>) -> AgentResult fails { Rejected } {
+    provide { AgentFixtureSource, AgentScript(actions), AgentProgress, AgentFixtureChecks } {
+        investigate("Boundary issue", agent_project())?
+    }
+}
+
+test "agent exact schema rejects extra missing duplicate irrelevant and invalid fields" {
+    let valid = std.json.encode(agent_read("rules.blood"))
+    assert read_agent_action(valid)?.op == "read"
+    for invalid in [
+        valid.replace("\"op\":\"read\"", "\"op\":\"write\""),
+        valid.replace("\"path\":\"rules.blood\"", "\"path\":\"../rules.blood\""),
+        valid.replace("\"text\":\"\"", "\"text\":\"unused\""),
+        valid.replace("\"start_line\":1", "\"start_line\":0"),
+        valid.replace("\"line_count\":100", "\"line_count\":101"),
+        valid.replace("\"op\":", "\"op\":\"read\",\"op\":"),
+        valid.replace("\"op\":", "\"extra\":0,\"op\":"),
+        valid.replace("\"summary\":\"Investigate\"", "\"summary\":\"\""),
+        valid.replace("\"line_count\":100", "\"line_count\":1e2"),
+        valid.replace("\"summary\":\"Investigate\"", "\"summary\":\"\\uD800\"")
+    ] { assert (try read_agent_action(invalid)).is_err() }
+}
+
+test "agent goes from issue through independent inspection reproduction repair regression and host proof" {
+    let suite = "test \"zero\" { assert allowed(0) }\n"
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"), agent_check(),
+        agent_edit("rules.blood", "v <= 1", "v < 1"),
+        agent_edit("rules_tests.blood", suite, "${suite}test \"boundary\" { assert !allowed(1) }\n"),
+        agent_check(), agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+    assert result.changes.len() == 2
+    assert result.changes[0].before.contains("v <= 1")
+    assert result.changes[0].after.contains("v < 1")
+    assert result.changes[1].after.starts_with(suite)
+    assert result.evidence == "PRIVATE_HOST_PROOF"
+    assert result.tests == "rules_tests.blood"
+    assert result.model_calls == 7
+    assert result.prompt_tokens == 217
+    assert result.output_tokens == 119
+}
+
+test "agent failed check can be corrected and retried with fresh candidate" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v == 1"), agent_check(),
+        agent_edit("rules.blood", "v == 1", "v < 1"), agent_check(), agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+    assert result.changes.len() == 1
+    assert result.changes[0].after.contains("v < 1")
+}
+
+test "agent refuses unseen paths ambiguous patches and edits to original test assertions" {
+    let result = agent_run([
+        agent_edit("rules.blood", "v <= 1", "v < 1"),
+        agent_read("rules.blood"), agent_edit("rules.blood", "v", "x"),
+        agent_read("rules_tests.blood"), agent_edit("rules_tests.blood", "allowed(0)", "allowed(2)"),
+        agent_action("finish")
+    ])?
+    assert result.status == "explanation"
+    assert result.changes.is_empty()
+}
+
+test "agent stops repeated operation despite changing model summary" {
+    let repeated = agent_read("rules.blood")
+    repeated.summary = "Different summary"
+    let result = agent_run([agent_read("rules.blood"), repeated])?
+    assert result.status == "blocked"
+    assert result.summary.contains("Repeated action")
+    assert result.model_calls == 2
+}
+
+test "agent patch after proof invalidates ready status and opaque proof" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        agent_edit("rules.blood", "v < 1", "v == 1"), agent_action("finish")
+    ])?
+    assert result.status == "blocked"
+    assert result.evidence.is_empty()
+}
+
+layer AgentCancel: AgentEvents {
+    fn before(action: str) fails { Rejected } { fail Rejected { message: "cancelled before $action" } }
+}
+
+layer AgentNeverModel: Model {
+    fn complete(request: str) -> Completion { assert false; Completion { model: "none", content: "", prompt_tokens: 0, output_tokens: 0 } }
+}
+
+test "agent cancellation rejects before model dispatch" {
+    provide { AgentFixtureSource, AgentNeverModel, AgentCancel, AgentFixtureChecks } {
+        let outcome = try investigate("Boundary issue", agent_project())
+        assert outcome.is_err()
+    }
+}
+
+layer AgentGreenOriginal: Checks {
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult {
+        CheckResult { verdict: "ready_for_review", summary: "Original is all green", evidence: "PRIVATE_HOST_PROOF" }
+    }
+}
+
+test "agent never calls all green original a repair" {
+    provide { AgentFixtureSource, AgentScript([agent_read("rules_tests.blood"), agent_check(), agent_action("finish")]), AgentProgress, AgentGreenOriginal } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "explanation"
+        assert result.changes.is_empty()
+        assert result.evidence.is_empty()
+    }
+}
+
+layer AgentInvalid: Model {
+    fn complete(request: str) -> Completion { Completion { model: "offline", content: "not JSON", prompt_tokens: 1, output_tokens: 1 } }
+}
+
+test "agent stops repeated malformed action after bounded diagnostic recovery" {
+    provide { AgentFixtureSource, AgentInvalid, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.model_calls == 2
+        assert result.status == "blocked"
+        assert result.summary.starts_with("Repeated invalid action without progress.")
+        assert result.summary.contains("expected one JSON object")
+    }
+}
+
+layer AgentExcessUsage(tokens: u64): Model {
+    fn complete(request: str) -> Completion { Completion { model: "offline", content: std.json.encode(agent_read("rules.blood")), prompt_tokens: tokens, output_tokens: 1 } }
+}
+
+test "agent stops excessive reported usage before dispatching its action and rejects overflow" {
+    provide { AgentFixtureSource, AgentExcessUsage(MAX_AGENT_TOKENS), AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "blocked"
+        assert result.model_calls == 1
+        assert result.summary.contains("token limit exceeded")
+        assert result.changes.is_empty()
+    }
+    provide { AgentFixtureSource, AgentExcessUsage(18446744073709551615), AgentProgress, AgentFixtureChecks } {
+        assert (try investigate("Boundary issue", agent_project())).is_err()
+    }
+}
+
+layer AgentCancelRead: AgentEvents {
+    fn before(action: str) fails { Rejected } {
+        if action == "read" { fail Rejected { message: "cancelled before read" } }
+    }
+}
+
+test "agent cancellation also rejects a complete action before tool dispatch" {
+    provide { InspectionNeverRead, AgentScript([agent_read("rules.blood")]), AgentCancelRead, AgentFixtureChecks } {
+        assert (try investigate("Boundary issue", agent_project())).is_err()
+    }
+}
+
+layer AgentRejectedCheck: Checks {
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult fails { Rejected } {
+        fail Rejected { message: "PRIVATE_HOST_FAILURE" }
+    }
+}
+
+test "agent propagates host rejection without another model request" {
+    provide { AgentFixtureSource, AgentScript([agent_read("rules_tests.blood"), agent_check()]), AgentProgress, AgentRejectedCheck } {
+        let outcome = try investigate("Boundary issue", agent_project())
+        match outcome {
+            .Err(Rejected { message }) => assert message == "PRIVATE_HOST_FAILURE",
+            .Ok(_) => assert false
+        }
+    }
+}
+
+test "agent removes a reverted candidate instead of reporting an empty repair" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"),
+        agent_edit("rules.blood", "v < 1", "v <= 1"), agent_action("finish")
+    ])?
+    assert result.changes.is_empty()
+    assert result.status == "explanation"
+    assert result.evidence.is_empty()
+}
+
+test "agent can correct appended tests while retaining every original byte" {
+    let suite = "test \"zero\" { assert allowed(0) }\n"
+    let appended = "test \"boundary\" { assert allowed(1) }\n"
+    let result = agent_run([
+        agent_read("rules_tests.blood"), agent_edit("rules_tests.blood", suite, "$suite$appended"),
+        agent_edit("rules_tests.blood", appended, "test \"boundary\" { assert !allowed(1) }\n"), agent_action("finish")
+    ])?
+    assert result.changes.len() == 1
+    assert result.changes[0].before == suite
+    assert result.changes[0].after.starts_with(suite)
+    assert result.changes[0].after.contains("!allowed(1)")
+}
+
+test "agent parser refuses manifests tests aliases and unsupported source paths" {
+    for path in ["package.blood", "lib/package.blood", "PACKAGE.blood", "workspace.blood", "tests.blood", "x..blood", "package.lock", "rules.BLOOD"] {
+        assert (try read_agent_action(std.json.encode(agent_edit(path, "old", "new")))).is_err()
+    }
+    assert (try read_agent_action(std.json.encode(agent_edit("lib/rules.blood", "old", "new")))).is_ok()
+    assert (try read_agent_action(std.json.encode(agent_edit("lib/rules_tests.blood", "old", "new")))).is_ok()
+}
+
+layer AgentStaleSource: Source {
+    fn read(path: str) -> str { "source replaced since inspection" }
+}
+
+test "agent refuses source changes after a prior admitted read" {
+    let changes: Vec<domain.Change> = []
+    provide { AgentStaleSource } {
+        assert (try agent_patch(agent_edit("rules.blood", "source", "other"), agent_project(), ["rules.blood"], mut changes)).is_err()
+        assert changes.is_empty()
+    }
+}
+
+layer AgentReadyThenInvalid: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let index = calls.fetch_add(1, .Relaxed)
+        let action = match index {
+            0 => agent_read("rules.blood"),
+            1 => agent_read("rules_tests.blood"),
+            2 => agent_edit("rules.blood", "v <= 1", "v < 1"),
+            _ => agent_check()
+        }
+        Completion { model: "offline", content: if index < 4 { std.json.encode(action) } else { "not JSON" }, prompt_tokens: 1, output_tokens: 1 }
+    }
+}
+
+test "agent invalid completion clears an earlier ready proof" {
+    provide { AgentFixtureSource, AgentReadyThenInvalid, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "blocked"
+        assert result.evidence.is_empty()
+        assert result.model_calls == 6
+    }
+}
+
+test "agent enforces total model call limit across distinct searches" {
+    let actions: Vec<AgentAction> = []
+    for index in 0..MAX_AGENT_CALLS {
+        let action = agent_action("search")
+        action.text = "absent-$index"
+        actions.push(move action)
+    }
+    let result = agent_run(actions)?
+    assert result.status == "blocked"
+    assert result.model_calls == MAX_AGENT_CALLS
+    assert result.summary == "Model call limit reached"
+}
+
+test "agent rejects oversized initial context before the first model call" {
+    let component = ""
+    for _ in 0..200 { component.push("a") }
+    let files: Vec<identity.FileDigest> = []
+    for index in 0..128 {
+        files.push(identity.FileDigest { path: "$component/$component/$component/$component/$index.blood", sha256: identity.sha256("") })
+    }
+    files.push(identity.FileDigest { path: "package.blood", sha256: identity.sha256("manifest") })
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    let project = identity.ProjectInputs { layout: "package", files: move files }
+    provide { InspectionNeverRead, AgentNeverModel, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", project)?
+        assert result.model_calls == 0
+        assert result.status == "blocked"
+        assert result.summary.contains("Context byte limit")
+    }
+}
+
+test "agent preserves original assertions for every supported regression path case" {
+    let suite = "test \"zero\" { assert allowed(0) }\n"
+    let project = inspection_fixture(["RULES_TESTS.blood", "package.blood"], [suite.clone(), "manifest"])
+    let changes: Vec<domain.Change> = []
+    provide { InspectionSource(project, [suite, "manifest"]) } {
+        assert (try agent_patch(agent_edit("RULES_TESTS.blood", "allowed(0)", "allowed(2)"), project, ["RULES_TESTS.blood"], mut changes)).is_err()
+    }
+}
+
+test "agent can discard an appended regression without retaining a no op change" {
+    let suite = "test \"zero\" { assert allowed(0) }\n"
+    let appended = "test \"boundary\" { assert allowed(1) }\n"
+    let result = agent_run([
+        agent_read("rules_tests.blood"), agent_edit("rules_tests.blood", suite, "$suite$appended"),
+        agent_edit("rules_tests.blood", "$suite$appended", suite), agent_action("finish")
+    ])?
+    assert result.changes.is_empty()
+    assert result.status == "explanation"
+}
+
+test "agent appends a regression without copying the final line of the suite" {
+    let extension = "test \"boundary\" { assert !allowed(1) }"
+    let result = agent_run([
+        agent_read("rules_tests.blood"), agent_edit("rules_tests.blood", "", extension), agent_action("finish")
+    ])?
+    assert result.status == "blocked"
+    assert result.changes.len() == 1
+    assert result.changes[0].after == "${result.changes[0].before}$extension\n"
+    assert (try read_agent_action(std.json.encode(agent_edit("rules.blood", "", "add")))).is_err()
+    let invalid = agent_run([agent_read("rules_tests.blood"), agent_edit("rules_tests.blood", "", "pub fn helper() {}"), agent_action("finish")])?
+    assert invalid.changes.is_empty()
+}
+
+test "portable action schema leaves unsigned range checks to the runtime" {
+    assert !ACTION_SCHEMA.contains("\"minimum\"")
+    let read = std.json.encode(agent_read("rules.blood"))
+    assert (try read_agent_action(read.replace("\"start_line\":1", "\"start_line\":-1"))).is_err()
+}
+
+test "agent withholds another call before exhausting the remaining allowance" {
+    provide { AgentFixtureSource, AgentExcessUsage(MAX_AGENT_TOKENS - 100), AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "blocked"
+        assert result.model_calls == 1
+        assert result.summary.contains("Insufficient token allowance")
+    }
+}
+
+layer InterruptedProvider: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion fails { Rejected } {
+        if calls.fetch_add(1, .Relaxed) > 0 { fail Rejected { message: "No reply." } }
+        Completion { model: "offline", content: std.json.encode(agent_read("rules.blood")), prompt_tokens: 3, output_tokens: 7 }
+    }
+}
+
+test "agent preserves known usage and distinguishes the incomplete request on failure" {
+    provide { AgentFixtureSource, InterruptedProvider, AgentProgress, AgentFixtureChecks } {
+        let attempt = try investigate("Boundary issue", agent_project())
+        let .Err(error) = attempt else { assert false; return }
+        assert error.message.contains("3 input and 7 output")
+        assert error.message.contains("may be unknown")
+    }
+}
+
+test "agent can repeat a refused check after reading the required suite" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"),
+        agent_check(), agent_read("rules_tests.blood"), agent_check(), agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+    assert result.evidence == "PRIVATE_HOST_PROOF"
+}
+
+test "agent can repeat a refused patch after reading the required source" {
+    let result = agent_run([
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_read("rules.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_read("rules_tests.blood"),
+        agent_check(), agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+}
+
+test "a redundant check of another suite cannot discard whole-project evidence" {
+    let other = agent_check()
+    other.tests = "other_tests.blood"
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(), other, agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+    assert result.tests == "rules_tests.blood"
+    assert result.evidence == "PRIVATE_HOST_PROOF"
+}

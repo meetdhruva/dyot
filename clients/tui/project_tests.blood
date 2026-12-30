@@ -1,0 +1,53 @@
+namespace terminal
+
+priv fn project_example() -> runtime.ProjectOffer fails { std.json.Bad } {
+    let offer = std.json.decode<runtime.ProjectOffer>(r#"{"status":"ready_for_review","summary":"Fix threshold","model":"example","model_calls":4,"prompt_tokens":123,"output_tokens":45,"route":null,"review":{"root":"/work/demo","project_sha256":"project","compiler_sha256":"compiler","tests":"rules_tests.blood","changes":[{"path":"rules.blood","before":"a \t\r\n\u001b\u202e","after":"a\n"},{"path":"other.blood","before":"remove this\n","after":""}],"evidence":{"baseline_sha256":"baseline","candidate_sha256":"candidate","suites":["rules_tests.blood"],"tests":["fixed threshold"],"failed_before":["old threshold"]}},"approval_sha256":""}"#)?
+    let .Some(plan) = offer.review else { assert false; return offer }
+    offer.approval_sha256 = plan.digest()
+    move offer
+}
+
+test "project approval displays complete escaped changes usage and proof" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        let offer = project_example()?
+        assert approve_project(offer, "/tools/blood", "/work/scratch")?
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("4 model calls, 123 prompt tokens, 45 output tokens")
+        assert output.contains("rules_tests.blood") && output.contains("old threshold") && output.contains("fixed threshold")
+        assert output.contains("- \"a \\t\\r\\n\\x1B\\xE2\\x80\\xAE\"")
+        assert output.contains("+ \"a\\n\"")
+        assert output.contains("- \"remove this\\n\"\n+ \"\"")
+        assert output.contains(offer.approval_sha256)
+        assert output.contains("dyot recover") && output.contains("Nothing is saved implicitly")
+        assert !output.contains("\u{1b}") && !output.contains("\u{202e}")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "project approval requires an exact yes line and rejects EOF" {
+    for response in ["", "yes", "YES\n", " yes\n", "yes \n", "no\n", "\n"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(response)
+            assert !approve_project(project_example()?, "/tools/blood", "/work/scratch")?
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("yes\r\n")
+        assert approve_project(project_example()?, "/tools/blood", "/work/scratch")?
+    }
+}
+
+test "incomplete project review refuses before output or consuming approval" {
+    for missing in [true, false] {
+        let offer = project_example()?
+        if missing { offer.review = .None } else { offer.approval_sha256 = "wrong" }
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("yes\n")
+            let approved: Option<bool> = try approve_project(offer, "/tools/blood", "/work/scratch")
+            assert approved.is_none()
+            assert std.sys.Stdio.Capture.stdin_left() == 4
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}

@@ -9,7 +9,7 @@ priv fn prompt_text(blocks: Vec<acp.Block>, root: str, file: str) -> str fails {
                 instruction.push(text)
             },
             .ResourceLink { uri, .. } => {
-                if uri != "file://$root/$file" {
+                if file.is_empty() || uri != "file://$root/$file" {
                     fail acpstdio.PromptError { message: "resource must match the selected file" }
                 }
             }

@@ -1,0 +1,4 @@
+namespace domain
+
+@derive(Eq, std.Json)
+pub struct Change { path: str, before: str, after: str }

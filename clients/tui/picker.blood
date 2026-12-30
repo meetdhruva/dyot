@@ -58,7 +58,23 @@ priv fn show_destination(choice: Choice) needs { std.sys.Stdio } fails { std.sys
     print_line("Protocol:   ${safe_text(choice.protocol)}")?
 }
 
+pub struct ProjectScope { root: str, compiler: str, scratch: str }
+
+priv enum PickScope { SavedFile(str), Project(ProjectScope) }
+
 pub fn pick(choices: Vec<Choice>, file: str, task: str) -> Pick needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    pick_scope(choices, .SavedFile(file.clone()), task)?
+}
+
+pub fn pick_project(choices: Vec<Choice>, project: ProjectScope, task: str) -> Pick
+    needs { std.sys.Stdio } fails { std.sys.IoError, Refused }
+{
+    pick_scope(choices, .Project(project.clone()), task)?
+}
+
+priv fn pick_scope(choices: Vec<Choice>, scope: PickScope, task: str) -> Pick
+    needs { std.sys.Stdio } fails { std.sys.IoError, Refused }
+{
     if choices.is_empty() { fail Refused { message: "No model choices are available. Nothing sent." } }
     let keys = search_keys(choices)
     let rows = matching_rows(keys, "")
@@ -136,10 +152,24 @@ pub fn pick(choices: Vec<Choice>, file: str, task: str) -> Pick needs { std.sys.
         show_destination(choice)?
         let effort = if thinking.is_empty() { choice.default_mode.clone() } else { thinking.clone() }
         print_line("Effort:     ${safe_text(effort)}")?
-        print_line("Saved file: ${safe_text(file)}")?
+        match scope {
+            .SavedFile(file) => print_line("Saved file: ${safe_text(file)}")?,
+            .Project(project) => {
+                print_line("Project:    ${safe_text(project.root)}")?
+                print_line("Compiler:   ${safe_text(project.compiler)}")?
+                print_line("Scratch:    ${safe_text(project.scratch)}")?
+                print_line("The provider receives the task, declared project paths, requested source bytes and check summaries.")?
+                print_line("This authorizes up to ${runtime.MAX_AGENT_CALLS} model requests. Each request may cost money.")?
+                print_line("Verification uses the trusted compiler in private project copies under scratch.")?
+                print_line("Project code is not sandboxed. No source saves occur without later review and approval.")?
+            }
+        }
         print_line("Task:       ${safe_text(task)}")?
         loop {
-            print_line("Send this task and saved file to this destination?")?
+            match scope {
+                .SavedFile(_) => print_line("Send this task and saved file to this destination?")?,
+                .Project(_) => print_line("Send this task and project context to this destination and authorize verification?")?
+            }
             print_line("Type yes to send / b: back / q: cancel")?
             let answer = pick_line()?
             if answer == "yes" { return Pick { index, thinking } }

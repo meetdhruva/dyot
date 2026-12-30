@@ -1,7 +1,7 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect }
+pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Recover }
 
 pub struct Invalid { message: str }
 
@@ -16,6 +16,9 @@ pub struct Options {
     bindings: Vec<inference.Binding>,
     pick: bool,
     allow_model_switch: bool = false,
+    agent: bool = false,
+    review: bool = false,
+    approval: str = "",
     live_catalog: bool,
     thinking: str,
     max_output_tokens: str,
@@ -62,14 +65,17 @@ priv fn is_model(value: str) -> bool {
 
 priv fn allows(mode: Mode, flag: str) -> bool {
     match flag {
-        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect,
+        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Recover,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
-        "--pick" => mode == .Edit,
-        "--allow-model-switch" => mode == .Acp,
-        "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
-        "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
-        "--prompt" => mode is .Run | .Edit,
-        "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
+        "--pick" => mode is .Edit | .Solve,
+        "--allow-model-switch" | "--agent" => mode == .Acp,
+        "--review" => mode == .Solve,
+        "--approval" => mode is .Apply | .Recover,
+        "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models | .Solve,
+        "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp | .Solve,
+        "--prompt" => mode is .Run | .Edit | .Solve,
+        "--tests" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
+        "--compiler" | "--scratch" => mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply | .Acp,
         _ => false
     }
 }
@@ -87,6 +93,9 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "acp" => .Acp,
         "models" => .Models,
         "inspect" => .Inspect,
+        "solve" => .Solve,
+        "apply" => .Apply,
+        "recover" => .Recover,
         _ => { fail Invalid { message: "Unknown command. Use --help." } }
     }
     if options.mode is .Help | .Version {
@@ -100,8 +109,13 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         let flag = args[index]
         if !allows(options.mode, flag) { fail Invalid { message: "Unexpected flag. Use --help." } }
         if flag != "--bind" && seen.contains(flag) { fail Invalid { message: "Each flag may appear only once." } }
-        if flag == "--pick" || flag == "--allow-model-switch" {
-            if flag == "--pick" { options.pick = true } else { options.allow_model_switch = true }
+        if flag == "--pick" || flag == "--allow-model-switch" || flag == "--agent" || flag == "--review" {
+            match flag {
+                "--pick" => options.pick = true,
+                "--agent" => options.agent = true,
+                "--review" => options.review = true,
+                _ => options.allow_model_switch = true
+            }
             seen.push(flag.clone())
             index = index + 1
             continue
@@ -111,6 +125,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if value.is_empty() || has_controls(value) { fail Invalid { message: "Flag values must be nonempty and contain no control characters." } }
         match flag {
             "--root" => options.root = value.clone(),
+            "--approval" => options.approval = value.clone(),
             "--file" => options.file = value.clone(),
             "--model" => options.model = value.clone(),
             "--connections" => options.connections_path = value.clone(),
@@ -147,6 +162,11 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         seen.push(flag.clone())
         index = index + 2
     }
+    if options.mode == .Acp {
+        if options.agent && seen.contains("--file") { fail Invalid { message: "acp --agent excludes --file." } }
+        if !options.agent && (seen.contains("--compiler") || seen.contains("--scratch")) { fail Invalid { message: "ACP compiler and scratch paths require --agent." } }
+    }
+    if options.mode == .Solve && options.pick && !options.review { fail Invalid { message: "solve --pick requires --review." } }
     options.bindings = inference.parse_bindings(binding_values) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
     let reads_file = !options.connections_path.is_empty()
     let named = reads_file || !options.bindings.is_empty()
@@ -177,15 +197,31 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     }
     if !reads_file { options = select_options(move options)? }
     if options.mode == .Models { return move options }
-    for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
-        let required = allows(options.mode, flag) && !(flag == "--prompt" && options.mode == .Edit)
+    for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output", "--approval"] {
+        let required = match flag {
+            "--root" => true,
+            "--file" => options.mode is .Run | .Edit | .Verify | .CheckReceipt || (options.mode == .Acp && !options.agent),
+            "--prompt" => options.mode == .Run || (options.mode == .Solve && !options.review),
+            "--tests" | "--output" => options.mode is .Verify | .CheckReceipt | .Edit,
+            "--compiler" | "--scratch" => options.mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply || options.agent,
+            "--approval" => options.mode is .Apply | .Recover,
+            _ => false
+        }
         if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }
     }
     if !is_absolute(options.root) { fail Invalid { message: "--root must be an absolute physical directory without aliases or control characters." } }
     if options.mode == .Inspect { return move options }
-    if !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
-    if options.mode is .Run | .Edit | .Acp {
+    if options.mode is .Solve | .Apply || options.agent {
+        if !is_absolute(options.compiler) || options.compiler == "/" || !is_absolute(options.scratch) { fail Invalid { message: "--compiler and --scratch must be absolute physical paths without aliases or control characters." } }
+    }
+    if options.mode is .Apply | .Recover {
+        if !is_approval(options.approval) { fail Invalid { message: "--approval must be a 64-character lowercase SHA-256 digest." } }
+        return move options
+    }
+    if options.mode != .Solve && !options.agent && !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
+    if options.mode is .Run | .Edit | .Acp | .Solve {
         let hosted = named || seen.contains("--provider") || seen.contains("--key-fd")
+        if (options.mode == .Solve || options.agent) && !hosted { fail Invalid { message: "Project solving requires an explicit hosted account." } }
         if options.allow_model_switch && (!hosted || options.live_catalog) {
             fail Invalid { message: "--allow-model-switch requires a hosted account and the bundled catalog." }
         }
@@ -250,4 +286,12 @@ pub fn with_connections(move options: Options, text: str) -> Options fails { Inv
     options.bindings = move entries
     options.connections_path = ""
     select_options(move options)?
+}
+
+priv fn is_approval(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(byte) && (byte < 97 || byte > 102) { return false }
+    }
+    true
 }

@@ -2,6 +2,6 @@ Package {
     name: "localfiles"
     ffi: Ffi {}
     caps: [.Fs]
-    test_caps: []
+    test_caps: [.Env]
     deps: [Dep { name: "domain", caps: [] }, Dep { name: "identity", caps: [] }]
 }

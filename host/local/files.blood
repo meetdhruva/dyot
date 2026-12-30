@@ -1,6 +1,6 @@
 namespace localfiles
 
-priv const MAX_LOCAL_TEXT_BYTES: u64 = 1048576
+priv const MAX_LOCAL_TEXT_BYTES: u64 = 2097152
 
 @derive(std.Show)
 pub struct Refused {
@@ -148,9 +148,15 @@ priv fn fresh_directory(private_parent: str) -> str
 {
     let parent = open_root(private_parent)?
     defer std.os.DirFd.close_quiet(move parent)
+    let stat = parent.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    let .Some(owner) = std.os.current_euid() else { fail Refused { message: "scratch ownership is unavailable" } }
+    if std.sys.stat_uid(stat) != owner || (std.sys.stat_mode(stat).to_u32() & 63) != 0 {
+        refuse("choose a private scratch directory owned by the current user")?
+    }
+    let modified = std.sys.stat_mtime(stat)
     let pid = std.os.current_pid()
     let leaf = for index in 0..64 {
-        let name = ".candidate-${pid}-${index}"
+        let name = ".candidate-${pid}-${modified.sec}-${modified.nsec}-${index}"
         let fresh = try {
             parent.mkdir_at_bytes(std.bytes.of_str(name), 448)?
             true
@@ -159,5 +165,6 @@ priv fn fresh_directory(private_parent: str) -> str
         }
         if fresh { break name }
     } else { fail Refused { message: "no fresh candidate directory available" } }
+    parent.sync()?
     std.path.join(private_parent, leaf)
 }

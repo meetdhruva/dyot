@@ -33,7 +33,7 @@ fn cancel_pending(move pending: Option<std.tasks.Task<Answer, PromptError>>) nee
     match move pending { .Some(task) => std.tasks.Task.cancel(move task), .None => () }
 }
 
-priv enum Activity { Waiting, Cancel { eof: bool }, Closed, EditorRead(Option<str>) }
+priv enum Activity { Waiting, Cancel { eof: bool }, Closed, EditorRead(Option<str>), Permission(bool) }
 
 priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: std.sys.Poller, timeout_ns: u64) -> Activity
     needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError }
@@ -55,6 +55,7 @@ priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: st
             match adapter.accept(line) {
                 .Cancel { .. } => { return .Cancel { eof: false } },
                 .EditorRead(content) => { return .EditorRead(content) },
+                .Permission(allowed) => { return .Permission(allowed) },
                 .Reply(json) => write_line(json)?,
                 .Ignore => (),
                 .NewSession { id, .. } | .Prompt { id, .. } => write_line(acp.encode_error(.Some(id), -32600, "Prompt already active"))?
@@ -82,8 +83,14 @@ priv fn with_usage(message: str, usage: Option<Usage>) -> str {
 priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: SelectedFile, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
+    compare_editor_with_cancellation(mut adapter, session_id, selected, usage, false, mut reader, mut poller)?
+}
+
+priv fn compare_editor_with_cancellation(mut adapter: acp.Adapter, session_id: str, selected: SelectedFile, usage: Option<Usage>, report_saved_changes: bool, mut reader: Reader, mut poller: std.sys.Poller) -> Check
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
     let .Some(request) = adapter.request_read(selected.path) else {
-        if adapter.fail_prompt(session_id, with_usage("Could not request the selected file.", usage)) is .Some(json) { write_line(json)? }
+        if adapter.fail_prompt(session_id, with_usage("Could not request the file.", usage)) is .Some(json) { write_line(json)? }
         return .Stopped
     }
     write_line(request)?
@@ -92,19 +99,20 @@ priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: Sele
     loop {
         let elapsed = std.sys.Clock.now() - started
         if elapsed >= limit {
-            finish_prompt(mut adapter, session_id, with_usage("The editor read timed out. Check the selected file and try again. No files changed.", usage))?
+            finish_prompt(mut adapter, session_id, with_usage("The editor read timed out. Check the file and try again. No files changed.", usage))?
             return .Stopped
         }
         match poll_active(mut adapter, mut reader, mut poller, limit - elapsed)? {
-            .Waiting => (),
+            .Waiting | .Permission(_) => (),
             .Closed => { return .Closed },
             .Cancel { eof } => {
+                if report_saved_changes { write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))? }
                 if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
                 if eof { return .Closed }
                 return .Stopped
             },
             .EditorRead(.None) => {
-                finish_prompt(mut adapter, session_id, with_usage("The editor could not return the selected file. Check read access and try again. No files changed.", usage))?
+                finish_prompt(mut adapter, session_id, with_usage("The editor could not return the file. Check read access and try again. No files changed.", usage))?
                 return .Stopped
             },
             .EditorRead(.Some(content)) => {
@@ -174,7 +182,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                 return false
             }
             match poll_active(mut adapter, mut reader, mut poller, 10000000)? {
-                .Waiting | .EditorRead(_) => (),
+                .Waiting | .EditorRead(_) | .Permission(_) => (),
                 .Closed => { return true },
                 .Cancel { eof } => {
                     let abandoned = move pending
@@ -191,7 +199,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
 pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot } {
     let adapter = acp.Adapter.new()
-    serve_adapter(root, mut adapter)?
+    provide { NoApproval, NoConfirmation } { serve_adapter(root, mut adapter, false)? }
 }
 
 @derive(Copy)
@@ -200,10 +208,10 @@ pub struct InvalidMenu {}
 pub fn serve_configured(root: str, menu: Option<acp.ModelMenu>) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot, InvalidMenu } {
     let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
-    serve_adapter(root, mut adapter)?
+    provide { NoApproval, NoConfirmation } { serve_adapter(root, mut adapter, false)? }
 }
 
-priv fn serve_adapter(root: str, mut adapter: acp.Adapter) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
+priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation }
     fails { std.sys.IoError, InvalidRoot } {
     if !root.starts_with("/") || root.contains("\u{0}") { fail InvalidRoot {} }
     let poller = std.sys.Poll.open()?
@@ -225,7 +233,9 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter) needs { std.sys.Stdio
             .Record(.Line(line)) => {
                 match adapter.accept(line) {
                     .Prompt { id, session_id, blocks } => {
-                        if run_active(mut adapter, session_id, blocks, mut reader, mut poller)? { return }
+                        let closed = if agent { run_agent_active(root, mut adapter, session_id, blocks, mut reader, mut poller)? }
+                            else { run_active(mut adapter, session_id, blocks, mut reader, mut poller)? }
+                        if closed { return }
                     },
                     .Reply(json) => write_line(json)?,
                     .NewSession { id, cwd } => {
@@ -236,7 +246,7 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter) needs { std.sys.Stdio
                     .Cancel { session_id } => {
                         if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
                     },
-                    .EditorRead(_) | .Ignore => ()
+                    .EditorRead(_) | .Permission(_) | .Ignore => ()
                 }
             }
         }

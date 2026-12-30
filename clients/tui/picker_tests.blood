@@ -119,3 +119,53 @@ test "picker escapes all untrusted fields and requires exact final yes" {
         assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
     }
 }
+
+test "project picker discloses project context billable requests and trusted verification" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("2\n\nyes\nremaining\n")
+        let selected = pick_project(pick_choices(), ProjectScope { root: "/work/project", compiler: "/tools/blood", scratch: "/work/private" }, "repair issue")?
+        assert selected.index == 1 && selected.thinking == ""
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("Connection: work")
+        assert output.contains("Project:    /work/project")
+        assert output.contains("Compiler:   /tools/blood")
+        assert output.contains("Scratch:    /work/private")
+        assert output.contains("declared project paths, requested source bytes and check summaries")
+        assert output.contains("up to ${runtime.MAX_AGENT_CALLS} model requests")
+        assert output.contains("Each request may cost money")
+        assert output.contains("trusted compiler in private project copies")
+        assert output.contains("No source saves occur without later review and approval")
+        assert output.contains("Send this task and project context to this destination and authorize verification?")
+        assert !output.contains("Saved file:") && !output.contains("task and saved file")
+        assert std.sys.Stdio.Capture.stdin_left() == 10
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "project picker preserves reprompt back cancellation and exact final yes" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("2\n\nb\n1\n\nYES\n yes\nyes \nyes\n")
+        let selected = pick_project(pick_choices(), ProjectScope { root: "/project", compiler: "/compiler", scratch: "/scratch" }, "task")?
+        assert selected.index == 0
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Nothing sent. Type yes, b or q.")
+    }
+    for input in ["", "q\n", "1\nq\n", "1\n\nq\n", "1\n\nyes", "1\n\n"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(input)
+            let refused: Option<Pick> = try pick_project(pick_choices(), ProjectScope { root: "/project", compiler: "/compiler", scratch: "/scratch" }, "task")
+            assert refused.is_none()
+        }
+    }
+}
+
+test "project picker escapes project compiler scratch and task bytes" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("1\n\nyes\n")
+        pick_project(pick_choices(), ProjectScope { root: "/project\u{1b}", compiler: "/compiler\nforged", scratch: "/scratch\t" }, "task\u{202e}")?
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("Project:    /project\\x1B")
+        assert output.contains("Compiler:   /compiler\\nforged")
+        assert output.contains("Scratch:    /scratch\\t")
+        assert !output.contains("\u{1b}") && !output.contains("\u{202e}")
+    }
+}

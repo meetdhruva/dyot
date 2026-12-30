@@ -1,0 +1,103 @@
+namespace dyot
+
+priv fn project_answer(offer: runtime.ProjectOffer) -> acpstdio.Answer {
+    let message = match offer.status {
+        "ready_for_review" => "Ready for review. Nothing saved yet.",
+        "explanation" => "Explanation only. No files changed.",
+        _ => "The investigation stopped without a verified repair. No files changed."
+    }
+    message.push("\n\nModel summary ${preview_value(offer.summary, 0)}")
+    message.push("\n\nModel ${preview_value(offer.model, 0)}. Requests made ${offer.model_calls}.")
+    let review: Option<acpstdio.Review> = .None
+    if offer.review is .Some(plan) {
+        let changes: Vec<acpstdio.Change> = []
+        for change in plan.changes {
+            changes.push(acpstdio.Change {
+                path: std.path.join(plan.root, change.path)
+                before: change.before.clone()
+                after: change.after.clone()
+            })
+        }
+        message.push("\n\nReproduced failures ${plan.evidence.failed_before.len()}. Passing tests on the candidate ${plan.evidence.tests.len()}. Review the full diff before approving.")
+        review = .Some(acpstdio.Review { changes: move changes, payload: std.json.encode(offer) })
+    } else {
+        message.push(" Model reported ${offer.prompt_tokens} input and ${offer.output_tokens} output tokens.")
+    }
+    acpstdio.Answer {
+        text: move message
+        usage: .Some(acpstdio.Usage { input_tokens: offer.prompt_tokens, output_tokens: offer.output_tokens })
+        review: move review
+    }
+}
+
+priv fn investigate_editor(paths: ProjectPaths, instruction: str, session: inferencehttp.Session) -> acpstdio.Answer
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { acpstdio.PromptError }
+{
+    let offer = provide { QuietEvents } {
+        solve_project(paths, instruction, session) catch {
+            runtime.Rejected { message } => fail acpstdio.PromptError { message }
+        }
+    }
+    project_answer(offer)
+}
+
+layer ProjectEditor(paths: ProjectPaths, session: inferencehttp.Session, selectable: bool): acpstdio.Prompt
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    fn select(blocks: Vec<acp.Block>) -> acpstdio.SelectedFile fails { acpstdio.PromptError } {
+        fail acpstdio.PromptError { message: "Project investigations select files from saved inputs." }
+    }
+
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
+        if expected.is_some() || choice.is_some() != selectable { fail acpstdio.PromptError { message: "Invalid investigation inputs." } }
+        let instruction = prompt_text(blocks, paths.root, "")?
+        if choice is .Some(picked) {
+            let turn = editor_session(session, picked)?
+            return investigate_editor(paths, instruction, turn)?
+        }
+        investigate_editor(paths, instruction, session)?
+    }
+}
+
+layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
+    needs { std.os.Libc, std.sys.Process }
+{
+    fn apply(payload: str) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
+        let offer = std.json.decode<runtime.ProjectOffer>(payload) catch {
+            std.json.Bad { .. } => fail acpstdio.PromptError { message: "Incomplete editor review." }
+        }
+        let saved = write_reviewed(paths, payload, offer.approval_sha256, .InProcess) catch {
+            runtime.Rejected { message } => fail acpstdio.PromptError { message }
+        }
+        let location = escape_markdown_json(std.json.encode(std.path.join(saved.recovery, "review.json")))
+        acpstdio.SavedChange { record: std.json.encode(saved), notice: "Retained review in `$location`." }
+    }
+}
+
+layer VerifyEditorChanges(paths: ProjectPaths): acpstdio.Confirmation
+    needs { std.os.Libc, std.sys.Process }
+{
+    fn confirm(record: str) -> str fails { acpstdio.PromptError } {
+        let pending = std.json.decode<SaveResult>(record) catch {
+            std.json.Bad { .. } => fail acpstdio.PromptError { message: "Saved verification record is incomplete." }
+        }
+        let saved = verify_saved(paths, move pending) catch {
+            runtime.Rejected { message } => fail acpstdio.PromptError { message }
+        }
+        "Verified ${saved.changed_files.len()} saved files. All ${saved.evidence.tests.len()} tests passed on saved inputs. Recovery copies are in ${preview_value(saved.recovery, 0)}.\n\n```json\n${escape_markdown_json(std.json.encode(saved))}\n```"
+    }
+}
+
+priv fn serve_project(options: dyotcli.Options, session: inferencehttp.Session)
+    needs { std.sys.Stdio, std.sys.Poll, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { hosted.InvalidSelection, std.sys.IoError, acpstdio.InvalidRoot }
+{
+    let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(session.selection())?) } else { .None }
+    let paths = project_paths(options)
+    provide { ProjectEditor(paths, session, options.allow_model_switch), SaveEditorChanges(paths), VerifyEditorChanges(paths) } {
+        acpstdio.serve_project_agent(options.root, menu) catch {
+            acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot build valid model options for this session." },
+            _ => ?
+        }
+    }
+}

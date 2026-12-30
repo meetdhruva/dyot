@@ -281,6 +281,7 @@ priv fn write_input(dir: std.os.DirFd, parts: Vec<str>, at: u64, source: str)
     let name = parts[at]
     if at + 1 == parts.len() {
         create_at(dir, name, source)?
+        dir.sync()?
         return
     }
     dir.mkdir_at_bytes(std.bytes.of_str(name), 448) catch {
@@ -289,6 +290,7 @@ priv fn write_input(dir: std.os.DirFd, parts: Vec<str>, at: u64, source: str)
     let child = dir.open_dir_at_nofollow(name)?
     defer std.os.DirFd.close_quiet(move child)
     write_input(child, parts, at + 1, source)?
+    dir.sync()?
 }
 
 pub fn Snapshot.stage_trial(project: Snapshot, scratch: str, source: str)
