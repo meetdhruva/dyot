@@ -1,0 +1,20 @@
+namespace dyot
+
+test "output exhaustion refuses both clients and distinguishes unknown accounting" {
+    let selection = hosted.resolve(hosted.Preferences { provider: "opencode-go", max_output_tokens: "1536" })?
+    let usage = inference.TokenUsage { input_tokens: 17, output_tokens: 1536 }
+    let reason = hosted.Error.OutputExhausted { limit: 1536, usage: .Some(usage) }
+    let completion = rejected_hosted_completion(selection, reason, true)?
+    assert completion.content.is_empty() && completion.prompt_tokens == 17 && completion.output_tokens == 1536
+    let .Some(issue) = completion.interruption else { assert false; return }
+    assert issue.kind == .OutputExhausted && issue.diagnostic.contains("No retry was made")
+    assert issue.diagnostic.contains("--max-output-tokens") && issue.diagnostic.contains("--thinking")
+    let retained = exhausted_session_reply(1536, .Some(usage))?
+    assert retained.usage == usage && retained.completion is .Err(_)
+    assert (try exhausted_session_reply(1536, .None)).is_err()
+    assert (try rejected_hosted_completion(selection, reason, false)).is_err()
+    let unknown = rejected_hosted_completion(selection, .OutputExhausted { limit: 1536, usage: .None }, true)?
+    assert unknown.content.is_empty() && unknown.prompt_tokens == 0 && unknown.output_tokens == 0
+    let .Some(issue) = unknown.interruption else { assert false; return }
+    assert issue.kind == .UnknownUsage && issue.diagnostic.contains("unknown")
+}

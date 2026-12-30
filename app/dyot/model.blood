@@ -116,6 +116,7 @@ priv fn model_completion(selection: hosted.Selection, reply: hosted.Reply) -> ru
 
 priv fn hosted_request_error(reason: hosted.Error) -> str {
     match reason {
+        .OutputExhausted { limit, usage } => exhaustion_diagnostic(limit, usage),
         .InvalidRequest => "Cannot prepare the provider request.",
         .MalformedReply => "Incomplete provider reply. Check the requested model, stop reason and usage.",
         .Limit => "Provider input or response exceeded its size limit.",
@@ -134,6 +135,7 @@ priv fn failed_model_completion(selection: hosted.Selection, kind: runtime.Model
 
 priv fn rejected_hosted_completion(selection: hosted.Selection, reason: hosted.Error, report_failure: bool) -> runtime.Completion fails { runtime.Rejected } {
     if !report_failure { fail runtime.Rejected { message: hosted_request_error(reason) } }
+    if reason is .OutputExhausted { usage: .Some(counts), .. } { return failed_model_completion(selection, .OutputExhausted, hosted_request_error(reason), counts.input_tokens, counts.output_tokens) }
     if reason is .InvalidRequest { return failed_model_completion(selection, .NotDispatched, hosted_request_error(reason)) }
     if reason is .OutputLimitExceeded { prompt_tokens, output_tokens, .. } {
         return failed_model_completion(selection, .OutputLimit, hosted_request_error(reason), prompt_tokens, output_tokens)
@@ -148,6 +150,7 @@ layer HostedModel(session: inferencehttp.Session, mode: TaskMode): runtime.Model
             .Investigation { observe, report_failure } => (runtime.observation_system_prompt(observe), runtime.observation_action_schema(observe), report_failure)
         }
         let reply = session.complete(prompt, request, schema) catch {
+            hosted.Error.OutputExhausted { limit, usage } => return rejected_hosted_completion(session.selection(), .OutputExhausted { limit, usage }, report_failure)?,
             hosted.Error.InvalidRequest => return rejected_hosted_completion(session.selection(), .InvalidRequest, report_failure)?,
             hosted.Error.MalformedReply => return rejected_hosted_completion(session.selection(), .MalformedReply, report_failure)?,
             hosted.Error.Limit => return rejected_hosted_completion(session.selection(), .Limit, report_failure)?,

@@ -1,6 +1,6 @@
 namespace inference
 
-@derive(std.Json, Eq, Copy)
+@derive(std.Json, Eq, Copy, std.Show)
 pub struct TokenUsage {
     input_tokens: u64
     output_tokens: u64

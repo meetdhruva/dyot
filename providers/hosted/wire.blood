@@ -5,6 +5,7 @@ pub const MAX_JSON_DEPTH: u64 = 64
 @derive(Copy, std.Eq, std.Show)
 pub enum Error {
     InvalidRequest, MalformedReply, Limit, Upstream, UsageOverflow,
+    OutputExhausted { limit: u64, usage: Option<inference.TokenUsage> },
     OutputLimitExceeded { limit: u64, prompt_tokens: u64, output_tokens: u64 }
 }
 
@@ -100,14 +101,6 @@ fn usage_sum(left: u64, right: u64) -> u64 fails { Error } {
     left.checked_add(right) catch { std.Overflow { .. } => fail Error.UsageOverflow }
 }
 
-fn validate_output_breakdown(usage: std.json.Cursor, container: str, field: str, output_tokens: u64) fails { Error, std.json.Bad } {
-    let count: Option<u64> = .None
-    if usage.get_field(container)? is .Some(details) {
-        if details.get_field(field)? is .Some(value) { count = .Some(value.as_u64()?) }
-    }
-    if count is .Some(value) { if value > output_tokens { fail Error.MalformedReply } }
-}
-
 fn optional_usage(usage: std.json.Cursor, field: str) -> u64 fails { std.json.Bad } {
     if usage.get_field(field)? is .Some(value) { value.as_u64()? } else { 0 }
 }
@@ -128,15 +121,8 @@ fn decode_chat(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad } {
     }
     let content = message.field("content")?.as_str()?
     if content.is_empty() { fail Error.MalformedReply }
-    let usage = root.field("usage")?
-    let prompt_tokens = usage.field("prompt_tokens")?.as_u64()?
-    let output_tokens = usage.field("completion_tokens")?.as_u64()?
-    validate_output_breakdown(usage, "completion_tokens_details", "reasoning_tokens", output_tokens)?
-    let total_tokens = usage_sum(prompt_tokens, output_tokens)?
-    if usage.get_field("total_tokens")? is .Some(value) {
-        if value.as_u64()? != total_tokens { fail Error.MalformedReply }
-    }
-    Reply { model: root.field("model")?.as_str()?, content, prompt_tokens, output_tokens }
+    let usage = decode_usage(.ChatCompletions, root)?
+    Reply { model: root.field("model")?.as_str()?, content: content, prompt_tokens: usage.input_tokens, output_tokens: usage.output_tokens }
 }
 
 fn decode_messages(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad } {
@@ -160,15 +146,8 @@ fn decode_messages(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad }
         } else { fail Error.MalformedReply }
     }
     let .Some(text) = content else { fail Error.MalformedReply }
-    let usage = root.field("usage")?
-    let base_tokens = usage.field("input_tokens")?.as_u64()?
-    let creation_tokens = optional_usage(usage, "cache_creation_input_tokens")?
-    let read_tokens = optional_usage(usage, "cache_read_input_tokens")?
-    let prompt_tokens = usage_sum(usage_sum(base_tokens, creation_tokens)?, read_tokens)?
-    let output_tokens = usage.field("output_tokens")?.as_u64()?
-    validate_output_breakdown(usage, "output_tokens_details", "thinking_tokens", output_tokens)?
-    let _ = usage_sum(prompt_tokens, output_tokens)?
-    Reply { model: root.field("model")?.as_str()?, content: text, prompt_tokens, output_tokens }
+    let usage = decode_usage(.Messages, root)?
+    Reply { model: root.field("model")?.as_str()?, content: text, prompt_tokens: usage.input_tokens, output_tokens: usage.output_tokens }
 }
 
 pub fn decode_reply(selection: Selection, body: str) -> Reply fails { Error } {
@@ -180,6 +159,7 @@ pub fn decode_reply(selection: Selection, body: str) -> Reply fails { Error } {
             if selection.protocol != .Responses || value.kind()? != .Null { fail Error.Upstream }
         }
         if root.field("model")?.as_str()? != selection.model { fail Error.MalformedReply }
+        check_exhaustion(selection, root)?
         let reply = match selection.protocol {
             .ChatCompletions => decode_chat(root)?
             .Messages => decode_messages(root)?

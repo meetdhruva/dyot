@@ -67,11 +67,6 @@ fn decode_responses(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad 
         } else { fail Error.MalformedReply }
     }
     let .Some(content) = content else { fail Error.MalformedReply }
-    let usage = root.field("usage")?
-    let prompt_tokens = usage.field("input_tokens")?.as_u64()?
-    let output_tokens = usage.field("output_tokens")?.as_u64()?
-    if usage.field("total_tokens")?.as_u64()? != usage_sum(prompt_tokens, output_tokens)? { fail Error.MalformedReply }
-    validate_output_breakdown(usage, "input_tokens_details", "cached_tokens", prompt_tokens)?
-    validate_output_breakdown(usage, "output_tokens_details", "reasoning_tokens", output_tokens)?
-    Reply { model: root.field("model")?.as_str()?, content, prompt_tokens, output_tokens }
+    let usage = decode_usage(.Responses, root)?
+    Reply { model: root.field("model")?.as_str()?, content, prompt_tokens: usage.input_tokens, output_tokens: usage.output_tokens }
 }

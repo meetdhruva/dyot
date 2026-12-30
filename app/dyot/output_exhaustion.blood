@@ -1,0 +1,12 @@
+namespace dyot
+
+priv fn exhaustion_diagnostic(limit: u64, usage: Option<inference.TokenUsage>) -> str {
+    let accounting = if usage is .Some(counts) { "Model reported ${counts.input_tokens} input and ${counts.output_tokens} output tokens." } else { "Final usage is unknown. Check provider usage before another attempt." }
+    "Provider stopped at the requested $limit-token output allowance. $accounting No answer was used. No retry was made. For a deliberate new attempt, increase --max-output-tokens within the listed limit or choose a lower listed --thinking mode."
+}
+
+priv fn exhausted_session_reply(limit: u64, usage: Option<inference.TokenUsage>) -> SessionReply fails { runtime.Rejected } {
+    let diagnostic = exhaustion_diagnostic(limit, usage)
+    let .Some(counts) = usage else { fail runtime.Rejected { message: diagnostic } }
+    refused_reply(counts, diagnostic, .OutputExhausted)
+}

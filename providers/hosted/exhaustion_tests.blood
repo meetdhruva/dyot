@@ -1,0 +1,76 @@
+namespace hosted
+
+priv fn exhausted_responses_body() -> str {
+    responses_body().replace("\"status\":\"completed\"", "\"status\":\"incomplete\"").replace("\"incomplete_details\":null", "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}")
+}
+
+priv fn exhausted_responses_stream() -> str {
+    responses_stream().replace("response.completed", "response.incomplete").replace("\"status\":\"completed\"", "\"status\":\"incomplete\"").replace("\"incomplete_details\":null", "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}")
+}
+
+test "output exhaustion single exact markers retain validated counts without content" {
+    for protocol in 0u64..3 {
+        let selection = if protocol == 0 { resolve(Preferences { provider: "opencode-go", max_output_tokens: "768" })? } else if protocol == 1 { resolve(Preferences { provider: "anthropic", max_output_tokens: "768" })? } else { responses_selection("high", "768")? }
+        let body = if protocol == 0 { chat_body().replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"") } else if protocol == 1 { messages_body().replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"max_tokens\"") } else { exhausted_responses_body() }
+        let .Err(Error.OutputExhausted { limit, usage: .Some(usage) }) = try decode_reply(selection, body) else { assert false; return }
+        assert limit == 768 && usage.output_tokens == 2 && usage.input_tokens == if protocol == 1 { 15 } else { 7 }
+        assert (try decode_reply(selection, body.replace("\"model\":", "\"model\":\"wrong\",\"ignored\":"))) is .Err(Error.MalformedReply)
+    }
+}
+
+test "output exhaustion missing inconsistent and overflowing counts remain unknown" {
+    let selection = resolve(Preferences { provider: "opencode-go", max_output_tokens: "768" })?
+    let body = chat_body().replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"")
+    for invalid in [body.replace("\"prompt_tokens\":7,", ""), body.replace("\"total_tokens\":9", "\"total_tokens\":10"), body.replace("\"prompt_tokens\":7", "\"prompt_tokens\":18446744073709551615"), body.replace("\"completion_tokens\":2", "\"completion_tokens\":-1")] {
+        assert (try decode_reply(selection, invalid)) is .Err(Error.OutputExhausted { limit: 768, usage: .None })
+    }
+    assert (try decode_reply(selection, body.replace("\"model\":", "\"model\":\"wrong\",\"model\":"))) is .Err(Error.MalformedReply)
+    assert (try decode_reply(selection, body.replace("length", "content_filter"))) is .Err(Error.MalformedReply)
+    assert (try decode_reply(selection, body.replace("\"completion_tokens\":2", "\"completion_tokens\":900").replace("\"total_tokens\":9", "\"total_tokens\":907"))) is .Err(Error.OutputLimitExceeded { limit: 768, prompt_tokens: 7, output_tokens: 900 })
+}
+
+test "output exhaustion SSE requires complete framing and retains final usage" {
+    for protocol in 0u64..3 {
+        let selection = if protocol == 0 { resolve(Preferences { provider: "opencode-go", max_output_tokens: "768" })? } else if protocol == 1 { resolve(Preferences { provider: "anthropic", max_output_tokens: "768" })? } else { responses_selection("high", "768")? }
+        let wire = if protocol == 0 { chat_stream().replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"") } else if protocol == 1 { messages_stream().replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"max_tokens\"") } else { exhausted_responses_stream() }
+        let decoder = decode_fragmented(selection, wire, 1)?
+        assert decoder.final_usage()?.output_tokens == 2
+        assert (try decoder.finish()) is .Err(Error.OutputExhausted { usage: .Some(_), .. })
+    }
+    let selection = resolve(Preferences { provider: "opencode-go", max_output_tokens: "768" })?
+    let wire = chat_stream().replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"")
+    let decoder = decode_fragmented(selection, wire.replace("data: [DONE]\n\n", ""), 7)?
+    assert (try decoder.final_usage()).is_err()
+    let decoder = StreamDecoder.new(selection)
+    decoder.feed(std.bytes.of_str(wire))?
+    assert (try decoder.feed(std.bytes.of_str("data: {}\n\n"))).is_err()
+    assert (try decoder.final_usage()).is_err()
+}
+
+test "output exhaustion Responses aliases and contradictory markers are not exhaustion" {
+    let selection = responses_selection("high", "768")?
+    assert (try decode_reply(selection, exhausted_responses_body().replace("max_output_tokens", "max_tokens"))) is .Err(Error.MalformedReply)
+    let decoder = decode_fragmented(selection, exhausted_responses_stream().replace("max_output_tokens", "content_filter"), 7)?
+    assert (try decoder.finish()) is .Err(Error.MalformedReply)
+    let decoder = decode_fragmented(selection, responses_stream().replace("response.completed", "response.incomplete"), 7)?
+    assert (try decoder.finish()) is .Err(Error.MalformedReply)
+}
+
+test "output exhaustion direct model identities retain refusal without accepting reasoning only text" {
+    for model in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-6.1-terra"] {
+        let selection = resolve(Preferences { provider: "openai", model: model.clone(), thinking: "high", max_output_tokens: "768" })?
+        assert (try decode_reply(selection, exhausted_responses_body().replace("gpt-6.2-sol", model))) is .Err(Error.OutputExhausted { usage: .Some(_), .. })
+        let decoder = decode_fragmented(selection, exhausted_responses_stream().replace("gpt-6.2-sol", model), 7)?
+        assert (try decoder.finish()) is .Err(Error.OutputExhausted { usage: .Some(_), .. })
+    }
+    for provider in ["anthropic", "opencode-go"] {
+        let models: Vec<str> = if provider == "anthropic" { ["claude-sonnet-5-6", "claude-haiku-5-5"] } else { ["claude-haiku-5-5"] }
+        for model in models {
+            let selection = resolve(Preferences { provider: provider.clone(), model: model.clone(), thinking: "low", max_output_tokens: "768" })?
+            assert (try decode_reply(selection, messages_body(model).replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"max_tokens\""))) is .Err(Error.OutputExhausted { usage: .Some(_), .. })
+            let wire = messages_stream("", false).replace(DEFAULT_MESSAGES_MODEL, model).replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"max_tokens\"")
+            let decoder = decode_fragmented(selection, wire, 7)?
+            assert (try decoder.finish()) is .Err(Error.OutputExhausted { usage: .Some(_), .. })
+        }
+    }
+}

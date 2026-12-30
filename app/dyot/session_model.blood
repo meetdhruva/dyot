@@ -55,6 +55,7 @@ layer UseHostedSession(session: inferencehttp.Session, observe: bool): SessionIn
     fn attribution() -> Option<runtime.Attribution> { .Some(model_attribution(session.selection())) }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
         let result = session.stream(runtime.observation_system_prompt(observe), request, runtime.observation_action_schema(observe)) catch {
+            hosted.Error.OutputExhausted { limit, usage } => return exhausted_session_reply(limit, usage)?,
             hosted.Error.InvalidRequest => fail runtime.Rejected { message: "The provider request or reply could not be validated." },
             hosted.Error.MalformedReply => fail runtime.Rejected { message: "The provider stream is incomplete or inconsistent." },
             hosted.Error.Limit => fail runtime.Rejected { message: "The provider stream exceeded a size or event limit." },
@@ -69,6 +70,7 @@ layer UseHostedSession(session: inferencehttp.Session, observe: bool): SessionIn
             .Received(reply) => SessionReply { usage: result.usage, completion: .Ok(model_completion(session.selection(), reply)) },
             .Withheld => refused_reply(result.usage, "The reply included private account material."),
             .Refused(reason) => {
+                if reason is .OutputExhausted { limit, .. } { return exhausted_session_reply(limit, .Some(result.usage))? }
                 if reason is .OutputLimitExceeded { limit, .. } {
                     return refused_reply(result.usage, "The provider exceeded the $limit token output allowance.", .OutputLimit)
                 }
