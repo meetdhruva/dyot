@@ -3,6 +3,7 @@ namespace interactive
 @derive(std.Show, std.Eq)
 pub enum Command {
     Submit(str), SubmitObserved { text: str, context: str }, Steer(str), Queue(str), SelectRoute(str), InspectSession(str),
+    OpenFollowups, CloseFollowups, ReleaseFollowups(u64), EditFollowup { generation: u64, index: u64, text: str }, RemoveFollowup { generation: u64, index: u64 }, ClearFollowups(u64),
     BrowseSessions(SessionQuery), Resume(str), Approve(str), Decline(str), Stop, Quit
 }
 
@@ -32,13 +33,14 @@ pub struct Review { id: str, title: str, diff: str }
 pub enum Message {
     Activity(str), Draft(str), Status { text: str, busy: bool }, Usage(str), Fault(str),
     Routes(Vec<Choice>), Sessions(Vec<Choice>), RouteSelected(str), Review(Review),
+    Followups { generation: u64, items: Vec<str>, paused: bool, open: bool }, FollowupSaved { generation: u64, text: str }, FollowupsClosed,
     ObservationPolicy(str), ObservationContext(str),
     SessionPage(SessionPage), SessionsUnavailable { request: u64, reason: str },
     ResumePreview { id: str, text: str }, ClearResume, ClearReview, Shutdown(u8), Noop
 }
 
 @derive(Copy, std.Eq)
-pub enum Panel { Compose, Sessions, Routes, Diff, Resume, Observe }
+pub enum Panel { Compose, Sessions, Routes, Diff, Resume, Observe, Followups }
 
 pub struct State {
     composer: tui.TextInputState,
@@ -73,6 +75,14 @@ pub struct State {
     observation_context: str = "",
     observation_prompt: str = "",
     observation_binding: str = "",
+    followups: Vec<str> = [],
+    followup_generation: u64 = 0,
+    followup_selection: u64 = 0,
+    followup_edit: tui.TextInputState = tui.TextInputState.multiline(),
+    followup_editing: bool = false,
+    followup_edit_generation: u64 = 0,
+    followup_edit_index: u64 = 0,
+    followups_paused: bool = false,
     exit_code: u8 = 0
 }
 
@@ -185,6 +195,18 @@ pub fn update(mut state: State, move message: Message) -> tui.Action {
         .ClearResume => { state.resume_id = ""; state.resume_preview = "Resume unavailable. Inspect current state." }
         .ClearReview => { state.review = .None; if state.panel == .Diff { state.panel = .Compose } }
         .Shutdown(exit_code) => { state.exit_code = exit_code; return .Quit }
+        .Followups { generation, items, paused, open } => {
+            state.followup_generation = generation
+            state.followups = items
+            state.followups_paused = paused
+            if state.followup_selection >= state.followups.len() { state.followup_selection = 0 }
+            if open { state.panel = .Followups }
+        }
+        .FollowupSaved { generation, text } => {
+            if state.followup_editing && generation == state.followup_edit_generation && text == state.followup_edit.text() { state.followup_editing = false; state.followup_edit.clear() }
+            else { state.fault = "Earlier edit saved. Your newer edit is retained. Cancel to inspect the current list." }
+        }
+        .FollowupsClosed => { state.panel = .Compose }
         .Noop => return .None
     }
     .Redraw
@@ -229,6 +251,31 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
         return .Some(.Stop)
     }
     if ctrl && code == 'q' { return .Some(.Quit) }
+    if state.panel == .Followups {
+        if state.followup_editing {
+            if code == terminal.KEY_ESCAPE { state.followup_editing = false; return .None }
+            if ctrl && code == 'g' { return .Some(.EditFollowup { generation: state.followup_edit_generation, index: state.followup_edit_index, text: state.followup_edit.text().clone() }) }
+            let _ = state.followup_edit.handle_key(tui.KeyEvent { code, mods, kind })
+            return .None
+        }
+        if code == terminal.KEY_ESCAPE { return .Some(.CloseFollowups) }
+        if ctrl && code == 'g' { return .Some(.ReleaseFollowups(state.followup_generation)) }
+        if ctrl && code == 'k' { return .Some(.ClearFollowups(state.followup_generation)) }
+        if code == terminal.KEY_UP && state.followup_selection > 0 { state.followup_selection -= 1 }
+        if code == terminal.KEY_DOWN && state.followup_selection + 1 < state.followups.len() { state.followup_selection += 1 }
+        if state.followup_selection < state.followups.len() {
+            if code == terminal.KEY_DELETE { return .Some(.RemoveFollowup { generation: state.followup_generation, index: state.followup_selection }) }
+            if code == terminal.KEY_ENTER {
+                state.followup_edit.set_text(state.followups[state.followup_selection].clone())
+                state.followup_edit_index = state.followup_selection
+                state.followup_edit_generation = state.followup_generation
+                state.followup_editing = true
+            }
+        }
+        return .None
+    }
+    if state.panel == .Compose && (code == terminal.KEY_F1 + 1 || ((mods & terminal.MOD_ALT) != 0 && code == 'q' && state.composer.is_empty())) { return .Some(.OpenFollowups) }
+
     if ctrl && code == 's' {
         let refresh = state.panel == .Sessions
         if !refresh { open_panel(mut state, .Sessions) }
@@ -323,6 +370,7 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
 
 pub fn paste(mut state: State, text: str) -> Option<Command> {
     if state.panel == .Observe { state.panel = .Compose; state.observation_prompt = "" }
+    if state.panel == .Followups && state.followup_editing { let _ = state.followup_edit.paste(text) }
     if state.panel == .Compose { let _ = state.composer.paste(text) }
     if state.panel == .Sessions || state.panel == .Routes {
         if state.filter.text().len() + text.len() > 256 { state.fault = "Search accepts up to 256 bytes."; return .None }

@@ -324,3 +324,55 @@ test "observation authority belongs only to the explicit current submission" {
         terminal.WakeChannel.close(move wake)
     }
 }
+
+test "follow-up controls preserve FIFO reject stale edits and hold dispatch across task completion" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        defer { output.close(); std.sync.Channel.release(move output) }
+        let log = std.sync.Channel.new<str>(16)
+        defer { log.close(); std.sync.Channel.release(move log) }
+        provide { InteractiveFixture(log, false, 1) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            controller.snapshot.review_id = ""
+            for text in ["first", "second", "third"] { assert !interactive_command(mut controller, .Queue(text.clone()), true, output, wake.waker()) }
+            let _ = interactive_command(mut controller, .OpenFollowups, true, output, wake.waker())
+            let generation = controller.queue_generation
+            let _ = interactive_command(mut controller, .EditFollowup { generation, index: 1, text: "revised 中\nsecond" }, true, output, wake.waker())
+            let _ = interactive_command(mut controller, .RemoveFollowup { generation: controller.queue_generation, index: 0 }, true, output, wake.waker())
+            let _ = interactive_command(mut controller, .EditFollowup { generation, index: 1, text: "obsolete" }, false, output, wake.waker())
+            assert controller.queued == ["revised 中\nsecond", "third"]
+            controller.queue_paused = false
+            assert !dispatch_followup(mut controller, output, wake.waker())
+            let _ = interactive_command(mut controller, .CloseFollowups, false, output, wake.waker())
+            controller.queue_paused = false
+            assert !dispatch_followup(mut controller, output, wake.waker())
+            let route = controller.snapshot.context.route_id.clone()
+            let _ = interactive_command(mut controller, .SelectRoute("different"), false, output, wake.waker())
+            assert controller.snapshot.context.route_id == route
+            let _ = interactive_command(mut controller, .OpenFollowups, false, output, wake.waker())
+            let _ = interactive_command(mut controller, .ReleaseFollowups(controller.queue_generation), false, output, wake.waker())
+            assert dispatch_followup(mut controller, output, wake.waker())
+            assert controller.next_request is .Some(request) && request.action == .Run("revised 中\nsecond") && !request.allow_verifier_observation
+            controller.next_request = .None
+            assert dispatch_followup(mut controller, output, wake.waker())
+            assert controller.next_request is .Some(request) && request.action == .Run("third")
+            controller.next_request = .None
+            let _ = interactive_command(mut controller, .Queue("discard"), true, output, wake.waker())
+            let _ = interactive_command(mut controller, .OpenFollowups, true, output, wake.waker())
+            assert !interactive_command(mut controller, .ClearFollowups(controller.queue_generation), true, output, wake.waker())
+            assert controller.queued.is_empty() && controller.next_request is .None
+            let _ = interactive_command(mut controller, .Queue("stop me"), true, output, wake.waker())
+            let stale = controller.queue_generation
+            assert interactive_command(mut controller, .Stop, true, output, wake.waker())
+            let _ = interactive_command(mut controller, .EditFollowup { generation: stale, index: 0, text: "must not return" }, false, output, wake.waker())
+            assert controller.queued.is_empty()
+            let _ = interactive_command(mut controller, .CloseFollowups, false, output, wake.waker())
+            assert !controller.queue_held && !controller.queue_paused
+            controller.pending_route = "next-route"
+            let _ = interactive_command(mut controller, .Queue("wrong route"), true, output, wake.waker())
+            assert controller.queued.is_empty()
+        }
+    }
+}

@@ -298,3 +298,71 @@ test "long Unicode session rows keep pending and stopped state visible" {
         assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("objective"))
     }
 }
+
+test "follow-up editing preserves composer and retains text on unavailable or stale owner" {
+    let state = State.new()
+    paste(mut state, "draft 中\nsecond line")
+    let outgoing = std.sync.Channel.new<Command>(1)
+    defer { outgoing.close(); std.sync.Channel.release(move outgoing) }
+    let _ = outgoing.try_send(.Stop)
+    let _ = event(mut state, .Key { code: terminal.KEY_F1 + 1, mods: 0, kind: terminal.KEY_PRESS }, b"", outgoing)
+    assert state.panel == .Compose && state.composer.text() == "draft 中\nsecond line"
+    let _ = outgoing.try_recv()
+    let _ = update(mut state, .Followups { generation: 3, items: ["first", "second"], paused: true, open: true })
+    let _ = key(mut state, terminal.KEY_DOWN, 0, terminal.KEY_PRESS)
+    let _ = key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    paste(mut state, " 中\nrevision")
+    let edit = state.followup_edit.text().clone()
+    let _ = update(mut state, .Followups { generation: 4, items: ["second"], paused: true, open: false })
+    assert key(mut state, 'g', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.EditFollowup { generation: 3, index: 1, text: edit.clone() })
+    let _ = update(mut state, .Fault("Follow-up changed"))
+    assert state.followup_edit.text() == edit && state.followup_editing
+    let app = tui.TestApp.new_mono<Message>(32u16, 8u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("Ctrl+G") && app.contains("Ctrl+C")
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    assert key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS) == .Some(.CloseFollowups)
+    let _ = update(mut state, .FollowupsClosed)
+    assert state.composer.text() == "draft 中\nsecond line"
+}
+
+test "late follow-up save cannot discard newer typing and a full channel retains the edit" {
+    let state = State.new()
+    let _ = update(mut state, .Followups { generation: 2, items: ["old"], paused: true, open: true })
+    let _ = key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    state.followup_edit.set_text("submitted")
+    let outgoing = std.sync.Channel.new<Command>(1)
+    defer { outgoing.close(); std.sync.Channel.release(move outgoing) }
+    let _ = outgoing.try_send(.Stop)
+    let _ = event(mut state, .Key { code: 'g', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", outgoing)
+    assert state.followup_edit.text() == "submitted" && state.followup_editing
+    state.followup_edit.set_text("newer 中\ntext")
+    let _ = update(mut state, .FollowupSaved { generation: 2, text: "submitted" })
+    assert state.followup_edit.text() == "newer 中\ntext" && state.followup_editing
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    let _ = update(mut state, .FollowupsClosed)
+    let app = tui.TestApp.new_mono<Message>(32u16, 8u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("Paused") && app.contains("Ctrl+G run")
+    assert key(mut state, 'q', terminal.MOD_ALT, terminal.KEY_PRESS) == .Some(.OpenFollowups)
+}
+
+test "decoded F2 opens only after owner acknowledgement and pasted queue edits never submit" {
+    let state = State.new()
+    paste(mut state, "keep 中\ndraft")
+    let app = tui.TestApp.new_mono<Message>(80u16, 24u16)
+    let outgoing = std.sync.Channel.new<Command>(8)
+    defer { outgoing.close(); std.sync.Channel.release(move outgoing) }
+    let f2 = b"\x1bOQ"
+    for ev in app.feed_bytes(f2) { let _ = event(mut state, ev, f2, outgoing) }
+    assert outgoing.try_recv() == .Ok(.OpenFollowups) && state.panel == .Compose
+    let _ = update(mut state, .Followups { generation: 1, items: ["queued"], paused: true, open: true })
+    let enter = b"\r"
+    for ev in app.feed_bytes(enter) { let _ = event(mut state, ev, enter, outgoing) }
+    let pasted = b"\x1b[200~\nsecond line\x1b[201~"
+    for ev in app.feed_bytes(pasted) { let _ = event(mut state, ev, pasted, outgoing) }
+    assert state.followup_edit.text().contains("second line") && outgoing.len() == 0
+    app.rt.resize(32u16, 8u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert state.composer.text() == "keep 中\ndraft" && app.contains("Ctrl+G")
+}
