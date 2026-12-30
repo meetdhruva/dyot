@@ -112,6 +112,13 @@ priv fn run(move launch: dyotcli.Options) -> u8
         if launch.mode is .Solve | .Apply {
             return run_persistent(move launch)?
         }
+        if launch.mode == .Recover {
+            let started = std.sys.Clock.now()
+            validate_paths(launch)?
+            let store = sessionstore.open(launch.session_dir)?
+            let state = recover_retained_session(store, launch)?
+            return session_result(store, runtime.Admission { state: move state, replay: false }, launch.json, started)?
+        }
         if launch.mode == .Tui {
             if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) {
                 fail runtime.Rejected { message: "tui requires a terminal. Use sessions, show or run --json on a pipe." }
@@ -164,7 +171,14 @@ priv fn run(move launch: dyotcli.Options) -> u8
         let session = start_session(plan, options)?
         if options.mode == .Solve { return solve_terminal(options, session)? }
         if options.agent {
-            serve_project(options, session)?
+            let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(session.selection())?) } else { .None }
+            let paths = project_paths(options)
+            provide { ProjectEditor(paths, session, options.allow_model_switch), SaveEditorChanges(paths), VerifyEditorChanges(paths) } {
+                acpstdio.serve_project_agent(options.root, menu) catch {
+                    acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot build valid model options for this session." },
+                    _ => ?
+                }
+            }
             return 0
         }
         if options.allow_model_switch {

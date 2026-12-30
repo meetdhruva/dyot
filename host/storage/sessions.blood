@@ -162,7 +162,7 @@ pub fn record(store: Store, expected: runtime.SessionState, event: runtime.Sessi
     if current.attempt_id != expected.attempt_id || current.revision != expected.revision {
         error("another attempt has replaced this writer")?
     }
-    if event is .Saved { .. } | .Settle(_) {
+    if event is .Saved { .. } | .Settle(_) | .RecoveryBaseline { .. } {
         if expected.pending_sequence == 0 || current.pending_sequence != expected.pending_sequence {
             error("the observation refers to another action")?
         }

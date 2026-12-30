@@ -14,7 +14,7 @@ layer Slow: Prompt needs { std.tasks.Tasks } {
 }
 
 test "buffered cancellation stops one scoped worker" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, Slow } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, Slow, DirectDelivery } {
         let adapter = acp.Adapter.new()
         adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}")
         adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp/project\",\"mcpServers\":[]}}")
@@ -46,7 +46,7 @@ layer NoInference: Prompt {
 }
 
 priv fn check_blocked_read(input: str)
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt } fails { std.sys.IoError }
 {
     let adapter = acp.Adapter.new()
     for line in seed().lines() {
@@ -66,7 +66,7 @@ priv fn check_blocked_read(input: str)
 }
 
 test "an unsaved buffer blocks inference without exposing its contents" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference, DirectDelivery } {
         let reply = r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"private edit"}}"#
         check_blocked_read("$reply\n")?
         let output = std.sys.Stdio.Capture.stdout_text()?
@@ -78,7 +78,7 @@ test "an unsaved buffer blocks inference without exposing its contents" {
 }
 
 test "a failed second read shows reported usage without the withheld source" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, DirectDelivery } {
         let adapter = acp.Adapter.new()
         for line in seed().lines() {
             if !line.is_empty() { adapter.accept(line) }
@@ -102,7 +102,7 @@ test "a failed second read shows reported usage without the withheld source" {
 }
 
 test "an editor refusal does not fall back to disk or relay its error" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference, DirectDelivery } {
         let reply = r#"{"jsonrpc":"2.0","id":"dyot-read-1","error":{"code":-32000,"message":"private text"}}"#
         check_blocked_read("$reply\n")?
         let output = std.sys.Stdio.Capture.stdout_text()?
@@ -112,14 +112,14 @@ test "an editor refusal does not fall back to disk or relay its error" {
 }
 
 test "cancellation and a finite deadline release a pending editor read" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference, DirectDelivery } {
         let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}"#
         check_blocked_read("$cancel\n")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("cancelled")
         assert !output.contains("session/update")
     }
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, std.tasks.PoolTasks, NoInference, DirectDelivery } {
         std.sys.Clock.TestControl.set_step(std.time.seconds(2))
         check_blocked_read("")?
         assert std.sys.Stdio.Capture.stdout_text()?.contains("timed out")
@@ -127,7 +127,7 @@ test "cancellation and a finite deadline release a pending editor read" {
 }
 
 test "an editor read completes while the next model changes" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test, DirectDelivery } {
         let menu = acp.ModelMenu {
             options: [
                 acp.ModelOption { model: "a", name: "A (work)", modes: ["high"], default_mode: "high" },

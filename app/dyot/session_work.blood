@@ -121,6 +121,7 @@ priv fn result_code(view: SessionView) -> u8 {
     if state.status == "uncertain" || state.status == "saved_unverified" || state.activity == "failed" { return 4 }
     if state.status == "ready_for_review" && view.project_state == "baseline" { return 0 }
     if state.status == "verified" && view.project_state == "candidate" { return 0 }
+    if state.status == "baseline_observed" && view.project_state == "baseline" { return 0 }
     if (state.status == "explanation" || state.status == "already_correct") && view.project_state == "baseline" { return 0 }
     if state.status == "failed" { return 1 }
     3

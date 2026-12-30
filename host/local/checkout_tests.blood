@@ -1,0 +1,125 @@
+namespace localfiles
+
+priv fn checkout_child(parent: str, name: str) -> str needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let dir = open_root(parent)?
+    defer std.os.DirFd.close_quiet(move dir)
+    dir.mkdir_at_bytes(std.bytes.of_str(name), 448)?
+    "$parent/$name"
+}
+
+priv fn checkout_refused(root: str) -> bool needs { std.os.Libc } {
+    let result: Option<CheckoutWriter> = try acquire_checkout(root)
+    match move result {
+        .Some(writer) => { release_checkout(move writer); false },
+        .None => true
+    }
+}
+
+test "one checkout excludes sibling package writers while unrelated roots and reads proceed" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let outer = std.os.temp_dir(changes_test_parent()?, "checkout")?
+        defer std.os.remove_all(outer)?
+        let outer_dir = open_root(outer)?
+        defer std.os.DirFd.close_quiet(move outer_dir)
+        outer_dir.mkdir_at_bytes(std.bytes.of_str(".git"), 448)?
+        let first = checkout_child(outer, "first")?
+        let second = checkout_child(outer, "second")?
+        let left = changes_project(first)?
+        let right = changes_project(second)?
+        let independent = std.os.temp_dir(changes_test_parent()?, "independent")?
+        defer std.os.remove_all(independent)?
+        let other = changes_project(independent)?
+        {
+            let writer = acquire_checkout(first)?
+            defer release_checkout(move writer)
+            assert checkout_refused(first) && checkout_refused(second) && checkout_refused(outer)
+            let parallel = acquire_checkout(independent)?
+            defer release_checkout(move parallel)
+            assert capture_declared(first)? == left && capture_declared(second)? == right
+            assert capture_declared(independent)? == other
+        }
+        let retry = acquire_checkout(second)?
+        release_checkout(move retry)
+    }
+}
+
+test "an outer Blood workspace is shared by all of its selected packages" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let outer = std.os.temp_dir(changes_test_parent()?, "workspace-owner")?
+        defer std.os.remove_all(outer)?
+        let first = checkout_child(outer, "first")?
+        let second = checkout_child(outer, "second")?
+        let _ = changes_project(first)?
+        let _ = changes_project(second)?
+        let dir = open_root(outer)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, "workspace.blood", "Workspace { toolchain: \"${identity.BLOOD_VERSION}\", members: [\"first\", \"second\"] }")?
+        let writer = acquire_checkout(first)?
+        defer release_checkout(move writer)
+        assert checkout_refused(second) && checkout_refused(outer)
+    }
+}
+
+test "pending ancestor and declared member saves cannot be bypassed through another root" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let outer = std.os.temp_dir(changes_test_parent()?, "obligation")?
+        defer std.os.remove_all(outer)?
+        let first = checkout_child(outer, "first")?
+        let second = checkout_child(outer, "second")?
+        let _ = changes_project(first)?
+        let _ = changes_project(second)?
+        let dir = open_root(outer)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, "workspace.blood", "Workspace { toolchain: \"${identity.BLOOD_VERSION}\", members: [\"first\", \"second\"] }")?
+        let project = capture_declared(outer)?
+        create_at(dir, APPLY_MARKER, "unsettled outer save")?
+        assert checkout_refused(first)
+        assert capture_declared(first)?.files.len() > 0
+        dir.unlink_at(APPLY_MARKER, 0)?
+        let child = open_root(first)?
+        defer std.os.DirFd.close_quiet(move child)
+        create_at(child, APPLY_MARKER, "unsettled member save")?
+        let writer = acquire_checkout(outer)?
+        defer release_checkout(move writer)
+        let refused: Option<()> = try confirm_checkout_project(writer, project)
+        assert refused.is_none()
+        assert read_application_file(child, APPLY_MARKER)? == "unsettled member save"
+    }
+}
+
+test "a replaced root cannot borrow the old directory lock or write through its reviewed identity" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let outer = std.os.temp_dir(changes_test_parent()?, "replace-checkout")?
+        defer std.os.remove_all(outer)?
+        let root = checkout_child(outer, "selected")?
+        let project = changes_project(root)?
+        let writer = acquire_checkout(root)?
+        defer release_checkout(move writer)
+        let id = identify_checkout(writer)?
+        let parent = open_root(outer)?
+        defer std.os.DirFd.close_quiet(move parent)
+        parent.rename_at_bytes(std.bytes.of_str("selected"), parent, std.bytes.of_str("old"))?
+        let replacement = checkout_child(outer, "selected")?
+        let before = changes_project(replacement)?
+        let invalid: Option<()> = try confirm_checkout(writer)
+        assert invalid.is_none()
+        let invalid_write: Option<()> = try guarded_replace(replacement, changed_rule(project), .Some(id))
+        assert invalid_write.is_none()
+        assert capture_declared(replacement)? == before
+    }
+}
+
+test "a writable outer boundary controlled by another writer is refused before a save" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "permissive-checkout")?
+        defer std.os.remove_all(root)?
+        let _ = changes_project(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        std.os.fchmod(dir.raw_fd(), 511)?
+        assert checkout_refused(root)
+        std.os.fchmod(dir.raw_fd(), 448)?
+        let writer = acquire_checkout(root)?
+        release_checkout(move writer)
+    }
+}

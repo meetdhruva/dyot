@@ -5,7 +5,7 @@ pub fn serve_project_agent(root: str, menu: Option<acp.ModelMenu>)
     fails { std.sys.IoError, InvalidRoot, InvalidMenu }
 {
     let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
-    serve_adapter(root, mut adapter, true)?
+    provide { NoHistory, NoHistoryWork, DirectDelivery } { serve_adapter(root, mut adapter, true)? }
 }
 
 priv fn review_content(root: str, review: Review) -> Option<str> {
@@ -27,7 +27,7 @@ priv fn review_content(root: str, review: Review) -> Option<str> {
 }
 
 priv fn compare_review(mut adapter: acp.Adapter, session_id: str, review: Review, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     for change in review.changes {
         match compare_editor_with_cancellation(mut adapter, session_id, SelectedFile { path: change.path.clone(), saved: change.before.clone() }, usage, true, mut reader, mut poller)? {
@@ -38,13 +38,13 @@ priv fn compare_review(mut adapter: acp.Adapter, session_id: str, review: Review
 }
 
 priv fn stop_review(mut adapter: acp.Adapter, session_id: str, message: str, usage: Option<Usage>)
-    needs { std.sys.Stdio } fails { std.sys.IoError }
+    needs { Delivery } fails { std.sys.IoError }
 {
     finish_prompt(mut adapter, session_id, with_usage("$message No saved changes were applied.", usage))?
 }
 
 priv fn await_permission(mut adapter: acp.Adapter, session_id: str, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     let started = std.sys.Clock.now()
     let limit: u64 = 60000000000
@@ -63,8 +63,8 @@ priv fn await_permission(mut adapter: acp.Adapter, session_id: str, usage: Optio
             },
             .Closed => { return .Closed },
             .Cancel { eof } => {
-                write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
-                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
+                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
                 if eof { return .Closed }
                 return .Stopped
             }
@@ -73,11 +73,11 @@ priv fn await_permission(mut adapter: acp.Adapter, session_id: str, usage: Optio
 }
 
 priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval, Confirmation } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval, Confirmation } fails { std.sys.IoError }
 {
     let .Some(review) = answer.review else {
         if answer.text.is_empty() {
-            if adapter.fail_prompt(session_id, "The investigation returned no outcome.") is .Some(json) { write_line(json)? }
+            if adapter.fail_prompt(session_id, "The investigation returned no outcome.") is .Some(json) { Delivery.write(json)? }
             return false
         }
         finish_prompt(mut adapter, session_id, answer.text)?
@@ -122,13 +122,13 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
                 }
             },
             .AskDecision => {
-                if !answer.text.is_empty() { write_line(acp.encode_text_update(session_id, with_usage(answer.text, answer.usage)))? }
+                if !answer.text.is_empty() { Delivery.write(acp.encode_text_update(session_id, with_usage(answer.text, answer.usage)))? }
                 let .Some(request) = adapter.request_permission(content) else {
                     let _ = owner.advance(binding, .Stop)
                     stop_review(mut adapter, session_id, "Could not request permission.", answer.usage)?
                     return false
                 }
-                write_line(request)?
+                Delivery.write(request)?
                 match await_permission(mut adapter, session_id, answer.usage, mut reader, mut poller)? {
                     .Matched => { let .Ok(_) = owner.advance(binding, .Decision(true)) else { return false } },
                     .Stopped => { let _ = owner.advance(binding, .Decision(false)); return false },
@@ -146,8 +146,8 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
             .Closed => { let _ = owner.advance(binding, .Stop); return true },
             .Cancel { eof } => {
                 let _ = owner.advance(binding, .Stop)
-                write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
-                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
+                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
                 return eof
             }
         }
@@ -158,19 +158,19 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
     }
     let applied = Approval.apply(review.payload, move permit) catch {
         PromptError { message } => {
-            if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+            if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
             return false
         }
     }
     if applied.record.is_empty() {
-        if adapter.fail_prompt(session_id, "The apply operation returned no outcome. Inspect saved files before retrying.") is .Some(json) { write_line(json)? }
+        if adapter.fail_prompt(session_id, "The apply operation returned no outcome. Inspect saved files before retrying.") is .Some(json) { Delivery.write(json)? }
         return false
     }
     confirm_saved(mut adapter, session_id, applied, answer.usage, mut reader, mut poller)?
 }
 
 priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Block>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation } fails { std.sys.IoError }
 {
     let choice = adapter.model_choice()
     scope(max_concurrency = 1) {
@@ -185,7 +185,7 @@ priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, b
                 let answer = match std.tasks.Task.join(move task) {
                     .Ok(result) => result,
                     .Err(PromptError { message }) => {
-                        if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                        if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
                         return false
                     }
                 }
@@ -198,8 +198,8 @@ priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, b
                     let abandoned = move pending
                     pending = .None
                     cancel_pending(move abandoned)
-                    write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
-                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                    Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
+                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
                     return eof
                 }
             }

@@ -109,6 +109,7 @@ pub enum SessionEvent {
     Reserve(u64)
     Settle(inference.TokenUsage)
     Offer { review: ProjectOffer, digest: str }
+    RecoveryBaseline { approval: str, project: str }
     SaveStarted(str)
     Saved { receipt: str, verified: bool }
     Confirmed { saved: str, verified: str }
@@ -222,6 +223,7 @@ priv fn record_observation(mut state: SessionState, offer: ProjectOffer, digest:
 }
 
 pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionState fails { Rejected } {
+    if event is .RecoveryBaseline { approval, project } { return observe_session_baseline(previous, approval, project)? }
     let state = previous.clone()
     state.observed_usage = .None
     state.sequence = previous.sequence.checked_add(1) catch { std.Overflow { .. } => fail Rejected { message: "session event index exhausted" } }

@@ -1,0 +1,72 @@
+namespace acp
+
+pub fn Adapter.with_history(menu: Option<ModelMenu>) -> Option<Adapter> {
+    let .Some(adapter) = Adapter.configured(menu) else { return .None }
+    adapter.history_enabled = true
+    .Some(move adapter)
+}
+
+priv fn valid_history_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 255 { return false }
+    for scalar in value.chars() { if scalar < 32 || scalar == 127 { return false } }
+    true
+}
+
+priv fn optional_history_text(params: std.json.DocNode, key: str) -> Option<Option<str>> {
+    let .Some(value) = params.get(key) else { return .Some(.None) }
+    if value.is_null() { return .Some(.None) }
+    let .Some(text) = value.as_str() else { return .None }
+    if !valid_history_id(text) { return .None }
+    .Some(.Some(text))
+}
+
+priv fn history_request(mut adapter: Adapter, method: str, params: std.json.DocNode, id: Option<Id>) -> Event {
+    if !adapter.history_enabled { return .Reply(encode_error(id, -32601, "Session history is unavailable")) }
+    if adapter.phase != .Ready && adapter.phase != .Idle { return .Reply(encode_error(id, -32600, "Wait for the active session operation")) }
+    if !unique_fields(params) { return .Reply(encode_error(id, -32602, "Invalid history parameters")) }
+    let .Some(request_id) = id else { return .Ignore }
+    if method == "session/list" {
+        let .Some(cwd) = optional_history_text(params, "cwd") else { return .Reply(encode_error(id, -32602, "Invalid cwd")) }
+        if cwd is .Some(path) && !path.starts_with("/") { return .Reply(encode_error(id, -32602, "cwd must be absolute")) }
+        let .Some(cursor) = optional_history_text(params, "cursor") else { return .Reply(encode_error(id, -32602, "Invalid cursor")) }
+        return .ListSessions { id: request_id.clone(), cwd: cwd.clone(), cursor: cursor.clone() }
+    }
+    let .Some(cwd) = get_string(params, "cwd") else { return .Reply(encode_error(id, -32602, "Missing cwd")) }
+    let .Some(session_id) = get_string(params, "sessionId") else { return .Reply(encode_error(id, -32602, "Missing sessionId")) }
+    if !cwd.starts_with("/") || cwd.contains("\u{0}") || !valid_history_id(session_id) { return .Reply(encode_error(id, -32602, "Invalid session binding")) }
+    if params.get("mcpServers") is .Some(servers) {
+        if !(method == "session/resume" && servers.is_null()) && (!servers.is_array() || servers.len() != 0) { return .Reply(encode_error(id, -32602, "Only empty mcpServers are supported")) }
+    } else if method == "session/load" { return .Reply(encode_error(id, -32602, "Missing mcpServers")) }
+    if nonempty_history_array(params, "additionalDirectories") || has_value(params, "systemPrompt") || nonempty_history_array(params, "configOptions") {
+        return .Reply(encode_error(id, -32602, "Only the preauthorized root and empty mcpServers are supported"))
+    }
+    adapter.pending_id = .Some(request_id.clone())
+    adapter.pending_read = .None
+    adapter.pending_permission = .None
+    adapter.phase = .Opening
+    .LoadSession { id: request_id.clone(), session_id, cwd, replay: method == "session/load" }
+}
+
+pub fn Adapter.loaded_session(mut adapter: Adapter, session_id: str) -> Option<str> {
+    let .Some(_) = adapter.open_session(session_id) else { return .None }
+    let controls = match adapter.menu { .Some(menu) => "\"configOptions\":${menu.encode_options()}", .None => "" }
+    .Some("{$controls}")
+}
+
+
+pub fn Adapter.restore_model(mut adapter: Adapter, choice: Option<ModelChoice>) -> bool {
+    if adapter.menu.is_none() { return choice.is_none() }
+    let .Some(picked) = choice else { return false }
+    let .Some(menu) = adapter.menu else { return false }
+    let current = menu.clone()
+    current.current = picked.clone()
+    if !current.valid() { return false }
+    adapter.menu = .Some(move current)
+    true
+}
+
+
+priv fn nonempty_history_array(node: std.json.DocNode, key: str) -> bool {
+    let .Some(value) = node.get(key) else { return false }
+    !value.is_null() && (!value.is_array() || value.len() != 0)
+}

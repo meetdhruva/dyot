@@ -21,7 +21,7 @@ layer Outputs(scratch: str): runtime.Output needs { std.os.Libc } {
 priv fn validate_paths(options: dyotcli.Options) needs { std.os.Libc } fails { runtime.Rejected } {
     try {
         localfiles.validate_root(options.root)?
-        let project = options.mode is .Solve | .Apply | .Tui || options.agent
+        let project = options.mode is .Solve | .Apply | .Tui || options.agent || (options.mode == .Recover && !options.session_dir.is_empty())
         if project || options.mode is .Verify | .CheckReceipt | .Edit {
             localfiles.validate_root(options.scratch)?
             let source = std.os.physical_path(options.root)?.lower()

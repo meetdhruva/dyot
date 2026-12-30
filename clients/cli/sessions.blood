@@ -15,13 +15,13 @@ priv fn session_command(mode: Mode) -> bool { mode is .Init | .Sessions | .Show 
 
 priv fn session_flag(mode: Mode, flag: str) -> bool {
     match flag {
-        "--session-dir" => session_command(mode) || mode is .Run | .Solve | .Apply | .Acp | .Tui,
+        "--session-dir" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover | .Acp | .Tui,
         "--offset" => mode is .Show | .Sessions,
         "--request-id" => mode is .Run | .Solve | .Apply | .Show | .Fork,
-        "--scope" => mode is .Run | .Solve | .Apply | .Acp | .Stop | .Fork | .Tui,
-        "--revision" => mode is .Run | .Solve | .Apply | .Stop | .Fork,
-        "--resume" => mode is .Run | .Solve | .Apply | .Tui,
-        "--json" => session_command(mode) || mode is .Run | .Solve | .Apply,
+        "--scope" => mode is .Run | .Solve | .Apply | .Recover | .Acp | .Stop | .Fork | .Tui,
+        "--revision" => mode is .Run | .Solve | .Apply | .Recover | .Stop | .Fork,
+        "--resume" => mode is .Run | .Solve | .Apply | .Recover | .Tui,
+        "--json" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover,
         "--read-only" => mode is .Run | .Solve,
         _ => false
     }
@@ -66,6 +66,12 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
         fail Invalid { message: "--request-id must use 1 through ${runtime.MAX_REQUEST_ID_BYTES} ASCII letters, digits, dots, underscores or hyphens." }
     }
     if !persistent {
+        if options.json && options.mode != .Doctor {
+            fail Invalid { message: "This command uses --json only with a session directory." }
+        }
+        if options.mode == .Recover && (!options.compiler.is_empty() || !options.scratch.is_empty()) {
+            fail Invalid { message: "Recovery uses --compiler and --scratch only with a session directory." }
+        }
         for flag in ["--request-id", "--scope", "--revision", "--resume", "--read-only"] {
             if seen.contains(flag) { fail Invalid { message: "Session options require --session-dir." } }
         }
@@ -104,6 +110,9 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
         if !options.agent || options.scope.is_empty() {
             fail Invalid { message: "Persistent ACP requires --agent and --scope." }
         }
+    }
+    if options.mode == .Recover && (options.scope.is_empty() || options.objective.is_empty() || options.revision == 0) {
+        fail Invalid { message: "Retained recovery requires --scope, --resume and --revision." }
     }
     if options.mode is .Solve | .Apply {
         if options.request_id.is_empty() || options.scope.is_empty() {

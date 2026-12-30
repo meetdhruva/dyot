@@ -87,17 +87,3 @@ layer VerifyEditorChanges(paths: ProjectPaths): acpstdio.Confirmation
         "Verified ${saved.changed_files.len()} saved files. All ${saved.evidence.tests.len()} tests passed on saved inputs. Recovery copies are in ${preview_value(saved.recovery, 0)}.\n\n```json\n${escape_markdown_json(std.json.encode(saved))}\n```"
     }
 }
-
-priv fn serve_project(options: dyotcli.Options, session: inferencehttp.Session)
-    needs { std.sys.Stdio, std.sys.Poll, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
-    fails { hosted.InvalidSelection, std.sys.IoError, acpstdio.InvalidRoot }
-{
-    let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(session.selection())?) } else { .None }
-    let paths = project_paths(options)
-    provide { ProjectEditor(paths, session, options.allow_model_switch), SaveEditorChanges(paths), VerifyEditorChanges(paths) } {
-        acpstdio.serve_project_agent(options.root, menu) catch {
-            acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot build valid model options for this session." },
-            _ => ?
-        }
-    }
-}

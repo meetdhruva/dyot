@@ -5,7 +5,7 @@ layer PassthroughConfirmation: Confirmation {
 }
 
 priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval } fails { std.sys.IoError }
 {
     provide { PassthroughConfirmation } {
         approve_project_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
@@ -79,7 +79,7 @@ priv fn permission_reply(option: str) -> str {
 }
 
 priv fn complete_review(input: str) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval } fails { std.sys.IoError }
 {
     let adapter = review_adapter()
     let reader = Reader.new()
@@ -97,7 +97,7 @@ priv fn first_reads() -> str { "${read_reply(1, "first saved")}${read_reply(2, "
 priv fn all_reads() -> str { "${first_reads()}${permission_reply("allow_once")}${read_reply(4, "first saved")}${read_reply(5, "second saved")}" }
 
 test "multi file approval exposes exact diffs and applies after two buffer rounds" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, ApplyReviewed } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, ApplyReviewed, DirectDelivery } {
         assert !complete_review(all_reads())?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("Applied two reviewed saved-file changes.")
@@ -111,7 +111,7 @@ test "multi file approval exposes exact diffs and applies after two buffer round
 }
 
 test "declined permission never applies" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         assert !complete_review("${first_reads()}${permission_reply("reject_once")}")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("declined or invalid")
@@ -121,21 +121,21 @@ test "declined permission never applies" {
 }
 
 test "second file unsaved buffer blocks permission and stale post approval buffer blocks apply" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         assert !complete_review("${read_reply(1, "first saved")}${read_reply(2, "private unsaved")}")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("editor and saved file differ")
         assert !output.contains("session/request_permission")
         assert !output.contains("private unsaved")
     }
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         assert !complete_review("${first_reads()}${permission_reply("allow_once")}${read_reply(4, "first saved")}${read_reply(5, "private changed")}")?
         assert std.sys.Stdio.Capture.stdout_text()?.contains("editor and saved file differ")
     }
 }
 
 test "buffered cancellation after final validation prevents late apply" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}"#
         assert !complete_review("${all_reads()}$cancel\n")?
         let output = std.sys.Stdio.Capture.stdout_text()?
@@ -150,7 +150,7 @@ test "missing editor reads and invalid reviews withhold writes" {
     assert review_content("/tmp/project", review).is_none()
     let duplicate = Review { changes: [Change { path: "/tmp/project/a", before: "x", after: "y" }, Change { path: "/tmp/project/a", before: "x", after: "z" }], payload: "opaque" }
     assert review_content("/tmp/project", duplicate).is_none()
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         let adapter = review_adapter()
         adapter.reads_enabled = false
         let reader = Reader.new()
@@ -173,13 +173,13 @@ layer EndedInput: std.sys.Poll {
 }
 
 test "EOF during permission and after final buffer validation prevents apply" {
-    provide { std.sys.Stdio.Capture, EndedInput, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, EndedInput, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         assert complete_review(first_reads())?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("cancelled")
         assert output.contains("No saved changes were applied")
     }
-    provide { std.sys.Stdio.Capture, EndedInput, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, EndedInput, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         assert complete_review(all_reads())?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("cancelled")
@@ -199,7 +199,7 @@ layer AgentInvestigation: Prompt {
 }
 
 test "agent investigation does not select a file even with editor read capability" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.tasks.PoolTasks, BufferedInput, AgentInvestigation, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.tasks.PoolTasks, BufferedInput, AgentInvestigation, NeverApply, DirectDelivery } {
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true}}}}"#)
         std.sys.Stdio.Capture.feed_text("\n")
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}"#)
@@ -215,7 +215,7 @@ test "agent investigation does not select a file even with editor read capabilit
 }
 
 test "empty investigation outcomes are errors" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         let adapter = review_adapter()
         let reader = Reader.new()
         let poller = std.sys.Poll.open()?
@@ -233,7 +233,7 @@ layer EmptyApply: Approval {
 }
 
 test "empty apply outcome is an error without claiming no changes" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, EmptyApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, EmptyApply, DirectDelivery } {
         assert !complete_review(all_reads())?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("apply operation returned no outcome")
@@ -243,7 +243,7 @@ test "empty apply outcome is an error without claiming no changes" {
 }
 
 test "the editor cannot approve a displayed diff that differs from the reviewed payload" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         let adapter = review_adapter()
         let reader = Reader.new()
         reader.chunk.push_str(all_reads())

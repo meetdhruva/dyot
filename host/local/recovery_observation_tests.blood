@@ -1,0 +1,45 @@
+namespace localfiles
+
+test "retained save observation distinguishes baseline partial candidate and user edits" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "observe-save")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "observe-retained")?
+        defer std.os.remove_all(scratch)?
+        let original = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(original), domain.Change { path: "src/second.blood", before: "pub const LIMIT: u64 = 2", after: "pub const LIMIT: u64 = 3" }]
+        let before = original.manifest().digest()
+        let candidate = original.stage_trial(scratch, changes)?
+        let after = capture_declared(candidate)?.manifest().digest()
+        let recovery = fresh_directory(scratch)?
+        prepare_recovery(original, recovery, changes, "{}")?
+        let journal = application_journal(original, root, recovery, changes)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, APPLY_MARKER, std.json.encode(journal))?
+        assert observe_reviewed_save(root, changes, before, after, "{}")?.state == "baseline"
+        guarded_replace(root, changes[0])?
+        assert observe_reviewed_save(root, changes, before, after, "{}")?.state == "partial"
+        let partial_finish: Option<()> = try finish_reviewed_observation(root, changes, before, after, "{}")
+        assert partial_finish.is_none()
+        assert read_source(root, changes[0].path, 1024)? == changes[0].after
+        guarded_replace(root, domain.Change { path: changes[1].path.clone(), before: changes[1].before.clone(), after: "user edit" })?
+        let edited: Option<SaveObservation> = try observe_reviewed_save(root, changes, before, after, "{}")
+        assert edited.is_none()
+        assert read_source(root, changes[1].path, 1024)? == "user edit"
+        guarded_replace(root, domain.Change { path: changes[1].path.clone(), before: "user edit", after: changes[1].after.clone() })?
+        assert observe_reviewed_save(root, changes, before, after, "{}")?.state == "candidate"
+        let wrong: Option<SaveObservation> = try observe_reviewed_save(root, changes, before, after, "{\"other\":true}")
+        assert wrong.is_none()
+        {
+            let owner = acquire_checkout(root)?
+            defer release_checkout(move owner)
+            let busy: Option<()> = try finish_reviewed_observation(root, changes, before, after, "{}")
+            assert busy.is_none()
+            assert has_entry(dir, APPLY_MARKER)?
+        }
+        finish_reviewed_observation(root, changes, before, after, "{}")?
+        assert !has_entry(dir, APPLY_MARKER)?
+        assert capture_declared(root)?.manifest().digest() == after
+    }
+}

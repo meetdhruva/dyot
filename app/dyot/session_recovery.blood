@@ -1,0 +1,93 @@
+namespace dyot
+
+priv fn recovery_receipt(plan: runtime.RepairPlan, approval: str, recovery: str) -> SaveResult {
+    let paths: Vec<str> = []
+    for change in plan.changes { paths.push(change.path.clone()) }
+    SaveResult {
+        status: "saved_unverified", approval_sha256: approval.clone()
+        initial_project_sha256: plan.project_sha256.clone()
+        saved_project_sha256: plan.evidence.candidate_sha256.clone()
+        compiler_sha256: plan.compiler_sha256.clone()
+        evidence: plan.evidence.clone(), changed_files: paths, recovery: recovery.clone()
+    }
+}
+
+priv fn validate_recovery_receipt(saved: SaveResult, plan: runtime.RepairPlan, approval: str) fails { runtime.Rejected } {
+    let expected = recovery_receipt(plan, approval, saved.recovery)
+    if saved.status != expected.status || saved.approval_sha256 != expected.approval_sha256 || saved.initial_project_sha256 != expected.initial_project_sha256 || saved.saved_project_sha256 != expected.saved_project_sha256 || saved.compiler_sha256 != expected.compiler_sha256 || saved.evidence != expected.evidence || saved.changed_files != expected.changed_files {
+        fail runtime.Rejected { message: "the retained receipt does not match the approved candidate and compiler proof" }
+    }
+}
+
+priv fn recover_retained_session(store: sessionstore.Store, options: dyotcli.Options) -> runtime.SessionState
+needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+fails { runtime.Rejected } {
+    if options.scope.is_empty() { fail runtime.Rejected { message: "recovery requires an explicit retained scope" } }
+    require_scope(store, options)?
+    let writer = sessionstore.acquire(store)?
+    defer sessionstore.Writer.release(move writer)
+    let state = sessionstore.show(store, options.objective)?
+    runtime.validate_session_recovery(state, options.objective, options.revision, options.approval)?
+    let paths = project_paths(options)
+    if paths.root != store.scope.root { fail runtime.Rejected { message: "recovery requires the original bound project" } }
+    let body = sessionstore.artifact(store, state.review_sha256)?
+    let plan = runtime.read_approved(body, options.approval)?
+    if plan.root != paths.root || plan.project_sha256 != state.baseline_sha256 || plan.evidence.candidate_sha256 != state.candidate_sha256 {
+        fail runtime.Rejected { message: "the retained review differs from the session's approved inputs" }
+    }
+    let files = localfiles.capture_declared(paths.root) catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "the recovery project inputs are unavailable" }
+    }
+    let compiler_sha256 = localfiles.compiler_sha256(paths.compiler) catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "the retained compiler is unavailable" }
+    }
+    let inverse: Vec<domain.Change> = []
+    for change in plan.changes {
+        let .Some(source) = files.source(change.path) else { fail runtime.Rejected { message: "a retained recovery target is missing" } }
+        if source == change.after { inverse.push(domain.Change { path: change.path.clone(), before: change.after.clone(), after: change.before.clone() }) }
+        else if source != change.before { fail runtime.Rejected { message: "a recovery target contains a user edit. Source was preserved" } }
+    }
+    let baseline = runtime.changed_manifest(files.manifest(), inverse)?
+    plan.validate(paths.root, baseline, compiler_sha256)?
+    let captured = CapturedProject { paths: paths.clone(), files, compiler_sha256 }
+
+    if captured.compiler_sha256 != plan.compiler_sha256 { fail runtime.Rejected { message: "recovery requires the exact retained compiler" } }
+    let observed = localfiles.observe_reviewed_save(paths.root, plan.changes, plan.project_sha256, plan.evidence.candidate_sha256, body) catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "save observation is unavailable. Keep the session unresolved and inspect retained copies" }
+    }
+    if observed.state == "partial" {
+        fail runtime.Rejected { message: "only part of the reviewed change is present. Source was preserved. Inspect the exact marker and use the separately authorized rollback flow or keep this save unresolved" }
+    }
+    if observed.state == "baseline" {
+        if state.pending != "save" { fail runtime.Rejected { message: "the saved receipt and current baseline disagree. Keep the session unresolved" } }
+        localfiles.finish_reviewed_observation(paths.root, plan.changes, plan.project_sha256, plan.evidence.candidate_sha256, body) catch {
+            localfiles.Refused { message } => fail runtime.Rejected { message },
+            std.os.Errno { .. } => fail runtime.Rejected { message: "could not retire the exact baseline marker. Keep the save unresolved" }
+        }
+        confirm_inputs(captured)?
+        return sessionstore.record(store, state, .RecoveryBaseline { approval: options.approval.clone(), project: plan.project_sha256.clone() })?
+    }
+    if observed.state != "candidate" { fail runtime.Rejected { message: "the project differs from the approved baseline and candidate. User edits were preserved" } }
+    let unverified = state.clone()
+    let receipt: SaveResult = if state.pending == "save" {
+        let saved = recovery_receipt(plan, options.approval, observed.recovery)
+        let encoded = std.json.encode(saved)
+        unverified = sessionstore.record(store, state, .Saved { receipt: identity.sha256(encoded), verified: false }, encoded)?
+        saved
+    } else {
+        let retained = sessionstore.artifact(store, state.save_sha256)?
+        std.json.decode<SaveResult>(retained) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "the retained saved receipt is invalid" } }
+    }
+    validate_recovery_receipt(receipt, plan, options.approval)?
+    localfiles.finish_reviewed_observation(paths.root, plan.changes, plan.project_sha256, plan.evidence.candidate_sha256, body) catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "could not retire the exact candidate marker. The save remains unverified" }
+    }
+    confirm_inputs(captured)?
+    let checked = verify_saved(paths, receipt.clone())?
+    let encoded = std.json.encode(checked)
+    sessionstore.record(store, unverified, .Confirmed { saved: unverified.save_sha256.clone(), verified: identity.sha256(encoded) }, encoded)?
+}

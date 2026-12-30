@@ -180,3 +180,15 @@ test "session detection examines flags without interpreting their operands" {
     missing.push("--")
     assert (try parse(missing)).is_err()
 }
+
+test "retained recovery requires the approved identity and paths without accepting model flags" {
+    let args: Vec<str> = ["recover", "--session-dir", "/private/sessions", "--scope", SESSION_SCOPE, "--resume", SESSION_OBJECTIVE, "--revision", "2", "--approval", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--json"]
+    let selection = parse(args)?
+    assert selection.mode == .Recover && selection.json && selection.scope == SESSION_SCOPE
+    for name in ["--session-dir", "--scope", "--resume", "--revision", "--approval", "--root", "--scratch", "--compiler"] {
+        assert (try parse(omit_session_flag(args, name))).is_err()
+    }
+    assert (try parse(set_session_flag(args, "--provider", "openai"))).is_err()
+    assert (try parse(set_session_flag(args, "--request-id", "again"))).is_err()
+    assert (try parse(["recover", "--root", "/work/demo", "--approval", selection.approval.clone(), "--json"])).is_err()
+}

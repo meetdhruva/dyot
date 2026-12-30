@@ -1,0 +1,104 @@
+namespace dyot
+
+priv fn seed_recovery_save(store: sessionstore.Store, paths: ProjectPaths) -> runtime.SessionState
+needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected } {
+    let input = capture_inputs(paths)?
+    let change = domain.Change { path: "rules.blood", before: input.files.source("rules.blood") ?? "missing", after: "namespace sample\npub fn included(n: u64) -> bool { n < 8 }\n" }
+    let project = input.files.manifest()
+    let plan = runtime.RepairPlan {
+        root: paths.root.clone(), project_sha256: project.digest(), compiler_sha256: input.compiler_sha256.clone(), tests: "rules_tests.blood", changes: [change.clone()]
+        evidence: runtime.ProjectProof { baseline_sha256: project.digest(), candidate_sha256: runtime.changed_manifest(project, [change])?.digest(), suites: ["rules_tests.blood"], tests: ["rules_tests.blood > sample.boundary"], failed_before: ["rules_tests.blood > sample.boundary"] }
+    }
+    let offer = runtime.ProjectOffer { status: "ready_for_review", summary: "Recorded fixture", model: "fixture", model_calls: 0, prompt_tokens: 0, output_tokens: 0, route: .None, review: .Some(plan.clone()), approval_sha256: plan.digest() }
+    let writer = sessionstore.acquire(store)?
+    defer sessionstore.Writer.release(move writer)
+    let initial = sessionstore.admit(store, writer, runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "review", input_sha256: identity.sha256("review"), task: "Repair the boundary", route: "offline", project_sha256: project.digest() })?
+    let body = std.json.encode(offer)
+    let ready = sessionstore.record(store, initial.state, .Offer { review: offer, digest: identity.sha256(body) }, body)?
+    let admitted = sessionstore.admit(store, writer, runtime.SessionRequest { kind: .Apply, scope: store.scope.scope.clone(), request_id: "save", objective_id: ready.objective_id.clone(), expected_revision: ready.revision, input_sha256: identity.sha256("save"), approval: plan.digest() })?
+    sessionstore.record(store, admitted.state, .SaveStarted(plan.digest()))?
+}
+
+test "retained session recovery preserves baseline and refuses stale grants without model work" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-project")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-session")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let paths = ProjectPaths { root: project.clone(), scratch: scratch.clone(), compiler: std.os.physical_path("/usr/bin/true")? }
+        let state = seed_recovery_save(store, paths)?
+        let options = dyotcli.parse(["--help"])?
+        options.mode = .Recover
+        options.root = project.clone()
+        options.scratch = scratch.clone()
+        options.compiler = paths.compiler.clone()
+        options.session_dir = records.clone()
+        options.scope = store.scope.scope.clone()
+        options.objective = state.objective_id.clone()
+        options.revision = state.revision
+        options.approval = state.approval_sha256.clone()
+        let held = sessionstore.show(store, options.objective)?
+        assert held.sequence == state.sequence && held.pending == "save"
+        let invalid = options.clone()
+        invalid.revision += 1
+        assert (try recover_retained_session(store, invalid)).is_err()
+        invalid.revision = state.revision
+        invalid.approval = identity.sha256("unapproved")
+        assert (try recover_retained_session(store, invalid)).is_err()
+        let before = localfiles.capture_declared(project)?.manifest().digest()
+        let observed = recover_retained_session(store, options)?
+        assert observed.status == "baseline_observed" && observed.pending.is_empty()
+        assert observed.model_calls == 0 && observed.prompt_tokens == 0 && observed.output_tokens == 0
+        assert localfiles.capture_declared(project)?.manifest().digest() == before
+        assert (try recover_retained_session(store, options)).is_err()
+    }
+}
+
+test "retained session recovery verifies saved candidate without writing or repeating model work" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-candidate")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-candidate-session")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-candidate-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        std.sys.Fs.write("$project/rules_tests.blood", std.bytes.of_str("namespace sample\ntest \"boundary\" { assert !included(8) }\n"))?
+        let compiler = std.os.env("DYOT_RECOVERY_TEST_COMPILER") catch { std.NotFound => "/usr/bin/true" }
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let paths = ProjectPaths { root: project.clone(), scratch: scratch.clone(), compiler: std.os.physical_path(compiler)? }
+        let state = seed_recovery_save(store, paths)?
+        let body = sessionstore.artifact(store, state.review_sha256)?
+        let plan = runtime.read_approved(body, state.approval_sha256)?
+        std.sys.Fs.write("$project/rules.blood", std.bytes.of_str(plan.changes[0].after))?
+        let options = dyotcli.parse(["--help"])?
+        options.mode = .Recover
+        options.root = project.clone()
+        options.scratch = scratch.clone()
+        options.compiler = paths.compiler.clone()
+        options.session_dir = records.clone()
+        options.scope = store.scope.scope.clone()
+        options.objective = state.objective_id.clone()
+        options.revision = state.revision
+        options.approval = state.approval_sha256.clone()
+        let before = localfiles.capture_declared(project)?.manifest().digest()
+        if compiler == "/usr/bin/true" {
+            assert (try recover_retained_session(store, options)).is_err()
+            let unverified = sessionstore.show(store, state.objective_id)?
+            assert unverified.status == "saved_unverified" && unverified.pending.is_empty()
+            let sequence = unverified.sequence
+            assert (try recover_retained_session(store, options)).is_err()
+            assert sessionstore.show(store, state.objective_id)?.sequence == sequence
+        } else {
+            let verified = recover_retained_session(store, options) catch { runtime.Rejected { message } => { assert message == "no verification error expected"; return } }
+            assert verified.status == "verified" && verified.pending.is_empty()
+        }
+        assert localfiles.capture_declared(project)?.manifest().digest() == before
+        let observed = sessionstore.show(store, state.objective_id)?
+        assert observed.model_calls == 0 && observed.prompt_tokens == 0 && observed.output_tokens == 0
+    }
+}

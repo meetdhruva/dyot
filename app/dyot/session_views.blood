@@ -68,9 +68,11 @@ priv fn session_project_state(store: sessionstore.Store, state: runtime.SessionS
 priv fn recommend(state: runtime.SessionState, project: str, occupied: bool) -> str {
     if !state.pending.is_empty() {
         if occupied && !state.stopped && state.status != "uncertain" { return "An action may be running. Inspect before attempting other work." }
+        if state.pending == "save" { return "Inspect the interrupted save. Use recover with this scope, revision and approval to reconcile it." }
         return "Reconcile the outstanding action. Its result is unknown. Do not repeat it."
     }
-    if state.status == "saved_unverified" { return "Check the saved files and retained originals. Verification has not completed." }
+    if state.status == "saved_unverified" { return "Use recover with the retained scope, revision and approval to retry verification without writing source." }
+    if state.status == "baseline_observed" && project == "baseline" { return "The baseline is present. Inspect before starting a new attempt." }
     if project == "unavailable" { return "Check access to the original project." }
     if project == "changed" { return "Review later edits and start a new attempt against the current files." }
     if state.stopped { return "Work stopped. Continue only with a new instruction." }

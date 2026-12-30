@@ -1,0 +1,222 @@
+namespace acpstdio
+
+pub const MAX_HISTORY_ITEMS: u64 = 2048
+pub const MAX_HISTORY_BYTES: u64 = 8388608
+
+@derive(Eq)
+pub struct HistoryContext {
+    session_id: str
+    objective_id: str = ""
+    attempt_id: str = ""
+    revision: u64 = 0
+    cwd: str
+}
+
+pub struct HistoryItem { session_update: str }
+
+pub struct HistoryRecord {
+    context: HistoryContext
+    complete: bool
+    model_choice: Option<acp.ModelChoice> = .None
+    updates: Vec<HistoryItem>
+}
+
+pub struct HistorySession { session_id: str, cwd: str, title: str = "", updated_at: str = "" }
+pub struct HistoryPage { sessions: Vec<HistorySession>, next_cursor: str = "" }
+
+pub shareable service History {
+    fn create(cwd: str) -> HistoryContext fails { PromptError }
+    fn list(cwd: Option<str>, cursor: Option<str>) -> HistoryPage fails { PromptError }
+    fn restore(session_id: str, cwd: str) -> HistoryRecord fails { PromptError }
+    fn authorize(context: HistoryContext) fails { PromptError }
+    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> HistoryContext fails { PromptError }
+    fn record(context: HistoryContext, update: HistoryItem) fails { PromptError }
+}
+
+layer NoHistory: History {
+    fn create(cwd: str) -> HistoryContext fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
+    fn list(cwd: Option<str>, cursor: Option<str>) -> HistoryPage fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
+    fn restore(session_id: str, cwd: str) -> HistoryRecord fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
+    fn authorize(context: HistoryContext) fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
+    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> HistoryContext fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
+    fn record(context: HistoryContext, update: HistoryItem) fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
+}
+
+pub shareable service Delivery {
+    fn write(json: str) fails { std.sys.IoError }
+}
+
+layer DirectDelivery: Delivery needs { std.sys.Stdio } {
+    fn write(json: str) fails { std.sys.IoError } { write_line(json)? }
+}
+
+priv fn history_io(message: str = "Invalid session update") fails { std.sys.IoError } {
+    fail std.sys.IoError { kind: .Other { code: 5 }, path: "Session history could not be committed or authorized. $message" }
+}
+
+priv fn record_delivery(context: HistoryContext, update: HistoryItem) needs { History } fails { std.sys.IoError } {
+    History.authorize(context) catch { PromptError { message } => history_io(message)? }
+    History.record(context, update) catch { PromptError { message } => history_io(message)? }
+}
+
+layer RecordedDelivery(context: HistoryContext): Delivery needs { std.sys.Stdio, History } {
+    fn write(json: str) fails { std.sys.IoError } {
+        let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => { history_io()?; return } }
+        let node = doc.root()
+        let method = acp.get_string(node, "method")
+        if method == .Some("session/update") || method == .Some("session/request_permission") {
+            let .Some(params) = node.get("params") else { history_io()?; return }
+            if acp.get_string(params, "sessionId") != .Some(context.session_id.clone()) { history_io()? }
+            if method == .Some("session/update") {
+                let .Some(update) = params.get("update") else { history_io()?; return }
+                record_delivery(context, HistoryItem { session_update: update.encode() })?
+            } else {
+                let .Some(tool) = params.get("toolCall") else { history_io()?; return }
+                let encoded = tool.encode()
+                let update = "{\"sessionUpdate\":\"tool_call\",${encoded[1..encoded.len()]}"
+                record_delivery(context, HistoryItem { session_update: update.clone() })?
+                write_line(history_update(context.session_id, update))?
+            }
+        }
+        write_line(json)?
+    }
+}
+
+priv fn history_update(session_id: str, update: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":$update}}"
+}
+
+pub fn user_history(blocks: Vec<acp.Block>) -> Vec<HistoryItem> {
+    let updates: Vec<HistoryItem> = []
+    for block in blocks {
+        let content = match block {
+            .Text(text) => "{\"type\":\"text\",\"text\":${std.json.encode(text)}}",
+            .ResourceLink { source_json, .. } => source_json.clone()
+        }
+        updates.push(HistoryItem { session_update: "{\"sessionUpdate\":\"user_message_chunk\",\"content\":$content}" })
+    }
+    move updates
+}
+
+priv fn valid_replay(item: HistoryItem) -> bool {
+    let doc = std.json.Doc.parse(item.session_update) catch { std.json.Bad { .. } => { return false } }
+    let node = doc.root()
+    if !acp.unique_fields(node) { return false }
+    let kind = acp.get_string(node, "sessionUpdate")
+    if kind == .Some("tool_call") || kind == .Some("tool_call_update") {
+        return acp.get_string(node, "toolCallId").is_some() && !node.get("options").is_some()
+    }
+    if kind != .Some("user_message_chunk") && kind != .Some("agent_message_chunk") { return false }
+    let .Some(content) = node.get("content") else { return false }
+    if !acp.unique_fields(content) { return false }
+    let content_type = acp.get_string(content, "type")
+    if content_type == .Some("text") { return acp.get_string(content, "text").is_some() }
+    kind == .Some("user_message_chunk") && content_type == .Some("resource_link") && acp.get_string(content, "uri").is_some() && acp.get_string(content, "name").is_some()
+}
+
+priv fn preflight(record: HistoryRecord, session_id: str, root: str) fails { PromptError } {
+    if !record.complete || record.context.session_id != session_id || record.context.cwd != root || record.updates.len() > MAX_HISTORY_ITEMS {
+        fail PromptError { message: "Complete authorized session history is unavailable. Inspect local work or start a new session." }
+    }
+    let bytes = 0u64
+    for item in record.updates {
+        if item.session_update.len() > acp.MAX_FRAME_BYTES - 1024 || !valid_replay(item) {
+            fail PromptError { message: "The saved conversation cannot be replayed completely." }
+        }
+        bytes += item.session_update.len()
+        if bytes > MAX_HISTORY_BYTES { fail PromptError { message: "Session history exceeds the replay limit. Inspect local work or start a new session." } }
+    }
+}
+
+priv fn encode_page(page: HistoryPage, root: str) -> str fails { PromptError } {
+    if page.sessions.len() > 100 || page.next_cursor.len() > 255 { fail PromptError { message: "Session page exceeds its bounds." } }
+    let ids = Set.new<str>()
+    let encoded = "{\"sessions\":["
+    for item in page.sessions {
+        if item.cwd != root || item.session_id.is_empty() || item.session_id.len() > 255 || item.title.len() > 4096 || item.updated_at.len() > 64 || !ids.insert(item.session_id.clone()) {
+            fail PromptError { message: "Invalid session page." }
+        }
+        if ids.len() > 1 { encoded.push(",") }
+        encoded.push("{\"sessionId\":${std.json.encode(item.session_id)},\"cwd\":${std.json.encode(item.cwd)}")
+        if !item.title.is_empty() { encoded.push(",\"title\":${std.json.encode(item.title)}") }
+        if !item.updated_at.is_empty() { encoded.push(",\"updatedAt\":${std.json.encode(item.updated_at)}") }
+        encoded.push("}")
+    }
+    encoded.push("]")
+    if !page.next_cursor.is_empty() { encoded.push(",\"nextCursor\":${std.json.encode(page.next_cursor)}") }
+    encoded.push("}")
+    move encoded
+}
+
+pub fn serve_history(root: str, menu: Option<acp.ModelMenu>, agent: bool)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, HistoryPrompt, HistoryApproval, HistoryConfirmation, History }
+    fails { std.sys.IoError, InvalidRoot, InvalidMenu }
+{
+    let .Some(adapter) = acp.Adapter.with_history(menu) else { fail InvalidMenu {} }
+    provide { DirectDelivery, DisabledPrompt, NoApproval, NoConfirmation } { serve_adapter(root, mut adapter, agent)? }
+}
+
+priv fn open_history(root: str) -> HistoryContext needs { History } fails { PromptError } {
+    let context = History.create(root)?
+    if context.cwd != root || context.session_id.is_empty() { fail PromptError { message: "The session does not belong to the selected root." } }
+    History.authorize(context)?
+    move context
+}
+
+priv fn restore_history(root: str, session_id: str, replay: bool, mut adapter: acp.Adapter) -> HistoryContext
+    needs { std.sys.Stdio, History } fails { std.sys.IoError, PromptError }
+{
+    let record = History.restore(session_id, root)?
+    preflight(record, session_id, root)?
+    if !adapter.restore_model(record.model_choice) { fail PromptError { message: "The saved model selection is unavailable on this connection." } }
+    History.authorize(record.context)?
+    if replay {
+        for item in record.updates {
+            History.authorize(record.context)?
+            write_line(history_update(session_id, item.session_update))?
+        }
+    }
+    move record.context
+}
+
+
+pub shareable service HistoryPrompt {
+    fn select(context: HistoryContext, blocks: Vec<acp.Block>) -> SelectedFile fails { PromptError }
+    fn run(context: HistoryContext, blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer fails { PromptError }
+}
+
+pub service HistoryApproval {
+    fn apply(context: HistoryContext, payload: str, move permit: domain.PublicationPermit) -> SavedChange fails { PromptError }
+}
+
+pub shareable service HistoryConfirmation {
+    fn confirm(context: HistoryContext, saved: str) -> str fails { PromptError }
+}
+
+layer BoundPrompt(context: HistoryContext): Prompt needs { HistoryPrompt, History } {
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile fails { PromptError } { History.authorize(context)?; HistoryPrompt.select(context, blocks)? }
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer fails { PromptError } { History.authorize(context)?; HistoryPrompt.run(context, blocks, expected, choice)? }
+}
+
+layer BoundApproval(context: HistoryContext): Approval needs { HistoryApproval, History } {
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange fails { PromptError } {
+        History.authorize(context) catch { PromptError { message } => { permit.discard(); fail PromptError { message } } }
+        HistoryApproval.apply(context, payload, move permit)?
+    }
+}
+
+layer BoundConfirmation(context: HistoryContext): Confirmation needs { HistoryConfirmation, History } {
+    fn confirm(saved: str) -> str fails { PromptError } { History.authorize(context)?; HistoryConfirmation.confirm(context, saved)? }
+}
+
+layer DisabledPrompt: Prompt {
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile fails { PromptError } { fail PromptError { message: "No prompt backend is configured." } }
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer fails { PromptError } { fail PromptError { message: "No prompt backend is configured." } }
+}
+
+layer NoHistoryWork: HistoryPrompt, HistoryApproval, HistoryConfirmation {
+    fn select(context: HistoryContext, blocks: Vec<acp.Block>) -> SelectedFile fails { PromptError } { fail PromptError { message: "History prompts are unavailable." } }
+    fn run(context: HistoryContext, blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer fails { PromptError } { fail PromptError { message: "History prompts are unavailable." } }
+    fn apply(context: HistoryContext, payload: str, move permit: domain.PublicationPermit) -> SavedChange fails { PromptError } { permit.discard(); fail PromptError { message: "History approvals are unavailable." } }
+    fn confirm(context: HistoryContext, saved: str) -> str fails { PromptError } { fail PromptError { message: "History verification is unavailable." } }
+}
