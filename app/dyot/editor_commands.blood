@@ -6,7 +6,7 @@ priv fn retained_editor_command(store: sessionstore.Store, paths: ProjectPaths, 
     try {
         let state = editor_state(store, context)?
         let view = session_view(store, state, "review", false)?
-        let summary = dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)
+        let summary = "${dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)}\n${describe_owner_instructions(view)}"
         let text = "Local inspection. No model request or check was run.\n\nObjective `${escape_markdown_json(std.json.encode(state.task))}`\n\n```text\n${escape_markdown_json(summary)}\n```"
         if std.json.encode(text).len() > acp.MAX_FRAME_BYTES - 1024 { fail runtime.Rejected { message: "The retained review exceeds the editor frame limit. Inspect it with the local CLI." } }
         if sessionstore.show(store, state.objective_id)?.sequence != state.sequence { fail runtime.Rejected { message: "The objective changed during inspection. Run the command again." } }

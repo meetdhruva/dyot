@@ -1,6 +1,7 @@
 namespace dyot
 
 priv fn prompt_text(blocks: Vec<acp.Block>, root: str, file: str) -> str fails { acpstdio.PromptError } {
+    if acp.local_command(blocks) != .None { fail acpstdio.PromptError { message: "This command requires a retained objective. Resume a retained conversation first." } }
     let instruction = ""
     for block in blocks {
         match block {

@@ -18,6 +18,7 @@ pub struct SessionScope {
 pub enum RequestKind { Investigate, Apply, Fork }
 
 pub struct SessionRequest {
+    supersedes_revision: u64 = 0
     expected_sequence: u64 = 0
     allow_verifier_observation: bool = false
     disclosure: Option<DisclosureRoute> = .None
@@ -38,6 +39,7 @@ pub struct SessionRequest {
 
 @derive(std.Json)
 pub struct SessionState {
+    supersedes_revision: u64 = 0
     candidate_observation_sha256: str = ""
     observed_candidates: Vec<str> = []
     allow_verifier_observation: bool = false
@@ -81,6 +83,7 @@ pub struct SessionState {
 
 @derive(std.Json)
 pub struct SessionEntry {
+    supersedes_revision: u64 = 0
     candidate_observation_sha256: str = ""
     disclosure: Option<DisclosureRoute> = .None
     request_manifest_sha256: str = ""
@@ -106,12 +109,13 @@ pub struct SessionEntry {
 
 pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
     SessionEntry {
+        supersedes_revision: if admission && state.activity == "admitted" { state.supersedes_revision } else { 0 }
         candidate_observation_sha256: state.candidate_observation_sha256.clone()
         disclosure: state.disclosure.clone()
         request_manifest_sha256: state.request_manifest_sha256.clone()
         request_id: state.request_id.clone(), attempt_id: state.attempt_id.clone()
         revision: state.revision, sequence: state.sequence, updated_ms: state.updated_ms
-        instruction: if admission { state.instruction.clone() } else { "" }
+        instruction: if admission && state.activity == "admitted" { state.instruction.clone() } else { "" }
         route: state.route.clone(), activity: state.activity.clone(), status: state.status.clone()
         summary: if state.status == "running" { "" } else { state.summary.clone() }
         pending: state.pending.clone(), prompt_tokens: state.prompt_tokens, output_tokens: state.output_tokens
@@ -150,6 +154,9 @@ pub fn valid_request_key(key: str) -> bool {
 }
 
 pub fn check_request(scope: SessionScope, input: SessionRequest) fails { Rejected } {
+    if input.supersedes_revision != 0 && (input.kind != .Investigate || input.objective_id.is_empty() || input.supersedes_revision <= 1 || input.supersedes_revision > input.expected_revision) {
+        reject("supersession requires an earlier retained follow-up investigation")?
+    }
     if input.scope != scope.scope || scope.scope.is_empty() { reject("the request belongs to another scope")? }
     if input.allow_verifier_observation && (input.kind != .Investigate || input.read_only || input.verifier.selection_sha256.is_empty()) {
         reject("candidate observation requires a selected verifier and an explicit investigation")?
@@ -173,6 +180,7 @@ pub fn check_request(scope: SessionScope, input: SessionRequest) fails { Rejecte
 pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<SessionState>, fresh: SessionIdentity) -> SessionState fails { Rejected } {
     check_request(scope, input)?
     let start = SessionState {
+        supersedes_revision: input.supersedes_revision
         disclosure: input.disclosure.clone(), goal_disclosure: input.disclosure.clone()
         session_id: fresh.session_id.clone(), objective_id: fresh.objective_id.clone()
         attempt_id: fresh.attempt_id.clone(), request_id: input.request_id.clone()
@@ -225,6 +233,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         if previous.status != "ready_for_review" || previous.stopped || previous.read_only || previous.approval_sha256 != input.approval || !identity.is_sha256(input.approval) {
             reject("the decision does not match a pending review")?
         }
+        start.instruction = ""
         start.status = "approved"
         start.activity = "approval"
         start.route = previous.route.clone()

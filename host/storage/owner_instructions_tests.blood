@@ -243,3 +243,132 @@ test "the sixty fifth owner admission refuses atomically after sixty four actual
         assert by_request(store, "excess", "")?.is_none()
     }
 }
+
+priv fn replacement_request(store: Store, previous: runtime.SessionState, key: str, target: u64, message: str) -> runtime.SessionRequest {
+    let request = request_for(store, key)
+    request.task = message.clone()
+    request.objective_id = previous.objective_id.clone()
+    request.expected_revision = previous.revision
+    request.disclosure = previous.disclosure.clone()
+    request.supersedes_revision = target
+    request.input_sha256 = identity.sha256("${previous.objective_id}:${previous.revision}:$key:$target:$message")
+    move request
+}
+
+test "supersession reopens resolves chains and replays before validating inactive targets" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-replace-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-replace-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, request_for(store, "first"))?.state.clone()
+        let second = continue_owner(store, writer, first, "second", "OLD_EXPORT_MARKER")?
+        let third = continue_owner(store, writer, second, "third", "SURVIVING_LABEL_MARKER")?
+        let request = replacement_request(store, third, "fourth", 2, "INTERMEDIATE_EXPORT_MARKER")
+        let fourth = admit(store, writer, request)?.state.clone()
+        assert fourth.task == first.task && fourth.supersedes_revision == 2 && fourth.prompt_tokens == third.prompt_tokens && fourth.output_tokens == third.output_tokens
+        let reopened = open(directory)?
+        let fourth_messages = read_owner_instructions(reopened, fourth)?
+        assert fourth_messages.len() == 4 && fourth_messages[1].text == "OLD_EXPORT_MARKER" && fourth_messages[3].supersedes_revision == 2
+        let prompt = runtime.assemble_owner_prompt(fourth, fourth_messages)?
+        assert !prompt.contains("OLD_EXPORT_MARKER") && prompt.contains("SURVIVING_LABEL_MARKER") && prompt.contains("INTERMEDIATE_EXPORT_MARKER")
+        let sixth_request = replacement_request(reopened, fourth, "fifth", 4, "FINAL_EXPORT_MARKER")
+        let fifth = admit(reopened, writer, sixth_request)?.state.clone()
+        let reopened_again = open(directory)?
+        let messages = read_owner_instructions(reopened_again, fifth)?
+        let active = runtime.resolve_owner_instructions(fifth, messages)?
+        assert active.len() == 3 && active[0].revision == 1 && active[1].revision == 3 && active[2].revision == 5
+        let prompt = runtime.assemble_owner_prompt(fifth, messages)?
+        assert prompt.contains(first.task) && prompt.contains("FINAL_EXPORT_MARKER") && !prompt.contains("OLD_EXPORT_MARKER") && !prompt.contains("INTERMEDIATE_EXPORT_MARKER")
+        let replay = admit(reopened_again, writer, request)?
+        assert replay.replay && replay.state.revision == fifth.revision && replay.state.sequence == fifth.sequence
+        let changed = request.clone()
+        changed.supersedes_revision = 3
+        changed.input_sha256 = identity.sha256("changed-target")
+        assert (try admit(reopened_again, writer, changed)).is_err()
+        changed = request.clone()
+        changed.task = "changed text"
+        changed.input_sha256 = identity.sha256("changed-text")
+        assert (try admit(reopened_again, writer, changed)).is_err()
+        let stale = replacement_request(reopened_again, fourth, "stale", 3, "stale")
+        assert (try admit(reopened_again, writer, stale)).is_err()
+        for target in [1u64, 2, 4, 6, 7] {
+            let invalid = replacement_request(reopened_again, fifth, "invalid-$target", target, "invalid")
+            assert (try admit(reopened_again, writer, invalid)).is_err()
+            assert by_request(reopened_again, invalid.request_id, "")?.is_none()
+        }
+        let same = show(reopened_again, fifth.objective_id)?
+        assert same.sequence == fifth.sequence && same.revision == fifth.revision && same.model_calls == 0 && same.held_tokens == 0
+        let stopped = record(reopened_again, fifth, .Stop)?
+        assert (try read_owner_instructions(reopened_again, stopped)).is_err()
+        assert inspect_owner_instructions(reopened_again, stopped)?.len() == 3
+        assert (try inspect_owner_instructions(reopened_again, fifth)).is_err()
+    }
+}
+
+test "superseded admissions and operational metadata remain subject to complete validation" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-corrupt-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-corrupt-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let request = request_for(store, "first")
+        request.disclosure = .Some(runtime.DisclosureRoute { connection: "work", provider: "anthropic" })
+        let first = admit(store, writer, request)?.state.clone()
+        let second = continue_owner(store, writer, first, "second", "REPLACED_PRIVATE_MARKER")?
+        let third = admit(store, writer, replacement_request(store, second, "third", 2, "current rule"))?.state.clone()
+        let observed = record(store, third, .Activity("read"))?
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            let old = runtime.session_entry(second, true)
+            old.disclosure = .Some(runtime.DisclosureRoute { connection: "other", provider: "anthropic" })
+            write_row(mut db, "UPDATE events SET entry=? WHERE objective=? AND sequence=?", [string(std.json.encode(old)), string(second.objective_id), .Int(second.sequence.to_i64())])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try read_owner_instructions(store, observed)).is_err()
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "UPDATE events SET entry=? WHERE objective=? AND sequence=?", [string(std.json.encode(runtime.session_entry(second, true))), string(second.objective_id), .Int(second.sequence.to_i64())])?
+            let operational = runtime.session_entry(observed, false)
+            operational.supersedes_revision = 2
+            write_row(mut db, "UPDATE events SET entry=? WHERE objective=? AND sequence=?", [string(std.json.encode(operational)), string(observed.objective_id), .Int(observed.sequence.to_i64())])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try read_owner_instructions(store, observed)).is_err()
+    }
+}
+
+test "supersession preserves read only authority usage and unresolved action barriers" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-limits-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-limits-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let request = request_for(store, "first")
+        request.read_only = true
+        let first = admit(store, writer, request)?.state.clone()
+        let second = continue_owner(store, writer, first, "second", "replace this rule")?
+        let held = record(store, second, .Reserve(100))?
+        let blocked = replacement_request(store, held, "blocked", 2, "new rule")
+        assert (try admit(store, writer, blocked)).is_err()
+        assert by_request(store, "blocked", "")?.is_none()
+        assert inspect_owner_instructions(store, held)?.len() == 2
+        assert (try read_owner_instructions(store, held)).is_err()
+        let paid = record(store, held, .Settle(inference.TokenUsage { input_tokens: 13, output_tokens: 7 }))?
+        let third = admit(store, writer, replacement_request(store, paid, "third", 2, "new rule"))?.state.clone()
+        assert third.task == first.task && third.read_only && third.model_calls == 1 && third.prompt_tokens == 13 && third.output_tokens == 7 && third.held_tokens == 0
+        assert runtime.session_charge(third)? == runtime.session_charge(paid)? && store.scope.token_limit == runtime.MAX_SESSION_TOKENS
+        assert (try record(store, third, .Activity("patch"))).is_err()
+    }
+}

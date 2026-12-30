@@ -27,6 +27,32 @@ priv fn set_session_flag(args: Vec<str>, flag: str, value: str) -> Vec<str> {
     move output
 }
 
+test "supersession targets one earlier follow-up on an explicitly resumed investigation" {
+    let resumed = set_session_flag(set_session_flag(session_solve_args(), "--resume", SESSION_OBJECTIVE), "--revision", "4")
+    for verb in ["run", "solve"] {
+        let command = resumed.clone()
+        command[0] = verb.clone()
+        assert parse(command)?.supersedes_revision == 0
+        let selected = set_session_flag(command, "--supersede-revision", "2")
+        let options = parse(selected)?
+        assert options.mode == .Solve && options.revision == 4 && options.supersedes_revision == 2
+        assert parse(set_session_flag(command, "--supersede-revision", "4"))?.supersedes_revision == 4
+        for value in ["0", "1", "02", "5", "-1", "2.1", "abc"] {
+            assert (try parse(set_session_flag(command, "--supersede-revision", value))).is_err()
+        }
+        for missing in ["--resume", "--revision", "--scope", "--request-id"] {
+            assert (try parse(omit_session_flag(selected, missing))).is_err()
+        }
+        let duplicate = selected.clone()
+        duplicate.push("--supersede-revision")
+        duplicate.push("3")
+        assert (try parse(duplicate)).is_err()
+    }
+    assert (try parse(set_session_flag(session_solve_args(), "--supersede-revision", "2"))).is_err()
+    assert (try parse(["show", SESSION_OBJECTIVE, "--root", "/work/demo", "--supersede-revision", "2"])).is_err()
+    assert (try parse(["solve", "--root", "/work/demo", "--supersede-revision", "2"])).is_err()
+}
+
 test "session inspection needs no provider compiler root or permission" {
     let sessions = parse(["sessions", "--session-dir", "/private/sessions", "--json"])?
     assert sessions.mode == .Sessions && sessions.json && sessions.key_fd == -1

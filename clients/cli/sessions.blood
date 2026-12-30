@@ -23,6 +23,7 @@ priv fn session_flag(mode: Mode, flag: str) -> bool {
         "--offset" => mode is .Show | .Sessions,
         "--request-id" => mode is .Run | .Solve | .Apply | .Show | .Fork,
         "--scope" => mode is .Run | .Solve | .Apply | .Recover | .Acp | .Stop | .Fork | .Tui | .Sessions | .Show | .Resume | .Doctor | .Archive,
+        "--supersede-revision" => mode == .Solve,
         "--revision" => mode is .Run | .Solve | .Apply | .Recover | .Stop | .Fork,
         "--resume" => mode is .Run | .Solve | .Apply | .Recover | .Tui,
         "--json" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover,
@@ -44,8 +45,8 @@ priv fn is_session_uuid(value: str) -> bool {
     true
 }
 
-priv fn session_revision(value: str) -> u64 fails { Invalid } {
-    let invalid = Invalid { message: "--revision must be a decimal integer from 1 through ${runtime.MAX_SESSION_REVISION}." }
+priv fn session_revision(value: str, flag: str) -> u64 fails { Invalid } {
+    let invalid = Invalid { message: "$flag must be a decimal integer from 1 through ${runtime.MAX_SESSION_REVISION}." }
     if value.is_empty() { fail invalid }
     for byte in std.bytes.of_str(value) {
         if !std.text.is_ascii_digit(byte) { fail invalid.clone() }
@@ -77,6 +78,9 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
         if !is_absolute(options.root) || options.root == "/" {
             fail Invalid { message: "Checkout history requires an absolute physical project directory in --root." }
         }
+    }
+    if options.supersedes_revision != 0 && (!persistent || options.objective.is_empty() || options.supersedes_revision <= 1 || options.supersedes_revision > options.revision) {
+        fail Invalid { message: "--supersede-revision requires a retained follow-up from revision 2 through the current --revision. Use show to inspect active instructions." }
     }
     if !persistent {
         if options.json && options.mode != .Doctor {

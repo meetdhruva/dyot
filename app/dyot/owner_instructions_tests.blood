@@ -63,7 +63,34 @@ test "retained owner decisions enter third turn inference after reopening on a n
         request.input_sha256 = identity.sha256("private-input")
         let refused = provide { OwnerInputRefusal } { investigate_session(reopened, paths, request, 1024)? }
         assert refused.state.status == "blocked" && refused.state.held_tokens == 0 && refused.state.model_calls == 3
+        request.expected_revision = refused.state.revision
+        request.supersedes_revision = 2
+        request.request_id = "replace-export"
+        request.input_sha256 = identity.sha256("replace-export")
+        request.task = "Export selected rows only"
+        let revised = provide { OwnerRuleProbe(["Explain the report", "Use clearer labels", "Export selected rows only"], ["every matching row", "QUEUE_UNSENT_DRAFT"]) } { investigate_session(reopened, paths, request, 1024)? }
+        let active = session_view(sessionstore.open(records)?, revised.state, "resume", false)?
+        let shown = describe_owner_instructions(active)
+        assert revised.state.model_calls == 4 && active.owner_instructions_error.is_empty()
+        assert shown.contains("r5 replaces r2") && shown.contains("Export selected rows only")
+        assert shown.contains("Use clearer labels") && !shown.contains("every matching row")
+        assert active.events.find_index(|event| event.instruction.contains("every matching row")).is_some()
     }
+}
+
+test "retained request identity includes the selected supersession target" {
+    let options = dyotcli.parse(["doctor"])?
+    options.revision = 4
+    options.prompt = "Use a final total"
+    let untouched = request_digest(options)
+    options.supersedes_revision = 2
+    let one = request_digest(options)
+    assert one != untouched && one == request_digest(options)
+    options.supersedes_revision = 3
+    assert one != request_digest(options)
+    options.supersedes_revision = 2
+    options.prompt = "Use a filtered total"
+    assert one != request_digest(options)
 }
 
 test "hosted selection attribution separates account provider and model from its display label" {

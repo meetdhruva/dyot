@@ -109,3 +109,123 @@ test "the exact owner instruction bound succeeds and the first excess fails" {
     messages.push(OwnerInstruction { revision: 65, request_id: "request-65", text: "x" })
     assert (try assemble_owner_prompt(state, messages)).is_err()
 }
+
+test "explicit supersession folds chains without resurrecting replaced instructions" {
+    let state = instruction_state()
+    let messages = owner_messages()
+    state.revision = 4
+    state.request_id = "four"
+    state.instruction = "VISIBLE_PAGE_REPLACEMENT"
+    state.supersedes_revision = 2
+    messages.push(OwnerInstruction { revision: 4, request_id: "four", text: state.instruction.clone(), supersedes_revision: 2 })
+    let active = resolve_owner_instructions(state, messages)?
+    assert active.len() == 3 && active[0].revision == 1 && active[1].revision == 3 && active[2].revision == 4
+    let prompt = assemble_owner_prompt(state, messages)?
+    assert prompt.contains(state.task) && prompt.contains("Use clearer labels") && prompt.contains("VISIBLE_PAGE_REPLACEMENT") && !prompt.contains("Export every matching row")
+    state.revision = 6
+    state.request_id = "six"
+    state.instruction = "FINAL_REPLACEMENT"
+    state.supersedes_revision = 4
+    messages.push(OwnerInstruction { revision: 6, request_id: "six", text: state.instruction.clone(), supersedes_revision: 4 })
+    let final = resolve_owner_instructions(state, messages)?
+    assert final.len() == 3 && final[0].revision == 1 && final[1].revision == 3 && final[2].revision == 6
+    let prompt = assemble_owner_prompt(state, messages)?
+    assert !prompt.contains("VISIBLE_PAGE_REPLACEMENT") && !prompt.contains("Export every matching row") && prompt.contains("FINAL_REPLACEMENT")
+    state.read_only = true
+    assert assemble_owner_prompt(state, messages)?.starts_with("Read-only investigation.")
+    for target in [1u64, 2, 4, 5, 7, 8] {
+        let invalid = messages.clone()
+        invalid.push(OwnerInstruction { revision: 7, request_id: "seven", text: "invalid", supersedes_revision: target })
+        state.revision = 7
+        state.request_id = "seven"
+        state.instruction = "invalid"
+        state.supersedes_revision = target
+        assert (try resolve_owner_instructions(state, invalid)).is_err()
+    }
+}
+
+test "supersession metadata is limited to retained investigation admissions" {
+    let state = session_fixture()
+    let fresh = SessionIdentity { session_id: "new", objective_id: "new", attempt_id: "new" }
+    let request = SessionRequest { kind: .Investigate, scope: "scope", request_id: "replace", input_sha256: identity.sha256("replace"), task: "replace", route: "local", project_sha256: state.baseline_sha256.clone(), supersedes_revision: 2 }
+    assert (try admit_request(scope_fixture(), request, .None, fresh)).is_err()
+    request.objective_id = state.objective_id.clone()
+    request.expected_revision = 3
+    for kind in [RequestKind.Apply, RequestKind.Fork] {
+        request.kind = kind
+        assert (try check_request(scope_fixture(), request)).is_err()
+    }
+    request.kind = .Investigate
+    for target in [1u64, 4, MAX_SESSION_REVISION + 1] {
+        request.supersedes_revision = target
+        assert (try check_request(scope_fixture(), request)).is_err()
+    }
+    state.supersedes_revision = 2
+    assert session_entry(state, false).supersedes_revision == 0
+    assert session_entry(state, true).supersedes_revision == 2
+    state.activity = "approval"
+    assert session_entry(state, true).supersedes_revision == 0
+}
+
+test "replaced instructions still consume retained text and admission limits" {
+    let state = instruction_state()
+    let messages = owner_messages()
+    state.revision = 4
+    state.request_id = "four"
+    state.instruction = "x".repeat(MAX_TASK_BYTES - state.task.len() - messages[2].text.len())
+    state.supersedes_revision = 2
+    messages.push(OwnerInstruction { revision: 4, request_id: "four", text: state.instruction.clone(), supersedes_revision: 2 })
+    assert (try assemble_owner_prompt(state, messages)).is_err()
+    state.task = "x"
+    state.instruction = "x"
+    state.revision = 64
+    state.request_id = "request-64"
+    state.supersedes_revision = 63
+    let bounded: Vec<OwnerInstruction> = [OwnerInstruction { revision: 1, request_id: "request-1", text: "x" }]
+    for revision in 2..65 { bounded.push(OwnerInstruction { revision, request_id: "request-$revision", text: "x", supersedes_revision: if revision == 2 { 0 } else { revision - 1 } }) }
+    assert resolve_owner_instructions(state, bounded)?.len() == 2
+    state.revision = 65
+    state.request_id = "request-65"
+    state.supersedes_revision = 64
+    bounded.push(OwnerInstruction { revision: 65, request_id: "request-65", text: "x", supersedes_revision: 64 })
+    assert (try resolve_owner_instructions(state, bounded)).is_err()
+}
+
+test "resolved prompt enforces the exact framed byte limit" {
+    let state = instruction_state()
+    state.task = "x"
+    state.revision = 3
+    state.request_id = "three"
+    state.instruction = "x"
+    state.supersedes_revision = 2
+    let messages: Vec<OwnerInstruction> = [
+        OwnerInstruction { revision: 1, request_id: "one", text: "x" },
+        OwnerInstruction { revision: 2, request_id: "two", text: "x" },
+        OwnerInstruction { revision: 3, request_id: "three", text: "x", supersedes_revision: 2 }
+    ]
+    let fixed = assemble_owner_prompt(state, messages)?.len() - 1
+    state.instruction = "x".repeat(MAX_TASK_BYTES - fixed)
+    messages[2].text = state.instruction.clone()
+    assert assemble_owner_prompt(state, messages)?.len() == MAX_TASK_BYTES
+    state.instruction.push("x")
+    messages[2].text = state.instruction.clone()
+    assert (try assemble_owner_prompt(state, messages)).is_err()
+}
+
+test "fork supersession resolves only followups admitted on that fork" {
+    let state = instruction_state()
+    state.parent_id = "parent"
+    state.revision = 4
+    state.request_id = "four"
+    state.instruction = "local replacement"
+    state.supersedes_revision = 2
+    let messages: Vec<OwnerInstruction> = [
+        OwnerInstruction { revision: 2, request_id: "two", text: "LOCAL_OLD_MARKER" },
+        OwnerInstruction { revision: 3, request_id: "three", text: "local surviving rule" },
+        OwnerInstruction { revision: 4, request_id: "four", text: state.instruction.clone(), supersedes_revision: 2 }
+    ]
+    let active = resolve_owner_instructions(state, messages)?
+    assert active.len() == 2 && active[0].revision == 3 && active[1].revision == 4
+    let prompt = assemble_owner_prompt(state, messages)?
+    assert prompt.contains(state.task) && prompt.contains("local surviving rule") && !prompt.contains("LOCAL_OLD_MARKER")
+}

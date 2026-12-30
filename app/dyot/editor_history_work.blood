@@ -41,7 +41,7 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths, read_only
     fn run(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
         if expected.is_some() { fail acpstdio.PromptError { message: "Project investigations require the complete saved project." } }
         let command = acp.local_command(blocks)
-        if command != .None { return retained_editor_command(store, paths, context, command, read_only)? }
+        if command is .Review | .Apply | .Invalid { return retained_editor_command(store, paths, context, command, read_only)? }
         try {
             let writer = sessionstore.acquire(store)?
             defer sessionstore.Writer.release(move writer)
@@ -55,8 +55,9 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths, read_only
             let effective = paths.clone()
             effective.allow_verifier_observation = state.allow_verifier_observation
             let input = capture_inputs(effective)?
-            let task = editor_task(blocks, paths.root, input.files.manifest()) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
-            if input.files.manifest().digest() != state.baseline_sha256 || task != state.instruction {
+            let supersedes_revision = if command is .Supersede(target) { target } else { 0u64 }
+            let task = if supersedes_revision != 0 { acp.supersede_instruction(blocks) } else { editor_task(blocks, paths.root, input.files.manifest()) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } } }
+            if input.files.manifest().digest() != state.baseline_sha256 || task != state.instruction || supersedes_revision != state.supersedes_revision {
                 fail runtime.Rejected { message: "The task or saved project changed after admission." }
             }
             let route = EditorRoute.describe(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
@@ -75,7 +76,9 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths, read_only
             }
             let record = sessionstore.artifact(store, result.review_sha256)?
             let offer = std.json.decode<runtime.ProjectOffer>(record) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "The retained result is unavailable." } }
-            project_answer(offer)
+            let answer = project_answer(offer)
+            if supersedes_revision != 0 { answer.text = "Replacing instruction r${supersedes_revision} in objective ${state.objective_id}. The original goal stays active. The complete replacement is `${escape_markdown_json(std.json.encode(task))}`.\n\n${answer.text}" }
+            move answer
         } catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
     }
     fn apply(context: acpstdio.HistoryContext, payload: str, move permit: domain.PublicationPermit) -> acpstdio.SavedChange fails { acpstdio.PromptError } {

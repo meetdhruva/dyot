@@ -1,7 +1,7 @@
 namespace acp
 
 @derive(Copy, Eq)
-pub enum LocalCommand { None, Review, Apply, Invalid }
+pub enum LocalCommand { None, Review, Apply, Supersede(u64), Invalid }
 
 priv fn reserved_command(text: str, name: str) -> bool {
     if !text.starts_with(name) { return false }
@@ -9,20 +9,46 @@ priv fn reserved_command(text: str, name: str) -> bool {
     std.text.is_whitespace(std.text.Char(text.scalar_at(name.len())))
 }
 
+priv const SUPERSEDE: str = "/supersede"
+
+priv struct Replacement { revision: u64, instruction: str }
+
+priv fn parse_replacement(text: str) -> Option<Replacement> {
+    let parts = std.text.split_once(text, "\n") catch { std.NotFound => return .None }
+    let prefix = "$SUPERSEDE "
+    if !parts.before.starts_with(prefix) || parts.after.trim().is_empty() { return .None }
+    let number = parts.before[prefix.len()..parts.before.len()]
+    if number.is_empty() || number.byte(0) == 48 { return .None }
+    for byte in std.bytes.of_str(number) { if !std.text.is_ascii_digit(byte) { return .None } }
+    let revision = std.num.parse_u64(number) catch { std.Malformed | std.Overflow => return .None }
+    .Some(Replacement { revision, instruction: parts.after.clone() })
+}
+
+pub fn supersede_instruction(blocks: Vec<Block>) -> str {
+    if blocks.len() == 1 && blocks[0] is .Text(text) {
+        if parse_replacement(text) is .Some(value) { return value.instruction.clone() }
+    }
+    ""
+}
+
 pub fn local_command(blocks: Vec<Block>) -> LocalCommand {
-    let selected = LocalCommand.None
     for block in blocks {
         if block is .Text(value) {
             let text = value.trim()
+            if reserved_command(text, SUPERSEDE) {
+                if blocks.len() != 1 { return .Invalid }
+                let .Some(replacement) = parse_replacement(value) else { return .Invalid }
+                return .Supersede(replacement.revision)
+            }
             if reserved_command(text, "/review") || reserved_command(text, "/apply") {
                 if blocks.len() != 1 { return .Invalid }
-                selected = match text { "/review" => .Review, "/apply" => .Apply, _ => .Invalid }
+                return match text { "/review" => .Review, "/apply" => .Apply, _ => .Invalid }
             }
         }
     }
-    selected
+    .None
 }
 
 pub fn encode_commands_update(session_id: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"review\",\"description\":\"Inspect the current local objective and retained repair without a model request\"},{\"name\":\"apply\",\"description\":\"Review the pending repair and request fresh permission to save it\"}]}}}"
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"review\",\"description\":\"Inspect the current local objective and retained repair without a model request\"},{\"name\":\"apply\",\"description\":\"Review the pending repair and request fresh permission to save it\"},{\"name\":\"supersede\",\"description\":\"Use /supersede REVISION, a newline and the complete replacement to start another investigation\"}]}}}"
 }

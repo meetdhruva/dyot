@@ -2,6 +2,8 @@ namespace dyot
 
 @derive(std.Json)
 priv struct SessionView {
+    owner_instructions: Vec<runtime.OwnerInstruction> = []
+    owner_instructions_error: str = ""
     candidate_observation_notice: str = "Historical untrusted facts for local inspection only. No regression proof, approval or business verdict."
     candidate_observations: Vec<runtime.RetainedCandidateObservation> = []
     request_manifests: Vec<runtime.RequestManifest> = []
@@ -133,7 +135,12 @@ priv fn session_view(store: sessionstore.Store, state: runtime.SessionState, kin
     let more = !events.is_empty() && events[events.len() - 1].sequence < state.sequence
     let observations = sessionstore.candidate_observations(store, state, events)?
     let manifests = sessionstore.request_manifests(store, state, events)?
+    let instruction_error = ""
+    let instructions: Vec<runtime.OwnerInstruction> = sessionstore.inspect_owner_instructions(store, state) catch {
+        runtime.Rejected { message } => { instruction_error = message; [] }
+    }
     SessionView {
+        owner_instructions: move instructions, owner_instructions_error: move instruction_error
         request_manifests: move manifests, candidate_observations: move observations
         kind: kind.clone(), scope: store.scope.scope.clone(), project: store.scope.root.clone(), state: state.clone()
         writer_present: occupied, project_state: project.clone(), next_action: recommend(state, project, occupied)
@@ -141,10 +148,24 @@ priv fn session_view(store: sessionstore.Store, state: runtime.SessionState, kin
     }
 }
 
+priv fn describe_owner_instructions(view: SessionView) -> str {
+    if !view.owner_instructions_error.is_empty() { return "Owner instructions unavailable. ${dyotcli.plain(view.owner_instructions_error)}" }
+    let text = ""
+    for item in view.owner_instructions {
+        if item.revision == 1 { continue }
+        if text.is_empty() { text.push("Active follow-ups") }
+        let replaced = if item.supersedes_revision == 0 { "" } else { " replaces r${item.supersedes_revision}" }
+        text.push("\n  r${item.revision}$replaced   ${dyotcli.plain(item.text)}")
+    }
+    move text
+}
+
 priv fn print_view(view: SessionView, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json { print_result(std.json.encode(view))? }
     else {
         print_result(dyotcli.describe_session(view.state, view.project_state, view.next_action, view.replay, view.review))?
+        let instructions = describe_owner_instructions(view)
+        if !instructions.is_empty() { print_result(instructions)? }
         if !view.candidate_observations.is_empty() {
             print_result(view.candidate_observation_notice)?
             for observation in view.candidate_observations { print_result(dyotcli.plain(std.json.encode(observation)))? }

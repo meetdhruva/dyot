@@ -366,3 +366,82 @@ test "decoded F2 opens only after owner acknowledgement and pasted queue edits n
     let _ = app.draw() { v => draw(mut state, mut v) }
     assert state.composer.text() == "keep 中\ndraft" && app.contains("Ctrl+G")
 }
+
+test "supersession previews the whole target and replacement and preserves canceled drafts" {
+    let state = State.new()
+    let _ = paste(mut state, "Separate unsent draft")
+    let _ = update(mut state, .ResumePreview { id: "preview-1", text: "Objective inspection" })
+    assert key(mut state, 'u', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.OpenSupersession("preview-1"))
+    let _ = update(mut state, .Instructions { binding: "preview-1", objective_id: "objective-1", revision: 8, sequence: 19, items: [OwnerInstruction { revision: 2, text: "Whole old instruction\nOld final clause" }, OwnerInstruction { revision: 5, text: "Another rule" }] })
+    let app = tui.TestApp.new_mono<Message>(100u16, 30u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("Old final clause")
+    assert app.contains("objective-1")
+    assert app.contains("sequence 19")
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    assert state.panel == .Replacement && state.replacement.is_empty()
+    let _ = paste(mut state, "Replacement 中\nKeep the surviving clause")
+    let _ = key(mut state, 'g', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    assert state.panel == .Supersede
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("Whole old instruction")
+    assert app.contains("Whole replacement instruction")
+    assert app.contains("Keep the surviving clause")
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.Supersede { binding: "preview-1", revision: 2, text: "Replacement 中\nKeep the surviving clause" })
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    assert state.panel == .Resume
+    assert state.composer.text() == "Separate unsent draft"
+}
+
+test "supersession cannot dispatch while busy or after inspection invalidation" {
+    let state = State.new()
+    let _ = update(mut state, .Instructions { binding: "preview", objective_id: "objective", revision: 4, sequence: 8, items: [OwnerInstruction { revision: 2, text: "Rule" }] })
+    let _ = key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    let _ = paste(mut state, "Replacement")
+    let _ = key(mut state, 'g', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = update(mut state, .Status { text: "Working", busy: true })
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    assert key(mut state, 'c', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.Stop)
+    let _ = update(mut state, .Status { text: "Idle", busy: false })
+    let _ = update(mut state, .ClearResume)
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    assert state.replacement.is_empty() && state.panel == .Compose
+}
+
+test "each replacement draft stays with one target until its command is acknowledged" {
+    let state = State.new()
+    let _ = paste(mut state, "Unrelated draft")
+    let _ = update(mut state, .Instructions { binding: "preview", objective_id: "objective", revision: 4, sequence: 8, items: [OwnerInstruction { revision: 2, text: "Rule" }, OwnerInstruction { revision: 4, text: "Other" }] })
+    let _ = key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    let _ = paste(mut state, "First")
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    let _ = key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert state.replacement.text() == "First"
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    let _ = key(mut state, terminal.KEY_DOWN, 0, terminal.KEY_PRESS)
+    let _ = key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    assert state.replacement.is_empty()
+    let _ = paste(mut state, "Second")
+    let _ = key(mut state, 'g', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let outgoing = std.sync.Channel.new<Command>(1)
+    let _ = outgoing.try_send(.Stop)
+    let submit = terminal.Event.Key { code: 'y', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    let _ = event(mut state, submit, b"", outgoing)
+    assert !state.replacement_pending && state.replacement.text() == "Second"
+    assert outgoing.try_recv() == .Ok(.Stop)
+    let _ = event(mut state, submit, b"", outgoing)
+    assert state.replacement_pending && outgoing.try_recv() == .Ok(.Supersede { binding: "preview", revision: 4, text: "Second" })
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    let _ = update(mut state, .Fault("Check the requested revision"))
+    assert !state.replacement_pending && state.replacement.text() == "Second"
+    let _ = event(mut state, submit, b"", outgoing)
+    assert state.replacement_pending
+    let _ = update(mut state, .ClearResume)
+    assert !state.replacement_pending && state.replacement.is_empty() && state.panel == .Compose
+    assert state.composer.text() == "Unrelated draft"
+    outgoing.close()
+    std.sync.Channel.release(move outgoing)
+}

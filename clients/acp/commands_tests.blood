@@ -19,9 +19,24 @@ test "local command menu contains no executable operation or inferred permission
     let .Some(update) = params.get("update") else { assert false; return }
     assert get_string(update, "sessionUpdate") == .Some("available_commands_update")
     let .Some(commands) = update.get("availableCommands") else { assert false; return }
-    assert commands.len() == 2
+    assert commands.len() == 3
     let .Some(review) = commands.at(0) else { assert false; return }
     let .Some(apply) = commands.at(1) else { assert false; return }
     assert get_string(review, "name") == .Some("review") && get_string(apply, "name") == .Some("apply")
     assert !encode_commands_update("session-1").contains("allow_once")
+}
+
+test "supersession requires explicit single block decimal revision and complete text" {
+    assert local_command([.Text("/supersede 2\nKeep labels")]) == .Supersede(2)
+    assert supersede_instruction([.Text("/supersede 2\nKeep labels\nAnd names")]) == "Keep labels\nAnd names"
+    for value in ["/supersede", "/supersede 2", "/supersede 2\n", "/supersede 2\n ", "/supersede 0\nrule", "/supersede 01\nrule", "/supersede -1\nrule", "/supersede +1\nrule", "/supersede 18446744073709551616\nrule", "/supersede 2 extra\nrule", "/supersede\t2\nrule", " /supersede 2\nrule", "/supersede 2\r\nrule"] {
+        assert local_command([.Text(value.clone())]) == .Invalid
+    }
+    assert local_command([.Text("/supersede 2\nnew"), .Text("other")]) == .Invalid
+    assert local_command([.Text("other"), .Text("/supersede 2\nnew")]) == .Invalid
+    assert local_command([.Text("/supersede 2\nnew"), .ResourceLink { uri: "file://root/note", name: "/supersede 3\nignored", source_json: "{}" }]) == .Invalid
+    assert local_command([.ResourceLink { uri: "file://root/note", name: "/supersede 3\nignored", source_json: "{}" }]) == .None
+    assert local_command([.Text("Quoted command: /supersede 2\nnew")]) == .None
+    assert local_command([.Text("/superseding 2\nnew")]) == .None
+    assert encode_commands_update("session").contains("supersede")
 }

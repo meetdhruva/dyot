@@ -2,6 +2,8 @@ namespace dyot
 
 @derive(std.Json)
 priv struct RequestBody {
+    @std.Json(omit_empty)
+    supersedes_revision: Option<u64> = .None
     allow_verifier_observation: bool
     verifier: runtime.VerifierBinding
     operation: str
@@ -26,6 +28,7 @@ priv struct RequestBody {
 
 priv fn request_digest(options: dyotcli.Options) -> str {
     identity.sha256(std.json.encode(RequestBody {
+        supersedes_revision: if options.supersedes_revision == 0 { .None } else { .Some(options.supersedes_revision) }
         allow_verifier_observation: options.allow_verifier_observation
         verifier: options.verifier.clone()
         operation: if options.mode == .Apply { "apply" } else { "investigate" }
@@ -178,6 +181,7 @@ priv fn run_persistent(move options: dyotcli.Options) -> u8
         kind: if options.mode == .Apply { .Apply } else { .Investigate }
         scope: options.scope.clone(), request_id: options.request_id.clone()
         objective_id: options.objective.clone(), expected_revision: options.revision
+        supersedes_revision: options.supersedes_revision
         task: options.prompt.clone(), read_only: options.read_only, input_sha256: digest
         approval: options.approval.clone()
     }
