@@ -1,0 +1,145 @@
+namespace sessionstore
+
+priv fn observation_request(store: Store, key: str) -> runtime.SessionRequest {
+    let request = request_for(store, key)
+    request.allow_verifier_observation = true
+    request.verifier = runtime.VerifierBinding { selection_sha256: identity.sha256("selection"), descriptor_sha256: identity.sha256("descriptor") }
+    move request
+}
+
+priv fn retained_facts(candidate: str) -> runtime.CandidateFacts {
+    runtime.CandidateFacts { candidate_sha256: identity.sha256(candidate), installation_sha256: identity.sha256("installation"), tool_sha256: identity.sha256("tool"), observed_rows: ["HISTORICAL_ROW"], missing_input: [] }
+}
+
+priv fn record_facts(store: Store, state: runtime.SessionState, facts: runtime.CandidateFacts) -> runtime.SessionState
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let body = std.json.encode(runtime.retained_candidate_observation(state, facts)?)
+    record(store, state, .CandidateObserved { candidate: facts.candidate_sha256.clone(), digest: identity.sha256(body) }, body)?
+}
+
+test "candidate facts retain exact provenance without entering subsequent grants or owner prompts" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, observation_request(store, "first"))?.state.clone()
+        assert candidate_observations(store, first, history(store, first.objective_id, 0)?)?.is_empty()
+        let action = record(store, first, .Activity("observe"))?
+        let observed = record_facts(store, action, retained_facts("wrong candidate"))?
+        assert observed.observed_candidates.len() == 1 && observed.sequence == action.sequence + 1
+        assert !std.json.encode(observed).contains("HISTORICAL_ROW")
+        assert (try record_facts(store, action, retained_facts("wrong candidate"))).is_err()
+        let next = record(store, observed, .Activity("read"))?
+        assert next.candidate_observation_sha256.is_empty()
+        assert (try record_facts(store, action, retained_facts("other"))).is_err()
+        assert (try record_facts(store, next, retained_facts("other"))).is_err()
+        let duplicate = record(store, next, .Activity("observe"))?
+        assert (try record_facts(store, duplicate, retained_facts("wrong candidate"))).is_err()
+        let correct = record_facts(store, duplicate, retained_facts("correct candidate"))?
+        let hold = record(store, correct, .Reserve(100))?
+        let reopened = open(directory)?
+        let events = history(reopened, first.objective_id, 0)?
+        let facts = candidate_observations(reopened, hold, events)?
+        assert facts.len() == 2 && facts[0].facts != facts[1].facts
+        assert facts[0].sequence == observed.sequence && facts[0].sequence != hold.sequence
+        assert facts[0].attempt_id == first.attempt_id && facts[0].verifier_selection_sha256 == first.verifier.selection_sha256
+        let settled = record(store, hold, .Settle(inference.TokenUsage { input_tokens: 5, output_tokens: 1 }))?
+        assert !runtime.assemble_owner_prompt(settled, read_owner_instructions(store, settled)?)?.contains("HISTORICAL_ROW")
+        let follow = observation_request(store, "follow")
+        follow.objective_id = first.objective_id.clone()
+        follow.expected_revision = first.revision
+        follow.allow_verifier_observation = false
+        let continued = admit(store, writer, follow)?.state.clone()
+        assert continued.observed_candidates.is_empty() && continued.candidate_observation_sha256.is_empty() && !continued.allow_verifier_observation
+        assert candidate_observations(reopened, continued, events)?.len() == 2
+        assert (try record_facts(store, action, retained_facts("late"))).is_err()
+        let unrelated = admit(store, writer, request_for(store, "unrelated"))?.state.clone()
+        assert candidate_observations(reopened, unrelated, history(reopened, unrelated.objective_id, 0)?)?.is_empty()
+        assert (try candidate_observations(reopened, unrelated, events)).is_err()
+    }
+}
+
+test "observation receipts reject stopped mismatched missing and altered content atomically" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, observation_request(store, "first"))?.state.clone()
+        let action = record(store, first, .Activity("observe"))?
+        let facts = retained_facts("candidate")
+        let wrong = runtime.retained_candidate_observation(action, facts)?
+        wrong.attempt_id = "other"
+        let body = std.json.encode(wrong)
+        assert (try record(store, action, .CandidateObserved { candidate: facts.candidate_sha256.clone(), digest: identity.sha256(body) }, body)).is_err()
+        assert show(store, first.objective_id)?.sequence == action.sequence
+        let observed = record_facts(store, action, facts)?
+        let events = history(store, first.objective_id, 0)?
+        let wrong_events = events.clone()
+        wrong_events[2].revision += 1
+        assert (try candidate_observations(store, observed, wrong_events)).is_err()
+        let stopped = record(store, observed, .Stop)?
+        assert (try record_facts(store, action, retained_facts("late"))).is_err()
+        assert (try record(store, stopped, .Activity("observe"))).is_err()
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "UPDATE artifacts SET body=? WHERE digest=?", [string("{}"), string(observed.candidate_observation_sha256)])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try candidate_observations(store, stopped, events)).is_err()
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "DELETE FROM artifacts WHERE digest=?", [string(observed.candidate_observation_sha256)])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try candidate_observations(store, stopped, events)).is_err()
+    }
+}
+
+test "investigations and inspection pages enforce separate four observation bounds" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let state = admit(store, writer, observation_request(store, "first"))?.state.clone()
+        for i in 0..4 {
+            state = record(store, state, .Activity("observe"))?
+            let facts = retained_facts("candidate $i")
+            facts.observed_rows = []
+            for row in 0..120 { facts.observed_rows.push("$row${"x".repeat(120)}") }
+            state = record_facts(store, state, facts)?
+        }
+        state = record(store, state, .Activity("observe"))?
+        assert (try record_facts(store, state, retained_facts("fifth"))).is_err()
+        let request = observation_request(store, "second")
+        request.objective_id = state.objective_id.clone()
+        request.expected_revision = state.revision
+        state = admit(store, writer, request)?.state.clone()
+        state = record(store, state, .Activity("observe"))?
+        state = record_facts(store, state, retained_facts("next attempt"))?
+        let events = history(store, state.objective_id, 0)?
+        let page = candidate_observation_page(events)
+        assert page.len() < events.len()
+        let retained = candidate_observations(store, state, page)?
+        assert retained.len() == 4
+        assert std.json.encode(retained).len() <= runtime.MAX_CANDIDATE_OBSERVATIONS * (runtime.MAX_RETAINED_OBSERVATION_BYTES + 1) + 2
+        for observation in retained { assert observation.facts.observed_rows.len() == 120 }
+        let next = candidate_observation_page(history(store, state.objective_id, page[page.len() - 1].sequence)?)
+        assert candidate_observations(store, state, next)?.len() == 1
+        assert (try candidate_observations(store, state, events)).is_err()
+    }
+}

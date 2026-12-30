@@ -164,7 +164,7 @@ test "terminal and persistent editor launches validate their own controls" {
     assert (try parse(set_session_flag(acp, "--catalog", "live"))).is_err()
     assert (try parse(omit_session_flag(acp, "--scope"))).is_err()
     let legacy = omit_session_flag(session_solve_args(), "--session-dir")
-    assert (try parse(legacy)).is_err()
+    assert parse(legacy)?.scope == SESSION_SCOPE
     let help_text = help("catalog")
     for text in ["dyot init", "dyot sessions", "dyot show", "dyot resume", "dyot stop", "dyot fork", "dyot tui", "dyot doctor", "stdin", "--request-id", "--revision"] { assert help_text.contains(text) }
 }
@@ -190,7 +190,8 @@ test "retained recovery requires the approved identity and paths without accepti
     let args: Vec<str> = ["recover", "--session-dir", "/private/sessions", "--scope", SESSION_SCOPE, "--resume", SESSION_OBJECTIVE, "--revision", "2", "--approval", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--json"]
     let selection = parse(args)?
     assert selection.mode == .Recover && selection.json && selection.scope == SESSION_SCOPE
-    for name in ["--session-dir", "--scope", "--resume", "--revision", "--approval", "--root", "--scratch", "--compiler"] {
+    assert parse(omit_session_flag(args, "--session-dir"))?.scope == SESSION_SCOPE
+    for name in ["--scope", "--resume", "--revision", "--approval", "--root", "--scratch", "--compiler"] {
         assert (try parse(omit_session_flag(args, name))).is_err()
     }
     assert (try parse(set_session_flag(args, "--provider", "openai"))).is_err()
@@ -214,6 +215,8 @@ test "project verification needs an explicit private file and a retained editor"
     terminal.push("--agent")
     assert parse(terminal)?.required_verifier == file
     let detached = omit_session_flag(omit_session_flag(terminal, "--session-dir"), "--scope")
+    assert parse(detached)?.agent
+    detached.push("--ephemeral")
     assert (try parse(detached)).is_err()
     args.push("--read-only")
     assert (try parse(args)).is_err()
@@ -253,6 +256,8 @@ test "model observation requires separate explicit authorization and a selected 
     editor.push("--agent")
     assert parse(editor)?.allow_verifier_observation
     let detached = omit_session_flag(omit_session_flag(editor, "--session-dir"), "--scope")
+    assert parse(detached)?.agent
+    detached.push("--ephemeral")
     assert (try parse(detached)).is_err()
     let terminal = omit_session_flag(omit_session_flag(session_solve_args(), "--request-id"), "--prompt")
     terminal[0] = "tui"

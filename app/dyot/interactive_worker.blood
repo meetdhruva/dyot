@@ -125,6 +125,17 @@ needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } 
     if cancelled { controller.queue_paused = true; interactive_reconcile(mut controller, dispatched, output, waker) }
 }
 
+priv fn dispatch_followup(mut controller: InteractiveController, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) -> bool needs { terminal.TermWakeSys } {
+    if controller.queue_held || controller.reconciliation_required || controller.queue_paused || !controller.snapshot.review_id.is_empty() || controller.next_request.is_some() { return false }
+    if controller.queued.try_remove(0) is .Some(text) {
+        controller.queue_generation += 1
+        publish_followups(controller, output, waker)
+        controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run(text.clone()) })
+        return true
+    }
+    false
+}
+
 priv fn interactive_worker(commands: std.sync.Channel<interactive.Command>, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker)
 needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } {
     let initial = InteractiveWork.initial() catch {
@@ -155,6 +166,7 @@ needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } 
                 .Apply(_) => ()
             }
             interactive_job(mut controller, request, commands, output, waker)
+            publish_followups(controller, output, waker)
             if !controller.pending_route.is_empty() {
                 let route = controller.pending_route.clone()
                 controller.pending_route = ""
@@ -162,12 +174,7 @@ needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } 
             }
             continue
         }
-        if !controller.reconciliation_required && !controller.queue_paused && !controller.queued.is_empty() && controller.snapshot.review_id.is_empty() {
-            if controller.queued.try_remove(0) is .Some(text) {
-                controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run(text.clone()) })
-                continue
-            }
-        }
+        if dispatch_followup(mut controller, output, waker) { continue }
         let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
         let _ = interactive_command(mut controller, command, false, output, waker)
     }

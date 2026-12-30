@@ -34,7 +34,7 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
     let compact = view.rows < 12 || view.cols < 48
     let show_usage = view.rows >= 10
     let fault_rows = if state.fault.is_empty() { 0u32 } else if compact { 1u32 } else { 2u32 }
-    let footer_rows = if view.rows < 10 { 1u32 } else { 2u32 }
+    let footer_rows = if view.rows < 10 && state.panel != .Followups { 1u32 } else { 2u32 }
     let composer_rows = std.num.min(5u32, std.num.max(1u32, view.rows.to_u32() / 4))
     let header_rows = 1u32 + (if show_usage { 1u32 } else { 0u32 }) + fault_rows
     let reserved = header_rows + footer_rows + composer_rows + 1
@@ -59,6 +59,9 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
         if state.scroll > maximum { state.scroll = maximum }
     }
 
+    let review_used = header_rows + footer_rows + 1
+    let review_height = if view.rows.to_u32() > review_used { view.rows.to_u32() - review_used } else { 1u32 }
+
     view.col_keyed("dyot", width: .Fill, height: .Fill) { v =>
         v.text_untrusted("Dyot   ${state.status}   ·   ${state.route}", height: .fixed(1), bold: true, foreground: v.theme.accent.foreground)
         if show_usage { v.text_untrusted(state.usage, height: .fixed(1), foreground: v.theme.quiet.foreground) }
@@ -68,10 +71,28 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
                 for line in state.activity { v.text_untrusted(line, width: .Fill, wrap: true) }
             }
             tui.text_input(mut v, "composer", mut state.composer, "Describe a task", tui.TextInputOptions { width: .Fill, height: .fixed(composer_rows.to_u16()) })
-            let hint = if !state.observation_policy.is_empty() {
-                if compact { "Ctrl+G send | Ctrl+O observe" } else { "Ctrl+G send | Ctrl+O observation consent | Alt+S steer | Alt+Q queue" }
-            } else if compact { "Ctrl+G send | Enter newline" } else { "Ctrl+G send | Enter newline | Alt+S steer | Alt+Q queue" }
-            v.text(hint, height: .fixed(1))
+            let send = if state.observation_policy.is_empty() { "Ctrl+G send | Enter newline" } else { "Ctrl+G send | Ctrl+O observe" }
+            let queue_hint = if state.followups_paused {
+                if state.review.is_some() { "Paused ${state.followups.len()} | Ctrl+D review" } else { "Paused ${state.followups.len()} | F2, Ctrl+G run" }
+            } else if compact {
+                if !state.observation_policy.is_empty() { "^G send ^O observe F2 queue" } else { "Ctrl+G send | F2 queue ${state.followups.len()}" }
+            } else {
+                "$send | F2 follow-ups ${state.followups.len()} | Alt+S steer | Alt+Q queue"
+            }
+            v.text(queue_hint, height: .fixed(1))
+        } else if state.panel == .Followups {
+            v.text("Follow-ups paused | ${state.followups.len()}/8", height: .fixed(1))
+            if state.followup_editing {
+                tui.text_input(mut v, "followup-edit", mut state.followup_edit, "Edit follow-up", tui.TextInputOptions { width: .Fill, height: .Fill })
+            } else {
+                v.scroll("followups", width: .Fill, height: .Fill, offset_y: state.followup_selection.to_u32(), focusable: false) { v =>
+                    for index in 0..state.followups.len() {
+                        let mark = if index == state.followup_selection { ">" } else { " " }
+                        v.text_untrusted("$mark ${state.followups[index]}", height: .fixed(1))
+                    }
+                    if state.followups.is_empty() { v.text("No queued follow-ups") }
+                }
+            }
         } else if state.panel == .Observe {
             v.scroll("observation", width: .Fill, height: .Fill, offset_y: state.scroll, focusable: false) { v =>
                 v.text("Send this prompt with observations? Up/Down to read.", width: .Fill, height: .fixed(std.num.min(observation_title_rows, 65535u32).to_u16()), wrap: true)
@@ -113,18 +134,22 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
                 if compact { "Review | Ctrl+Y approve | n deny" } else { "Review   Ctrl+Y approve once | n decline" }
             } else if compact { "Inspect | Ctrl+Y select" } else { "Resume preview   Ctrl+Y select this task" }
             v.text(title, height: .fixed(1), bold: true)
-            v.scroll("review", width: .Fill, height: .Fill, offset_y: state.scroll, focusable: false) { v =>
-                if state.panel == .Diff {
-                    match state.review {
-                        .Some(review) => { v.text_untrusted(review.title, width: .Fill, wrap: true); v.text_untrusted(review.diff, width: .Fill, wrap: true) }
-                        .None => v.text("No current proposal. Nothing can be approved.")
-                    }
-                } else { v.text_untrusted(state.resume_preview, width: .Fill, wrap: true) }
-            }
+            if state.panel == .Diff {
+                match state.review {
+                    .Some(review) => draw_review(mut v, review.title, review.diff, state.scroll, review_height),
+                    .None => v.text("No current proposal. Nothing can be approved.")
+                }
+            } else { draw_review(mut v, "", state.resume_preview, state.scroll, review_height) }
         }
-        let help = if state.panel == .Observe { "Ctrl+Y send | Esc deny" } else if state.panel == .Sessions {
-            if compact { "Esc back | Ctrl+C stop | Ctrl+Q" } else { "Enter inspect | PgUp/PgDn page | Ctrl+S refresh | Esc back | Ctrl+C stop | Ctrl+Q quit" }
-        } else if compact && state.panel != .Compose { "Esc back | Ctrl+C stop | Ctrl+Q" } else if compact { "Ctrl+C stop | Ctrl+Q | Ctrl+S" } else { "Ctrl+S sessions | Ctrl+R routes | Ctrl+D diff | Esc back | Ctrl+C stop | Ctrl+Q quit" }
+        let help = if state.panel == .Followups {
+            if state.followup_editing { "Ctrl+G save | Esc cancel | Ctrl+C stop" }
+            else if compact { "Enter edit Del drop ^K clear\n^G run Esc back ^C stop" }
+            else { "Enter edit | Delete drop | Ctrl+K clear | Ctrl+G run | Esc back | Ctrl+C stop" }
+        } else if state.panel == .Observe { "Ctrl+Y send | Esc deny" }
+        else if state.panel == .Sessions && !compact { "Enter inspect | PgUp/PgDn page | Ctrl+S refresh | Esc back | Ctrl+C stop | Ctrl+Q quit" }
+        else if compact && state.panel != .Compose { "Esc back | Ctrl+C stop | Ctrl+Q" }
+        else if compact { "Ctrl+C stop | Ctrl+Q | Ctrl+S" }
+        else { "Ctrl+S sessions | Ctrl+R routes | Ctrl+D diff | Esc back | Ctrl+C stop | Ctrl+Q quit" }
         v.text(help, height: .fixed(footer_rows.to_u16()), wrap: true)
     }
 }

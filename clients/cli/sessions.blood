@@ -1,14 +1,18 @@
 namespace dyotcli
 
-priv fn has_session_directory(args: [str]) -> bool {
+priv fn has_session_option(args: [str], wanted: str) -> bool {
     let index = 1u64
     while index < args.len() {
         let flag = args[index]
-        if flag == "--session-dir" { return true }
+        if flag == wanted { return true }
         if flag.starts_with("--") && boolean_option(flag).is_none() { index += 2 }
         else { index += 1 }
     }
     false
+}
+
+priv fn has_session_selection(args: [str]) -> bool {
+    has_session_option(args, "--session-dir") || has_session_option(args, "--scope")
 }
 
 priv fn session_command(mode: Mode) -> bool { mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor }
@@ -18,7 +22,7 @@ priv fn session_flag(mode: Mode, flag: str) -> bool {
         "--session-dir" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover | .Acp | .Tui,
         "--offset" => mode is .Show | .Sessions,
         "--request-id" => mode is .Run | .Solve | .Apply | .Show | .Fork,
-        "--scope" => mode is .Run | .Solve | .Apply | .Recover | .Acp | .Stop | .Fork | .Tui,
+        "--scope" => mode is .Run | .Solve | .Apply | .Recover | .Acp | .Stop | .Fork | .Tui | .Sessions | .Show | .Resume | .Doctor,
         "--revision" => mode is .Run | .Solve | .Apply | .Recover | .Stop | .Fork,
         "--resume" => mode is .Run | .Solve | .Apply | .Recover | .Tui,
         "--json" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover,
@@ -53,8 +57,9 @@ priv fn session_revision(value: str) -> u64 fails { Invalid } {
 }
 
 priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Invalid } {
-    let persistent = !options.session_dir.is_empty()
-    if persistent && (!is_absolute(options.session_dir) || options.session_dir == "/" || options.session_dir.len() > 4096) {
+    let explicit_directory = !options.session_dir.is_empty()
+    let persistent = explicit_directory || !options.scope.is_empty() || session_command(options.mode) || options.mode == .Tui || (options.mode == .Acp && options.agent && !options.ephemeral)
+    if explicit_directory && (!is_absolute(options.session_dir) || options.session_dir == "/" || options.session_dir.len() > 4096) {
         fail Invalid { message: "--session-dir must name an absolute physical directory without aliases." }
     }
     for value in [options.scope.clone(), options.objective.clone()] {
@@ -65,21 +70,28 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
     if !options.request_id.is_empty() && !runtime.valid_request_key(options.request_id) {
         fail Invalid { message: "--request-id must use 1 through ${runtime.MAX_REQUEST_ID_BYTES} ASCII letters, digits, dots, underscores or hyphens." }
     }
+    if options.ephemeral && (!options.agent || explicit_directory || !options.scope.is_empty()) {
+        fail Invalid { message: "--ephemeral requires acp --agent and excludes --session-dir and --scope." }
+    }
+    if persistent && !explicit_directory && !(options.mode == .Doctor && options.root.is_empty() && options.scope.is_empty()) {
+        if !is_absolute(options.root) || options.root == "/" {
+            fail Invalid { message: "Checkout history requires an absolute physical project directory in --root." }
+        }
+    }
     if !persistent {
         if options.json && options.mode != .Doctor {
-            fail Invalid { message: "This command uses --json only with a session directory." }
+            fail Invalid { message: "--json requires retained work selected by --scope or --session-dir." }
         }
         if options.mode == .Recover && (!options.compiler.is_empty() || !options.scratch.is_empty()) {
-            fail Invalid { message: "Recovery uses --compiler and --scratch only with a session directory." }
+            fail Invalid { message: "Recovery uses --compiler and --scratch only with retained work." }
         }
         for flag in ["--request-id", "--scope", "--revision", "--resume", "--read-only"] {
-            if seen.contains(flag) { fail Invalid { message: "Session options require --session-dir." } }
+            if seen.contains(flag) { fail Invalid { message: "Session options require --scope or --session-dir." } }
         }
-        if options.stdin_prompt { fail Invalid { message: "Stdin task input requires --session-dir." } }
+        if options.stdin_prompt { fail Invalid { message: "Stdin task input requires retained work." } }
         if session_command(options.mode) && options.mode != .Doctor {
-            fail Invalid { message: "This session command requires --session-dir." }
+            fail Invalid { message: "This session command requires --root or --session-dir." }
         }
-        if options.mode == .Tui { fail Invalid { message: "The terminal client requires --session-dir." } }
         return
     }
     if options.mode == .Init {
@@ -104,12 +116,14 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
             fail Invalid { message: "fork requires --request-id." }
         }
     }
-    if options.mode == .Tui && options.scope.is_empty() { fail Invalid { message: "The terminal client requires --scope." } }
+    if explicit_directory && (options.mode == .Tui || options.mode == .Acp) && options.scope.is_empty() {
+        fail Invalid { message: "An explicit session directory requires --scope for this client." }
+    }
     if options.mode == .Tui && options.live_catalog { fail Invalid { message: "The terminal client requires the bundled model catalog." } }
     if options.mode == .Acp {
         if options.live_catalog { fail Invalid { message: "Persistent ACP requires the bundled model catalog." } }
-        if !options.agent || options.scope.is_empty() {
-            fail Invalid { message: "Persistent ACP requires --agent and --scope." }
+        if !options.agent {
+            fail Invalid { message: "Persistent ACP requires --agent." }
         }
     }
     if options.mode == .Recover && (options.scope.is_empty() || options.objective.is_empty() || options.revision == 0) {

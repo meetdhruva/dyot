@@ -137,7 +137,7 @@ priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output
     let report_sha256 = if input.report_json.is_empty() { "" } else { identity.sha256(input.report_json) }
     if report_sha256 != attempt.state.report_sha256 { fail runtime.Rejected { message: "The attempt requires its original authorized report." } }
     let result = provide { FrozenSources(input.files), ProjectTrials(input), RecordedModel(attempt, max_output_tokens), RecordedActivity(attempt) } {
-        provide { ProjectChecks(project), SelectedCandidateObservations(input) } {
+        provide { ProjectChecks(project), RecordedCandidateObservations(input, attempt) } {
             investigate_input(instruction, input)?
         }
     }

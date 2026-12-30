@@ -42,3 +42,22 @@ layer SelectedCandidateObservations(input: CapturedProject): runtime.CandidateOb
         observation_facts(record.observation.result, record.selection.configuration.expectation, record.selection.configuration.installation.digest(), identity.sha256(std.json.encode(record.observation.tool)), candidate)?
     }
 }
+
+layer RecordedCandidateObservations(input: CapturedProject, attempt: RecordedAttempt): runtime.CandidateObservations
+    needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    fn observe(changes: Vec<domain.Change>) -> runtime.CandidateFacts fails { runtime.Rejected } {
+        let current = sessionstore.show(attempt.store, attempt.state.objective_id)?
+        if current.attempt_id != attempt.state.attempt_id || current.revision != attempt.state.revision || current.session_id != attempt.state.session_id || selected_verifier(input.paths)?.binding != current.verifier {
+            fail runtime.Rejected { message: "candidate observation belongs to another investigation or verifier" }
+        }
+        let candidate = runtime.changed_manifest(input.files.manifest(), changes)?.digest()
+        runtime.check_observation_owner(current, candidate)?
+        confirm_dispatch(attempt.store, current)?
+        let facts = provide { SelectedCandidateObservations(input) } { runtime.CandidateObservations.observe(changes)? }
+        let observation = runtime.retained_candidate_observation(current, facts)?
+        let body = std.json.encode(observation)
+        let _ = sessionstore.record(attempt.store, current, .CandidateObserved { candidate: candidate.clone(), digest: identity.sha256(body) }, body)?
+        move facts
+    }
+}

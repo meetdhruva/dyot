@@ -7,6 +7,9 @@ struct InteractiveController {
     preview_sequence: u64 = 0,
     dispatch_sequence: u64 = 0,
     queued: Vec<str> = [],
+    queue_generation: u64 = 0,
+    queue_open: bool = false,
+    queue_held: bool = false,
     next_request: Option<InteractiveRequest> = .None,
     pending_route: str = "",
     queue_paused: bool = false,
@@ -85,15 +88,66 @@ priv fn interactive_resume(mut controller: InteractiveController, session_id: st
     let _ = interactive_notice(output, waker, .Status { text: "Session selected. Open the diff or submit a task. No work started.", busy: false })
 }
 
+priv fn publish_followups(controller: InteractiveController, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker, open: bool = false) needs { terminal.TermWakeSys } {
+    let _ = interactive_notice(output, waker, .Followups { generation: controller.queue_generation, items: controller.queued.clone(), paused: !controller.queued.is_empty() && (controller.queue_paused || controller.queue_held), open })
+}
+
 priv fn interactive_command(mut controller: InteractiveController, move command: interactive.Command, busy: bool, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) -> bool needs { InteractiveWork, terminal.TermWakeSys } {
     let observe = command is .SubmitObserved { .. }
     let observation_allowed = if command is .SubmitObserved { context, .. } { context == std.json.encode(controller.snapshot.context) } else { true }
     match command {
+        .OpenFollowups => {
+            controller.queue_open = true
+            controller.queue_held = true
+            controller.queue_paused = true
+            publish_followups(controller, output, waker, true)
+        }
+        .CloseFollowups => {
+            controller.queue_open = false
+            controller.queue_held = !controller.queued.is_empty()
+            controller.queue_paused = controller.queue_held
+            publish_followups(controller, output, waker)
+            let _ = interactive_notice(output, waker, .FollowupsClosed)
+        }
+        .ReleaseFollowups(generation) => {
+            if !controller.queue_open || generation != controller.queue_generation || controller.reconciliation_required || !controller.snapshot.review_id.is_empty() {
+                interactive_fault(output, waker, "Queue changed or work needs a decision. Inspect before releasing follow-ups.")
+            } else {
+                controller.queue_open = false
+                controller.queue_held = false
+                controller.queue_paused = false
+                publish_followups(controller, output, waker)
+                let _ = interactive_notice(output, waker, .FollowupsClosed)
+            }
+        }
+        .EditFollowup { generation, index, text } => {
+            if !controller.queue_open || generation != controller.queue_generation || index >= controller.queued.len() {
+                interactive_fault(output, waker, "Follow-up changed. Your edit is retained. Cancel editing to inspect the current list.")
+            } else if text.trim().is_empty() || text.len() > runtime.MAX_TASK_BYTES {
+                interactive_fault(output, waker, "Follow-up must contain bounded nonempty text. Your edit is retained.")
+            } else {
+                controller.queued[index] = text.clone()
+                controller.queue_generation += 1
+                let _ = interactive_notice(output, waker, .FollowupSaved { generation, text: text.clone() })
+                publish_followups(controller, output, waker)
+            }
+        }
+        .RemoveFollowup { generation, index } => {
+            if !controller.queue_open || generation != controller.queue_generation || index >= controller.queued.len() { interactive_fault(output, waker, "Follow-up changed. Inspect the current list before removing it.") }
+            else { let _ = controller.queued.try_remove(index); controller.queue_generation += 1; publish_followups(controller, output, waker) }
+        }
+        .ClearFollowups(generation) => {
+            if !controller.queue_open || generation != controller.queue_generation { interactive_fault(output, waker, "Queue changed. Inspect before clearing it.") }
+            else { controller.queued.clear(); controller.queue_generation += 1; publish_followups(controller, output, waker) }
+        }
         .Stop | .Quit => {
             controller.quitting = command == .Quit
             controller.next_request = .None
             for text in controller.queued { let _ = interactive_notice(output, waker, .Activity("Cancelled queued input · $text")) }
             controller.queued.clear()
+            controller.queue_held = controller.queue_open
+            controller.queue_generation += 1
+            publish_followups(controller, output, waker)
             if busy || controller.quitting {
                 interactive_invalidate(mut controller, output, waker)
                 let _ = interactive_notice(output, waker, .Status { text: "Stop requested. Checking outstanding actions.", busy })
@@ -104,6 +158,7 @@ priv fn interactive_command(mut controller: InteractiveController, move command:
         }
         .Submit(text) | .SubmitObserved { text, .. } => {
             if !observation_allowed { interactive_restore(output, waker, text, "Observation consent expired. Review this turn again."); return false }
+            if controller.queue_open || !controller.queued.is_empty() { interactive_restore(output, waker, text, "Manage the paused follow-ups before submitting another task."); return false }
             if controller.reconciliation_required {
                 interactive_restore(output, waker, text, "Reconciliation is unavailable. Inspect and revalidate the session before another task.")
             } else if busy || controller.next_request.is_some() {
@@ -127,14 +182,18 @@ priv fn interactive_command(mut controller: InteractiveController, move command:
             return true
         }
         .Queue(text) => {
+            if !controller.pending_route.is_empty() { interactive_restore(output, waker, text, "A route change is pending. Queue after it completes."); return false }
             if controller.queued.len() >= 8 {
                 interactive_restore(output, waker, text, "Eight follow-ups are already queued. Input was not admitted.")
             } else {
                 controller.queued.push(text.clone())
+                controller.queue_generation += 1
+                publish_followups(controller, output, waker)
                 let _ = interactive_notice(output, waker, .Activity("Queued follow-up ${controller.queued.len()} · $text"))
             }
         }
         .SelectRoute(id) => {
+            if controller.queue_open || !controller.queued.is_empty() { interactive_fault(output, waker, "Clear queued follow-ups before changing route."); return false }
             if busy {
                 controller.pending_route = id.clone()
                 let _ = interactive_notice(output, waker, .Activity("Selected $id for the next turn. The active request keeps its route."))

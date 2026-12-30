@@ -1,19 +1,5 @@
 namespace dyot
 
-priv fn backend_exact(text: str) -> str {
-    let out = "\""
-    for scalar in text.chars() {
-        if scalar == 34 { out.push("\\\"") }
-        else {
-            let character = ""
-            std.text.push_scalar(mut character, scalar)
-            out.push(dyotcli.plain(character))
-        }
-    }
-    out.push("\"")
-    out
-}
-
 priv fn backend_context(state: runtime.SessionState, route: str) -> InteractiveContext {
     InteractiveContext { session_id: state.session_id.clone(), objective_id: state.objective_id.clone(), revision: state.revision, sequence: state.sequence, route_id: route.clone() }
 }
@@ -87,8 +73,8 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Interac
             if offer.review is .Some(plan) {
                 let diff = ""
                 if !plan.required_verifier_sha256.is_empty() { diff.push("Verifier proof SHA-256 ${plan.required_verifier_sha256}\n") }
-                for change in plan.changes { diff.push("File ${dyotcli.plain(change.path)}\nBefore ${backend_exact(change.before)}\nAfter ${backend_exact(change.after)}\n") }
-                snapshot.messages.push(.Review(interactive.Review { id: snapshot.review_id.clone(), title: "Proposed changes   ·   Compare the exact text before saving", diff }))
+                for change in plan.changes { diff.push(dyotcli.describe_change(change.path, change.before, change.after)) }
+                snapshot.messages.push(.Review(interactive.Review { id: snapshot.review_id.clone(), title: "Proposed changes   ·   Inspect every changed line before saving", diff }))
             }
         }
     }

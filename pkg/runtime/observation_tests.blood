@@ -155,3 +155,25 @@ test "an earlier stop refuses observation before reaching its service" {
         assert message == "observation stopped before dispatch"
     }
 }
+
+test "retained observations reject extra fields malformed provenance and oversized facts" {
+    let state = session_fixture()
+    state.allow_verifier_observation = true
+    state.verifier = VerifierBinding { selection_sha256: identity.sha256("selection"), descriptor_sha256: identity.sha256("descriptor") }
+    state.activity = "observe"
+    let facts = CandidateFacts { candidate_sha256: identity.sha256("candidate"), installation_sha256: identity.sha256("installation"), tool_sha256: identity.sha256("tool"), observed_rows: ["row"], missing_input: [] }
+    let receipt = retained_candidate_observation(state, facts)?
+    let encoded = std.json.encode(receipt)
+    assert read_retained_candidate_observation(encoded)? == receipt
+    for invalid in [encoded.replace("\"facts\":", "\"raw_payload\":\"private\",\"facts\":"), encoded.replace("\"observed_rows\":", "\"raw\":\"private\",\"observed_rows\":"), encoded.replace("\"sequence\":2", "\"sequence\":0"), encoded.replace("\"sequence\":2", "\"sequence\":2,\"sequence\":2")] {
+        assert invalid != encoded
+        assert (try read_retained_candidate_observation(invalid)).is_err()
+    }
+    let large = facts.clone()
+    for i in 0..128 { large.observed_rows.push("$i${"x".repeat(120)}") }
+    assert (try retained_candidate_observation(state, large)).is_err()
+    let disabled = state.clone()
+    disabled.allow_verifier_observation = false
+    assert (try retained_candidate_observation(disabled, facts)).is_err()
+    assert (try retained_candidate_observation(advance_session(state, .Stop)?, facts)).is_err()
+}

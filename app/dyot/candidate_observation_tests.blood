@@ -32,3 +32,40 @@ test "missing candidate inputs remain facts without creating a verifier verdict"
     assert facts.missing_input == ["runtime_input"]
     assert !std.json.encode(facts).contains("passed") && !std.json.encode(facts).contains("approval")
 }
+
+test "local show and resume inspect retained facts without the removed verifier or replaying them" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-view-project")?
+        defer std.os.remove_all(project)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "observation-view-store")?
+        defer std.os.remove_all(directory)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(directory, project, runtime.MAX_SESSION_TOKENS)?
+        let state = {
+            let writer = sessionstore.acquire(store)?
+            defer sessionstore.Writer.release(move writer)
+            sessionstore.admit(store, writer, runtime.SessionRequest {
+                kind: .Investigate, scope: store.scope.scope.clone(), request_id: "observe"
+                input_sha256: identity.sha256("observe"), route: "work", task: "Investigate the boundary"
+                project_sha256: identity.sha256("baseline"), allow_verifier_observation: true
+                verifier: runtime.VerifierBinding { selection_sha256: identity.sha256("removed selection"), descriptor_sha256: identity.sha256("removed descriptor") }
+            })?.state.clone()
+        }
+        let action = sessionstore.record(store, state, .Activity("observe"))?
+        let facts = runtime.CandidateFacts { candidate_sha256: identity.sha256("candidate"), installation_sha256: identity.sha256("removed installation"), tool_sha256: identity.sha256("removed tool"), observed_rows: ["LOCAL_ONLY_HISTORICAL_ROW"], missing_input: [] }
+        let body = std.json.encode(runtime.retained_candidate_observation(action, facts)?)
+        let observed = sessionstore.record(store, action, .CandidateObserved { candidate: facts.candidate_sha256.clone(), digest: identity.sha256(body) }, body)?
+        let stopped = sessionstore.record(store, observed, .Stop)?
+        let reopened = sessionstore.open(directory)?
+        for kind in ["show", "resume"] {
+            let view = session_view(reopened, stopped, kind, false)?
+            assert view.candidate_observations.len() == 1 && view.candidate_observations[0].facts == facts
+            assert view.candidate_observations[0].sequence == observed.sequence
+            assert !view.writer_present && view.state.model_calls == 0 && view.review.is_none()
+        }
+        for kind in ["stop", "fork", "investigate"] {
+            assert session_view(reopened, stopped, kind, false)?.candidate_observations.is_empty()
+        }
+        assert session_view(reopened, stopped, "show", false, observed.sequence)?.candidate_observations.is_empty()
+    }
+}

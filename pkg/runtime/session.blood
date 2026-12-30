@@ -38,6 +38,8 @@ pub struct SessionRequest {
 
 @derive(std.Json)
 pub struct SessionState {
+    candidate_observation_sha256: str = ""
+    observed_candidates: Vec<str> = []
     allow_verifier_observation: bool = false
     disclosure: Option<DisclosureRoute> = .None
     goal_disclosure: Option<DisclosureRoute> = .None
@@ -79,6 +81,7 @@ pub struct SessionState {
 
 @derive(std.Json)
 pub struct SessionEntry {
+    candidate_observation_sha256: str = ""
     disclosure: Option<DisclosureRoute> = .None
     request_manifest_sha256: str = ""
     request_id: str
@@ -103,6 +106,7 @@ pub struct SessionEntry {
 
 pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
     SessionEntry {
+        candidate_observation_sha256: state.candidate_observation_sha256.clone()
         disclosure: state.disclosure.clone()
         request_manifest_sha256: state.request_manifest_sha256.clone()
         request_id: state.request_id.clone(), attempt_id: state.attempt_id.clone()
@@ -122,6 +126,7 @@ pub struct SessionIdentity { session_id: str, objective_id: str, attempt_id: str
 pub struct Admission { state: SessionState, replay: bool }
 
 pub enum SessionEvent {
+    CandidateObserved { candidate: str, digest: str }
     Activity(str)
     Reserve(u64)
     Settle(inference.TokenUsage)
@@ -271,6 +276,7 @@ pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionSt
     if event is .RecoveryBaseline { approval, project } { return observe_session_baseline(previous, approval, project)? }
     let state = previous.clone()
     state.observed_usage = .None
+    state.candidate_observation_sha256 = ""
     state.sequence = previous.sequence.checked_add(1) catch { std.Overflow { .. } => fail Rejected { message: "session event index exhausted" } }
     if event is .Stop {
         state.stopped = true
@@ -349,6 +355,13 @@ pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionSt
     }
     if state.status != "running" { reject("the current attempt cannot start work")? }
     match event {
+        .CandidateObserved { candidate, digest } => {
+            check_observation_owner(previous, candidate)?
+            if !identity.is_sha256(digest) { reject("invalid retained candidate observation identity")? }
+            state.observed_candidates.push(candidate.clone())
+            state.candidate_observation_sha256 = digest.clone()
+            state.activity = "candidate_observed"
+        },
         .Activity(label) => {
             if state.read_only && (label == "patch" || label == "check" || label == "observe") { reject("a read-only objective cannot edit or run checks")? }
             if label == "observe" && !state.allow_verifier_observation { reject("candidate observation was not authorized for this turn")? }
