@@ -1,0 +1,66 @@
+namespace localfiles
+
+priv const MAX_CONNECTION_PATH_DEPTH: u64 = 64
+
+priv fn connection_parts(path: str) -> Vec<str> fails { Refused } {
+    for character in path.chars() {
+        if character < 32 || (character >= 127 && character <= 159) { refuse("connections paths contain control characters")? }
+    }
+    let parts = validate_parts(path, true)?
+    if parts.is_empty() || parts.len() > MAX_CONNECTION_PATH_DEPTH { refuse("connections path exceeds the bounded directory depth")? }
+    move parts
+}
+
+priv fn connection_directory_id(dir: std.os.DirFd) -> std.sys.FileId
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let .Some(identity) = std.sys.stat_meta(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() else {
+        fail Refused { message: "connections directory identity is unavailable" }
+    }
+    identity
+}
+
+priv fn connection_parent(move dir: std.os.DirFd, parts: Vec<str>, at: u64, project: Option<std.sys.FileId>) -> std.os.DirFd
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    if project.is_some() {
+        let identity = connection_directory_id(dir) catch {
+            Refused { message } => { std.os.DirFd.close_quiet(move dir); fail Refused { message } },
+            std.os.Errno { code } => { std.os.DirFd.close_quiet(move dir); fail std.os.Errno { code } }
+        }
+        if project == .Some(identity) {
+            std.os.DirFd.close_quiet(move dir)
+            fail Refused { message: "connections file must remain outside the selected project" }
+        }
+    }
+    if at == parts.len() - 1 { return move dir }
+    let next = dir.open_dir_at_nofollow(parts[at]) catch {
+        std.os.Errno { code } => { std.os.DirFd.close_quiet(move dir); fail std.os.Errno { code } }
+    }
+    std.os.DirFd.close_quiet(move dir)
+    connection_parent(move next, parts, at + 1, project)?
+}
+
+pub fn read_connections(path: str, project_root: str, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    if max_bytes == 0 || max_bytes > MAX_LOCAL_TEXT_BYTES { refuse("invalid connections file byte limit")? }
+    let parts = connection_parts(path)?
+    let project: Option<std.sys.FileId> = if project_root.is_empty() { .None } else {
+        connection_parts(project_root)?
+        let root = open_root(project_root)?
+        defer std.os.DirFd.close_quiet(move root)
+        .Some(connection_directory_id(root)?)
+    }
+    let parent = connection_parent(move std.os.DirFd.open_dir_nofollow("/")?, parts, 0, project)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = parent.open_at_bytes(std.bytes.of_str(parts[parts.len() - 1]), flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let stat = fd.fstat()?
+    let .Some(owner) = std.os.current_euid() else { fail Refused { message: "connections file ownership is unavailable" } }
+    if std.sys.stat_uid(stat) != owner || (std.sys.stat_mode(stat).to_u32() & 18) != 0 || std.sys.stat_nlink(stat) != 1 {
+        refuse("connections file requires its current owner, one link and no group or other write access")?
+    }
+    read_open_file(fd, stat, max_bytes)?
+}

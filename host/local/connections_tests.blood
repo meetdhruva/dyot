@@ -1,0 +1,114 @@
+namespace localfiles
+
+priv const TEST_SETTINGS_BYTES: u64 = 16384
+
+priv fn set_connection_mode(dir: std.os.DirFd, leaf: str, mode: u32)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let fd = dir.open_at_bytes(std.bytes.of_str(leaf), std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+    let raw = std.os.into_raw(move fd)
+    defer std.os.close_quiet(move std.os.from_raw(raw))
+    std.os.fchmod(raw, mode)?
+}
+
+test "connections paths and byte limits reject ambiguity without exposing operands" {
+    provide { std.os.Libc } {
+        for path in ["", "relative", "/", "/a/../b", "/a/./b", "/a//b", "/a/", "/a\\b", "/a\u{0}b", "/a\nb", "/a\u{85}b"] {
+            let result: Option<str> = try read_connections(path, "", TEST_SETTINGS_BYTES)
+            assert result.is_none()
+        }
+        let deep = ""
+        for index in 0..65 { deep.push("/x") }
+        assert (try connection_parts(deep)).is_err()
+        for size in [0u64, MAX_LOCAL_TEXT_BYTES + 1] {
+            let result: Option<str> = try read_connections("/sensitive-example-value", "", size)
+            assert result.is_none()
+        }
+        match try connection_parts("/sensitive-example-value/../config") {
+            .Ok(_) => assert false,
+            .Err(error) => assert !error.message.contains("sensitive-example-value")
+        }
+    }
+}
+
+test "real connections files enforce owner permissions links and bounded stable reads" {
+    provide { std.os.Libc } {
+        let parent = std.os.physical_path("/tmp")?
+        let root = std.os.temp_dir(parent, "connections")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let text = "{\"version\":1,\"connections\":[{\"name\":\"work\",\"provider\":\"anthropic\"}]}"
+        create_at(dir, "accounts.json", text)?
+        assert read_connections(std.path.join(root, "accounts.json"), "", TEST_SETTINGS_BYTES)? == text
+        assert read_connections(std.path.join(root, "accounts.json"), "", text.len())? == text
+        let small: Option<str> = try read_connections(std.path.join(root, "accounts.json"), "", text.len() - 1)
+        assert small.is_none()
+        for mode in [256u32, 388u32, 416u32, 420u32] {
+            set_connection_mode(dir, "accounts.json", mode)?
+            assert read_connections(std.path.join(root, "accounts.json"), "", TEST_SETTINGS_BYTES)? == text
+        }
+        for mode in [400u32, 402u32, 438u32] {
+            set_connection_mode(dir, "accounts.json", mode)?
+            let rejected: Option<str> = try read_connections(std.path.join(root, "accounts.json"), "", TEST_SETTINGS_BYTES)
+            assert rejected.is_none()
+        }
+        set_connection_mode(dir, "accounts.json", 384)?
+        std.os.link(std.path.join(root, "accounts.json"), std.path.join(root, "second.json"))?
+        let linked: Option<str> = try read_connections(std.path.join(root, "accounts.json"), "", TEST_SETTINGS_BYTES)
+        assert linked.is_none()
+        std.os.unlink(std.path.join(root, "second.json"))?
+        assert read_connections(std.path.join(root, "accounts.json"), "", TEST_SETTINGS_BYTES)? == text
+        std.os.symlinkat("accounts.json", dir, "symlink.json")?
+        std.os.symlinkat(".", dir, "alias")?
+        dir.mkdir_at_bytes(std.bytes.of_str("directory.json"), 448)?
+        create_at(dir, "binary.json", "a\u{0}b")?
+        for path in ["symlink.json", "alias/accounts.json", "directory.json", "binary.json"] {
+            let rejected: Option<str> = try read_connections(std.path.join(root, path), "", TEST_SETTINGS_BYTES)
+            assert rejected.is_none()
+        }
+        let sized = ""
+        for index in 0..TEST_SETTINGS_BYTES { sized.push(" ") }
+        create_at(dir, "boundary.json", sized)?
+        assert read_connections(std.path.join(root, "boundary.json"), "", TEST_SETTINGS_BYTES)?.len() == TEST_SETTINGS_BYTES
+        sized.push(" ")
+        create_at(dir, "large.json", sized)?
+        let large: Option<str> = try read_connections(std.path.join(root, "large.json"), "", TEST_SETTINGS_BYTES)
+        assert large.is_none()
+    }
+}
+
+test "real connections paths exclude every selected project ancestor by directory identity" {
+    provide { std.os.Libc } {
+        let parent = std.os.physical_path("/tmp")?
+        let root = std.os.temp_dir(parent, "connections-project")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.mkdir_at_bytes(std.bytes.of_str("project"), 448)?
+        dir.mkdir_at_bytes(std.bytes.of_str("account"), 448)?
+        let project_path = std.path.join(root, "project")
+        let project = open_root(project_path)?
+        defer std.os.DirFd.close_quiet(move project)
+        project.mkdir_at_bytes(std.bytes.of_str("nested"), 448)?
+        create_at(project, "config.json", "{}")?
+        let nested_path = std.path.join(project_path, "nested")
+        let nested = open_root(nested_path)?
+        defer std.os.DirFd.close_quiet(move nested)
+        create_at(nested, "config.json", "{}")?
+        let account_path = std.path.join(root, "account")
+        let account = open_root(account_path)?
+        defer std.os.DirFd.close_quiet(move account)
+        create_at(account, "config.json", "{}")?
+        assert connection_directory_id(project)? != connection_directory_id(account)?
+        assert read_connections(std.path.join(account_path, "config.json"), project_path, TEST_SETTINGS_BYTES)? == "{}"
+        for file in [std.path.join(project_path, "config.json"), std.path.join(nested_path, "config.json")] {
+            let rejected: Option<str> = try read_connections(file, project_path, TEST_SETTINGS_BYTES)
+            assert rejected.is_none()
+        }
+        let ancestor: Option<str> = try read_connections(std.path.join(account_path, "config.json"), root, TEST_SETTINGS_BYTES)
+        assert ancestor.is_none()
+        let forbidden_parent: Option<str> = try read_connections(std.path.join(account_path, "config.json"), parent, TEST_SETTINGS_BYTES)
+        assert forbidden_parent.is_none()
+    }
+}

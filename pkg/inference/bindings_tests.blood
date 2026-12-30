@@ -46,3 +46,38 @@ test "registry descriptor parsing shares exact decimal bounds" {
         assert (try parse_key_fd(value)).is_err()
     }
 }
+
+priv fn connections_fixture() -> str { "{\"version\":1,\"connections\":[{\"name\":\"work\",\"provider\":\"anthropic\"},{\"name\":\"home\",\"provider\":\"anthropic\"}]}" }
+
+test "connections files preserve separate accounts and accept decoded valid names" {
+    let entries = parse_connections(connections_fixture())?
+    assert entries.len() == 2 && entries[0].name == "work" && entries[1].name == "home"
+    assert entries[0].key_fd == -1 && entries[1].key_fd == -1
+    assert parse_connections(connections_fixture().replace("work", "w\\u006frk"))?[0].name == "work"
+    assert parse_connections(" \n${connections_fixture()}\t")?.len() == 2
+}
+
+test "connections files enforce exact fields types duplicates escapes and bounds" {
+    for text in ["", "null", "[]", "{}", "{\"version\":2,\"connections\":[]}", "{\"version\":1,\"connections\":[]}", "{\"version\":\"1\",\"connections\":[]}", "{\"version\":1,\"connections\":{}}", "{\"version\":1,\"version\":1,\"connections\":[]}", "{\"version\":1,\"connections\":[null]}"] {
+        assert (try parse_connections(text)).is_err()
+    }
+    let base = connections_fixture()
+    for text in [base.replace("\"version\":1", "\"version\":1,\"token\":\"sensitive-example-value\""), base.replace("\"name\":\"work\"", "\"name\":\"work\",\"name\":\"work\""), base.replace("\"name\":\"work\"", "\"name\":3"), base.replace("\"name\":\"work\"", "\"name\":\"work\",\"key_fd\":3"), base.replace("\"provider\":\"anthropic\"", "\"provider\":null"), base.replace("work", "home"), base.replace("work", "bad\\q"), base.replace("work", "bad\\u000a"), base.replace("anthropic", "https://example.invalid"), "${base} trailing", base.replace("\"version\":1", "\"version\":1,\"ver\\u0073ion\":1")] {
+        match try parse_connections(text) {
+            .Ok(_) => assert false,
+            .Err(error) => assert !error.message.contains("sensitive-example-value")
+        }
+    }
+    let padded = base.clone()
+    while padded.len() < MAX_CONNECTIONS_BYTES { padded.push(" ") }
+    assert parse_connections(padded)?.len() == 2
+    padded.push(" ")
+    assert (try parse_connections(padded)).is_err()
+    let many = "{\"version\":1,\"connections\":["
+    for index in 0..MAX_BINDINGS {
+        if index != 0 { many.push(",") }
+        many.push("{\"name\":\"account-${index}\",\"provider\":\"anthropic\"}")
+    }
+    assert parse_connections("${many}]}")?.len() == MAX_BINDINGS
+    assert (try parse_connections("${many},{\"name\":\"extra\",\"provider\":\"anthropic\"}]}")).is_err()
+}

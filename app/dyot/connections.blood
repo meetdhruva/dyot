@@ -1,5 +1,16 @@
 namespace dyot
 
+priv fn launch_options(args: [str]) -> dyotcli.Options needs { std.os.Libc } fails { dyotcli.Invalid } {
+    let options = dyotcli.parse(args)?
+    if options.connections_path.is_empty() { return move options }
+    let text = localfiles.read_connections(options.connections_path, options.root, inference.MAX_CONNECTIONS_BYTES) catch {
+        localfiles.Refused { message } => fail dyotcli.Invalid { message: "Cannot use --connections. $message" },
+        std.os.Errno { .. } => fail dyotcli.Invalid { message: "Cannot open --connections. Check the file and every directory in its physical path." },
+        std.Malformed { .. } => fail dyotcli.Invalid { message: "The connections file must use UTF-8." }
+    }
+    dyotcli.with_connections(move options, text)?
+}
+
 priv fn model_choices(bindings: [inference.Binding]) -> Vec<terminal.Choice> fails { hosted.InvalidSelection } {
     let choices = Vec.new<terminal.Choice>()
     for binding in bindings {

@@ -139,7 +139,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let args = std.os.args()
-        let options = dyotcli.parse(args) catch {
+        let options = launch_options(args) catch {
             dyotcli.Invalid { message } => {
                 std.sys.Stdio.eprintln("dyot: $message")
                 return 2

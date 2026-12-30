@@ -12,6 +12,7 @@ pub struct Options {
     model: str,
     provider: str,
     connection: str,
+    connections_path: str,
     bindings: Vec<inference.Binding>,
     pick: bool,
     live_catalog: bool,
@@ -63,7 +64,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
         "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--pick" => mode == .Edit,
-        "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
+        "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
         "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
         "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
@@ -72,7 +73,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
 }
 
 pub fn parse(args: [str]) -> Options fails { Invalid } {
-    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", connection: "", bindings: [], pick: false, live_catalog: false, thinking: "", max_output_tokens: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
+    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", connection: "", connections_path: "", bindings: [], pick: false, live_catalog: false, thinking: "", max_output_tokens: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
     if args.is_empty() { return move options }
     options.mode = match args[0] {
         "--help" => .Help,
@@ -110,7 +111,11 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--root" => options.root = value.clone(),
             "--file" => options.file = value.clone(),
             "--model" => options.model = value.clone(),
-            "--bind" => binding_values.push(value.clone()),
+            "--connections" => options.connections_path = value.clone(),
+            "--bind" => {
+                if binding_values.len() >= inference.MAX_BINDINGS { fail Invalid { message: "Too many named connections." } }
+                binding_values.push(value.clone())
+            },
             "--connection" => options.connection = value.clone(),
             "--provider" => options.provider = value.clone(),
             "--catalog" => {
@@ -141,42 +146,35 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         index = index + 2
     }
     options.bindings = inference.parse_bindings(binding_values) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
-    let named = !options.bindings.is_empty()
-    if named && (seen.contains("--provider") || seen.contains("--key-fd") || seen.contains("--port")) {
-        fail Invalid { message: "Named connections exclude --provider, --key-fd and --port." }
+    let reads_file = !options.connections_path.is_empty()
+    let named = reads_file || !options.bindings.is_empty()
+    if reads_file && (!is_absolute(options.connections_path) || options.connections_path == "/") {
+        fail Invalid { message: "--connections must be an absolute physical file path without aliases." }
     }
-    if !named && (seen.contains("--connection") || options.pick) { fail Invalid { message: "Connection selection requires --bind." } }
+    if named && (seen.contains("--provider") || seen.contains("--port")) {
+        fail Invalid { message: "Named connections exclude --provider and --port." }
+    }
+    if !options.bindings.is_empty() && seen.contains("--key-fd") {
+        fail Invalid { message: "Use either --bind descriptors or --key-fd." }
+    }
+    if !named && (!options.connection.is_empty() || options.pick) {
+        fail Invalid { message: "Connection selection requires --bind or --connections." }
+    }
+    if !options.connection.is_empty() && !inference.is_connection_name(options.connection) {
+        fail Invalid { message: "The selected connection name is invalid." }
+    }
     if options.pick {
-        for flag in ["--connection", "--model", "--thinking", "--max-output-tokens", "--catalog", "--provider", "--key-fd", "--port"] {
+        for flag in ["--connection", "--model", "--thinking", "--max-output-tokens", "--catalog", "--key-fd"] {
             if seen.contains(flag) { fail Invalid { message: "--pick excludes explicit inference selection and controls." } }
         }
         let available = false
-        for binding in options.bindings {
-            if binding.key_fd != -1 { available = true }
-        }
+        for binding in options.bindings { if binding.key_fd != -1 { available = true } }
         if !available { fail Invalid { message: "--pick requires at least one connection with a descriptor." } }
-    } else if named && (options.mode != .Models || options.live_catalog || seen.contains("--connection")) {
-        if !seen.contains("--connection") { fail Invalid { message: "Named inference and live catalogs require --connection." } }
-        let selected = inference.binding_index(options.bindings, options.connection) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
-        options.provider = options.bindings[selected].provider.clone()
-        options.key_fd = options.bindings[selected].key_fd
-        if options.mode != .Models && options.key_fd == -1 { fail Invalid { message: "Named inference requires the selected connection's descriptor." } }
+    } else if named && (options.mode != .Models || options.live_catalog || options.key_fd != -1) && options.connection.is_empty() {
+        fail Invalid { message: "Named inference and live catalogs require --connection." }
     }
-    if options.mode == .Models {
-        if named {
-            for binding in options.bindings {
-                if binding.key_fd != -1 && (!options.live_catalog || binding.name != options.connection) {
-                    fail Invalid { message: "Model listing permits only the selected live connection's descriptor." }
-                }
-            }
-        } else if options.live_catalog {
-            if !seen.contains("--provider") { fail Invalid { message: "Live catalog inspection requires --provider." } }
-        } else if seen.contains("--key-fd") { fail Invalid { message: "Credential input requires an explicit live catalog lookup." } }
-        return move options
-    }
-    if options.live_catalog && (options.provider.is_empty() || options.key_fd == -1 || !seen.contains("--model")) {
-        fail Invalid { message: "Live catalog inference requires a provider, credential descriptor and explicit --model." }
-    }
+    if !reads_file { options = select_options(move options)? }
+    if options.mode == .Models { return move options }
     for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
         let required = allows(options.mode, flag) && !(flag == "--prompt" && options.mode == .Edit)
         if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }
@@ -203,4 +201,48 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if std.text.eq_ignore_ascii_case(options.file, options.tests) || std.text.eq_ignore_ascii_case(options.file, options.output) || std.text.eq_ignore_ascii_case(options.tests, options.output) { fail Invalid { message: "--file, --tests and --output must name distinct files." } }
     }
     move options
+}
+
+priv fn select_options(move options: Options) -> Options fails { Invalid } {
+    let named = !options.bindings.is_empty()
+    if named && !options.connection.is_empty() {
+        let selected = inference.binding_index(options.bindings, options.connection) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
+        options.provider = options.bindings[selected].provider.clone()
+        options.key_fd = options.bindings[selected].key_fd
+        if options.mode != .Models && options.key_fd == -1 { fail Invalid { message: "Named inference requires the selected connection's descriptor." } }
+    }
+    if options.mode == .Models {
+        if named {
+            for binding in options.bindings {
+                if binding.key_fd != -1 && (!options.live_catalog || binding.name != options.connection) {
+                    fail Invalid { message: "Model listing permits only the selected live connection's descriptor." }
+                }
+            }
+        } else if options.live_catalog {
+            if options.provider.is_empty() { fail Invalid { message: "Live catalog inspection requires --provider." } }
+        } else if options.key_fd != -1 { fail Invalid { message: "Credential input requires an explicit live catalog lookup." } }
+        return move options
+    }
+    if options.live_catalog && (options.provider.is_empty() || options.key_fd == -1 || options.model.is_empty()) {
+        fail Invalid { message: "Live catalog inference requires a provider, credential descriptor and explicit --model." }
+    }
+    move options
+}
+
+pub fn with_connections(move options: Options, text: str) -> Options fails { Invalid } {
+    if options.connections_path.is_empty() { fail Invalid { message: "A connections file must be selected explicitly." } }
+    let entries = inference.parse_connections(text) catch { inference.InvalidBinding(message) => { fail Invalid { message } } }
+    for supplied in options.bindings {
+        let selected = inference.binding_index(entries, supplied.name) catch { inference.InvalidBinding(message) => { fail Invalid { message } } }
+        if entries[selected].provider != supplied.provider { fail Invalid { message: "A credential binding cannot replace a file connection's provider." } }
+        entries[selected].key_fd = supplied.key_fd
+    }
+    if options.key_fd != -1 {
+        if !options.bindings.is_empty() { fail Invalid { message: "File credentials must use one descriptor syntax." } }
+        let selected = inference.binding_index(entries, options.connection) catch { inference.InvalidBinding(message) => { fail Invalid { message } } }
+        entries[selected].key_fd = options.key_fd
+    }
+    options.bindings = move entries
+    options.connections_path = ""
+    select_options(move options)?
 }
