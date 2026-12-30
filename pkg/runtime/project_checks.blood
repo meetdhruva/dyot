@@ -82,7 +82,10 @@ pub fn judge_project(project: identity.ProjectInputs, tests: str, changes: Vec<d
         }
     }
     let description = describe_failures(failures)
-    if !reproduced { return incomplete("Selected suite already passes. Original failures include $description") }
+    if !reproduced {
+        let suite = failures[0].split(" > ")[0]
+        return incomplete("$tests already passes. Original failures include $description. Read $suite, then use that failing suite for check. Each check covers all suites.")
+    }
     if extensions.len() == changes.len() {
         return CheckResult { verdict: "failed", summary: "Original failures include $description.${baseline.notes} Stage a source fix.", evidence: "" }
     }

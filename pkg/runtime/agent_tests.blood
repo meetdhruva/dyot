@@ -188,7 +188,8 @@ test "agent stops repeated malformed action after bounded diagnostic recovery" {
         let result = investigate("Boundary issue", agent_project())?
         assert result.model_calls == 2
         assert result.status == "blocked"
-        assert result.summary == "Repeated invalid action without progress"
+        assert result.summary.starts_with("Repeated invalid action without progress.")
+        assert result.summary.contains("expected one JSON object")
     }
 }
 
@@ -397,4 +398,34 @@ test "agent preserves known usage and distinguishes the incomplete request on fa
         assert error.message.contains("3 input and 7 output")
         assert error.message.contains("may be unknown")
     }
+}
+
+test "agent can repeat a refused check after reading the required suite" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"),
+        agent_check(), agent_read("rules_tests.blood"), agent_check(), agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+    assert result.evidence == "PRIVATE_HOST_PROOF"
+}
+
+test "agent can repeat a refused patch after reading the required source" {
+    let result = agent_run([
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_read("rules.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_read("rules_tests.blood"),
+        agent_check(), agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+}
+
+test "a redundant check of another suite cannot discard whole-project evidence" {
+    let other = agent_check()
+    other.tests = "other_tests.blood"
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(), other, agent_action("finish")
+    ])?
+    assert result.status == "ready_for_review"
+    assert result.tests == "rules_tests.blood"
+    assert result.evidence == "PRIVATE_HOST_PROOF"
 }

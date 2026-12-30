@@ -148,14 +148,15 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
     let result = AgentResult { status: "blocked", summary: "Model call limit reached", changes: [], tests: "", evidence: "", model: "", model_calls: 0, prompt_tokens: 0, output_tokens: 0 }
     let read_paths: Vec<str> = []
     let seen: Set<str> = Set.new()
-    let checked: Set<str> = Set.new()
     let history = ""
     let map = ""
     for file in project.files { map.push("${file.path}\n") }
     let initial = "{\"issue\":${std.json.encode(instruction)},\"project_files\":${std.json.encode(map)},\"observations\":"
     let fixed_bytes = agent_system_prompt().len() + ACTION_SCHEMA.len()
     while result.model_calls < MAX_AGENT_CALLS {
-        let request = "$initial${std.json.encode(history)}}"
+        let staged: Vec<str> = []
+        for change in result.changes { staged.push(change.path.clone()) }
+        let request = "$initial${std.json.encode(history)},\"read_files\":${std.json.encode(read_paths)},\"staged_files\":${std.json.encode(staged)},\"all_suites_passed\":${std.json.encode(result.status == "ready_for_review")}}"
         let request_bytes = request.len() + fixed_bytes
         if request_bytes > MAX_AGENT_CONTEXT_BYTES {
             result.summary = "Context byte limit reached before dispatch"
@@ -184,15 +185,30 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
                 result.status = "blocked"
                 result.evidence = ""
                 let fingerprint = identity.sha256(completion.content)
-                if !seen.insert("invalid:$fingerprint") { result.summary = "Repeated invalid action without progress"; break }
-                history.push("\nRejected action: ${std.json.encode(message)}")
+                if !seen.insert("invalid:$fingerprint") {
+                    result.summary = "Repeated invalid action without progress. $message"
+                    break
+                }
+                history.push("\nRejected action. ${std.json.encode(message)}. Choose a different valid action. Only read sets start_line and line_count. Only check sets tests. Use an empty path for search, check and finish. Use empty strings and zeroes elsewhere.")
                 continue
             }
         }
+        if action.op == "check" && result.status == "ready_for_review" {
+            result.summary = "Every declared suite passed on the current changes. No additional check was needed."
+            return move result
+        }
         let fingerprint_action = action.clone()
         fingerprint_action.summary = ""
-        let fingerprint = identity.sha256("${std.json.encode(fingerprint_action)}:${std.json.encode(result.changes)}")
-        if !seen.insert(fingerprint) { result.summary = "Repeated action without progress"; break }
+        let admitted = match action.op {
+            "check" => read_paths.contains(action.tests),
+            "patch" => read_paths.contains(action.path),
+            _ => true
+        }
+        let fingerprint = identity.sha256("${std.json.encode(fingerprint_action)}:$admitted:${std.json.encode(result.changes)}")
+        if !seen.insert(fingerprint) {
+            result.summary = "Repeated action without progress (${action.op})"
+            break
+        }
         AgentEvents.before(action.op)?
         if action.op == "finish" {
             if result.status != "ready_for_review" { result.status = if result.changes.is_empty() { "explanation" } else { "blocked" } }
@@ -202,9 +218,8 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
         if action.op == "check" {
             result.status = "blocked"
             result.evidence = ""
-            let key = identity.sha256("${action.tests}:${std.json.encode(result.changes)}")
-            if !read_paths.contains(action.tests) || !checked.insert(key) {
-                history.push("\nCheck rejected: read the regression suite and change the candidate or suite before repeating a check")
+            if !admitted {
+                history.push("\nCheck rejected. First read ${action.tests}, then check that suite.")
                 continue
             }
             let verdict = Checks.check(action.tests, result.changes)?
@@ -234,7 +249,13 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
         history.push("\nAction: ${std.json.encode(action)}\nObservation: ")
         match observation {
             .Ok(value) => history.push(value),
-            .Err(Rejected { message }) => { result.status = "blocked"; result.evidence = ""; history.push("Rejected: ${std.json.encode(message)}") }
+            .Err(Rejected { message }) => {
+                if action.op == "patch" {
+                    result.status = "blocked"
+                    result.evidence = ""
+                }
+                history.push("Rejected: ${std.json.encode(message)}")
+            }
         }
     }
     if result.status == "ready_for_review" { result.summary = "Host proved the staged repair. Investigation stopped at its limit" }
