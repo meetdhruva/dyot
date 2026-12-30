@@ -1,0 +1,117 @@
+namespace mcptools
+
+test "successful observations retain nonzero completion and EOF waiting remains normal" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for tail in ["exit 0", "IFS= read -r fourth; exit 0", "exit 7", "kill -TERM \u{24}\u{24}", "exec /bin/sleep 30"] {
+            let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+            installation.args[1].push("; $tail")
+            let started = std.sys.Clock.now()
+            let .Observed { observation } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+            assert observation.result.contains("observed")
+            if tail == "exit 7" { assert observation.stderr.contains("[dyot host] Tool server exited with code 7.") }
+            else if tail == "kill -TERM \u{24}\u{24}" { assert observation.stderr.contains("exited from signal 15") }
+            else if tail == "exec /bin/sleep 30" { assert observation.stderr.contains("The host requested process cleanup.") }
+            else { assert observation.stderr.is_empty() }
+            assert std.sys.Clock.now() - started < 1000000000
+        }
+    }
+}
+
+test "public call cancellation preserves uncertain execution and reaps the owned child" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = std.os.temp_dir(std.os.physical_path("/tmp")?, "mcp-call-cancel")?
+        defer std.os.remove_all(folder)?
+        let marker = "$folder/dispatched"
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        installation.args[1] = "IFS= read -r first; printf '%s\\n' '$FIXTURE_DISCOVERY'; IFS= read -r second; printf '%s\\n' '${fixture_page()}'; IFS= read -r third; printf '%s' \u{22}\u{24}\u{24}\u{22} > '$marker'; exec /bin/sleep 30"
+        let outcomes = std.sync.Channel.new<Outcome>(1)
+        defer std.sync.Channel.release(move outcomes)
+        let pid = 0u64
+        let started = std.sys.Clock.now()
+        scope(max_concurrency = 1) {
+            let task = fork {
+                let outcome = invoke(installation, fixture_invocation(installation))
+                assert outcomes.send(move outcome).is_ok()
+            }
+            while std.sys.Clock.now() - started < 1000000000 {
+                let observed: Option<str> = try std.sys.Fs.read_text(marker)
+                if observed is .Some(value) {
+                    let parsed: Option<u64> = try std.num.parse_u64(value)
+                    if parsed is .Some(child) && child > 0 { pid = child; break }
+                }
+                if std.tasks.scope_token().wait_timeout(2000000) { break }
+            }
+            std.tasks.Task.cancel(move task)
+        }
+        let .Ok(.Blocked { failure }) = outcomes.recv_timeout(1000000000) else { assert false; return }
+        assert failure.kind == .Cancelled && failure.execution == .MayHaveRun
+        assert pid > 0 && (try std.sys.Process.kill(pid, 0)).is_err()
+        assert std.sys.Clock.now() - started < 1000000000
+    }
+}
+
+test "failed discovery and missing call replies retain primary failure and child completion" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        installation.args[1] = "IFS= read -r first; exit 7"
+        let .Blocked { failure: discovery } = inspect(installation) else { assert false; return }
+        assert discovery.kind == .Transport && discovery.execution == .NotStarted
+        assert discovery.message.contains("closed before returning") && discovery.message.contains("code 7")
+        for code in [0u64, 7] {
+            installation.args[1] = "IFS= read -r first; printf '%s\\n' '$FIXTURE_DISCOVERY'; IFS= read -r second; printf '%s\\n' '${fixture_page()}'; IFS= read -r third; exit $code"
+            let .Blocked { failure: missing } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+            assert missing.kind == .Transport && missing.execution == .MayHaveRun
+            assert missing.message.contains("closed before returning")
+            assert missing.message.contains("[dyot host]") == (code == 7)
+        }
+        let rpc = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"invalid arguments"}}"#
+        installation = fixture_installation(fixture_page(), rpc)?
+        installation.args[1].push("; exit 7")
+        let .Blocked { failure: rejected } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+        assert rejected.kind == .RpcError && rejected.execution == .MayHaveRun
+        assert rejected.message.contains("JSON-RPC error") && rejected.message.contains("code 7")
+        let error = r#"{"jsonrpc":"2.0","id":3,"result":{"isError":true,"content":[]}}"#
+        installation = fixture_installation(fixture_page(), error)?
+        installation.args[1].push("; exit 7")
+        let .Blocked { failure: tool } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+        assert tool.kind == .ToolError && tool.execution == .MayHaveRun && tool.message.contains("code 7")
+    }
+}
+
+test "catalog completion exposes abnormal shutdown without dispatching a tool" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        installation.args[1] = "IFS= read -r first; printf '%s\\n' '$FIXTURE_DISCOVERY'; IFS= read -r second; printf '%s\\n' '${fixture_page()}'; exit 7"
+        let .Blocked { failure } = inspect(installation) else { assert false; return }
+        assert failure.kind == .Transport && failure.execution == .NotStarted && failure.message.contains("code 7")
+    }
+}
+
+test "shutdown diagnostics keep the host outcome visible within the byte allowance" {
+    let pump = new_pump()?
+    for _ in 0..32768 { for byte in std.bytes.of_str("é") { pump.stderr_bytes.push(byte) } }
+    pump.omitted_stderr_bytes = 9
+    let message = "[dyot host] Tool server exited with code 7."
+    let (text, omitted) = shutdown_diagnostics(pump, message)
+    assert text.starts_with(message) && text.len() <= MAX_DIAGNOSTIC_BYTES
+    assert omitted == 9 + MAX_DIAGNOSTIC_BYTES + message.len() + 1 - text.len()
+}
+
+test "sequence teardown preserves completed observations and the original failure ordinal" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = sequence_installation("normal")?
+        installation.args[1] = installation.args[1].replace("done", "done; exit 7")
+        let complete = invoke_sequence(installation, sequence_fixture(installation))
+        let .Some(shutdown) = complete.failure else { assert false; return }
+        assert complete.completed.len() == 2 && complete.unattempted_steps == 0
+        assert shutdown.ordinal == 0 && shutdown.tool.is_none() && shutdown.failure.kind == .Transport
+        assert shutdown.failure.execution == .MayHaveRun && shutdown.failure.message.contains("code 7")
+        installation = sequence_installation("changed")?
+        installation.args[1] = installation.args[1].replace("done", "done; exit 7")
+        let changed = invoke_sequence(installation, sequence_fixture(installation))
+        let .Some(failure) = changed.failure else { assert false; return }
+        assert changed.completed.len() == 1 && failure.ordinal == 2
+        assert failure.failure.kind == .IdentityChanged && failure.failure.execution == .NotStarted
+        assert failure.tool.is_some() && failure.failure.message.contains("code 7")
+    }
+}

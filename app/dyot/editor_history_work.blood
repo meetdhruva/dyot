@@ -1,8 +1,9 @@
 namespace dyot
 
-layer StoredEditorInference(choice: Option<acp.ModelChoice>): SessionInference needs { EditorRoute } {
+layer StoredEditorInference(choice: Option<acp.ModelChoice>, observation_allowed: bool): SessionInference needs { EditorRoute } {
     fn validate(instruction: str) fails { runtime.Rejected } { EditorRoute.validate(instruction) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } } }
-    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } { EditorRoute.exchange(choice, request)? }
+    fn attribution() -> Option<runtime.Attribution> fails { runtime.Rejected } { EditorRoute.attribution(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } } }
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } { EditorRoute.exchange(choice, request, observation_allowed)? }
 }
 
 priv fn editor_state(store: sessionstore.Store, context: acpstdio.HistoryContext) -> runtime.SessionState
@@ -31,7 +32,7 @@ priv fn stopped_investigation(state: runtime.SessionState) -> acpstdio.Answer {
     acpstdio.Answer { text, cancelled: true }
 }
 
-layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio.HistoryPrompt, acpstdio.HistoryApproval, acpstdio.HistoryConfirmation
+layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths, read_only: bool): acpstdio.HistoryPrompt, acpstdio.HistoryApproval, acpstdio.HistoryConfirmation
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, EditorRoute }
 {
     fn select(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>) -> acpstdio.SelectedFile fails { acpstdio.PromptError } {
@@ -39,6 +40,8 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio
     }
     fn run(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
         if expected.is_some() { fail acpstdio.PromptError { message: "Project investigations require the complete saved project." } }
+        let command = acp.local_command(blocks)
+        if command != .None { return retained_editor_command(store, paths, context, command, read_only)? }
         try {
             let writer = sessionstore.acquire(store)?
             defer sessionstore.Writer.release(move writer)
@@ -49,7 +52,9 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio
             if state.pending == "model" { fail runtime.Rejected { message: describe_pending_model(state) } }
             if state.status != "running" || !state.pending.is_empty() { fail runtime.Rejected { message: "This turn cannot dispatch another request. Inspect its recorded outcome." } }
             defer abandon_editor_attempt(store, context)
-            let input = capture_inputs(paths)?
+            let effective = paths.clone()
+            effective.allow_verifier_observation = state.allow_verifier_observation
+            let input = capture_inputs(effective)?
             let task = editor_task(blocks, paths.root, input.files.manifest()) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
             if input.files.manifest().digest() != state.baseline_sha256 || task != state.instruction {
                 fail runtime.Rejected { message: "The task or saved project changed after admission." }
@@ -58,7 +63,7 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio
             if route != state.route || (EditorRoute.disclosure(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }) != state.disclosure { fail runtime.Rejected { message: "The provider route changed after admission." } }
             let limit = EditorRoute.output_limit(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
             let attempt = RecordedAttempt { store: store.clone(), state: state.clone() }
-            let result = provide { StoredEditorInference(choice), QuietProgress } {
+            let result = provide { StoredEditorInference(choice, state.allow_verifier_observation), QuietProgress } {
                 run_attempt(input, attempt, limit) catch { runtime.Rejected { message } => failed_attempt(attempt, message)? }
             }
             if result.stopped { return stopped_investigation(result) }
@@ -120,8 +125,8 @@ priv fn serve_stored_project(options: dyotcli.Options, store: sessionstore.Store
 {
     let paths = project_paths(options)
     let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(selection)?) } else { .None }
-    provide { SelectedAttachments(paths), HostedEditorRoute(session, options.allow_model_switch) } {
-        provide { StoredEditorHistory(store, paths, options.read_only, options.verifier), StoredEditorWork(store, paths) } {
+    provide { SelectedAttachments(paths), HostedEditorRoute(session, options.allow_model_switch, options.allow_verifier_observation) } {
+        provide { StoredEditorHistory(store, paths, options.read_only, options.verifier), StoredEditorWork(store, paths, options.read_only) } {
             acpstdio.serve_attached_history(options.root, menu, true) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message }, acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot restore the selected model menu." }, _ => ? }
         }
     }

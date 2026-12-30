@@ -1,0 +1,25 @@
+namespace dyot
+
+priv fn retained_editor_command(store: sessionstore.Store, paths: ProjectPaths, context: acpstdio.HistoryContext, command: acp.LocalCommand, read_only: bool) -> acpstdio.Answer
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { acpstdio.PromptError }
+{
+    try {
+        let state = editor_state(store, context)?
+        let view = session_view(store, state, "review", false)?
+        let summary = dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)
+        let text = "Local inspection. No model request or check was run.\n\nObjective `${escape_markdown_json(std.json.encode(state.task))}`\n\n```text\n${escape_markdown_json(summary)}\n```"
+        if std.json.encode(text).len() > acp.MAX_FRAME_BYTES - 1024 { fail runtime.Rejected { message: "The retained review exceeds the editor frame limit. Inspect it with the local CLI." } }
+        if sessionstore.show(store, state.objective_id)?.sequence != state.sequence { fail runtime.Rejected { message: "The objective changed during inspection. Run the command again." } }
+        if command == .Review { return acpstdio.Answer { text } }
+        if command != .Apply { fail runtime.Rejected { message: "Send /review or /apply as one text block without arguments or attachments." } }
+        if read_only { fail runtime.Rejected { message: "This editor launch permits inspection only. Restart with explicit write access to request a save." } }
+        if view.writer_present { fail runtime.Rejected { message: "Another writer is active. Inspect it before requesting permission to save." } }
+        if !state.pending.is_empty() { fail runtime.Rejected { message: "An earlier action is unresolved. Inspect it before requesting permission to save." } }
+        let body = current_review(store, paths, state, state.approval_sha256)?
+        let offer = std.json.decode<runtime.ProjectOffer>(body) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "The retained review is unavailable." } }
+        let answer = project_answer(offer)
+        answer.usage = .None
+        answer.text = "Pending local repair. No model request was made. Previous investigation totals follow.\n\n${answer.text}"
+        move answer
+    } catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+}

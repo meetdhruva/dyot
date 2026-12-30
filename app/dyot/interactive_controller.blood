@@ -31,6 +31,7 @@ priv fn interactive_restore(output: std.sync.Channel<interactive.Message>, waker
 }
 
 priv fn interactive_publish_snapshot(snapshot: InteractiveSnapshot, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let _ = interactive_notice(output, waker, .ObservationContext(std.json.encode(snapshot.context)))
     let _ = interactive_notice(output, waker, .ClearReview)
     let _ = interactive_notice(output, waker, .ClearResume)
     for message in snapshot.messages { let _ = interactive_notice(output, waker, message.clone()) }
@@ -85,6 +86,8 @@ priv fn interactive_resume(mut controller: InteractiveController, session_id: st
 }
 
 priv fn interactive_command(mut controller: InteractiveController, move command: interactive.Command, busy: bool, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) -> bool needs { InteractiveWork, terminal.TermWakeSys } {
+    let observe = command is .SubmitObserved { .. }
+    let observation_allowed = if command is .SubmitObserved { context, .. } { context == std.json.encode(controller.snapshot.context) } else { true }
     match command {
         .Stop | .Quit => {
             controller.quitting = command == .Quit
@@ -99,7 +102,8 @@ priv fn interactive_command(mut controller: InteractiveController, move command:
             }
             return busy
         }
-        .Submit(text) => {
+        .Submit(text) | .SubmitObserved { text, .. } => {
+            if !observation_allowed { interactive_restore(output, waker, text, "Observation consent expired. Review this turn again."); return false }
             if controller.reconciliation_required {
                 interactive_restore(output, waker, text, "Reconciliation is unavailable. Inspect and revalidate the session before another task.")
             } else if busy || controller.next_request.is_some() {
@@ -108,7 +112,7 @@ priv fn interactive_command(mut controller: InteractiveController, move command:
                 interactive_restore(output, waker, text, "Review or decline the current proposal before starting another task.")
             } else {
                 controller.queue_paused = false
-                controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run(text.clone()) })
+                controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run(text.clone()), allow_verifier_observation: observe })
             }
         }
         .Steer(text) => {

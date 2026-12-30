@@ -18,6 +18,8 @@ pub struct SessionScope {
 pub enum RequestKind { Investigate, Apply, Fork }
 
 pub struct SessionRequest {
+    expected_sequence: u64 = 0
+    allow_verifier_observation: bool = false
     disclosure: Option<DisclosureRoute> = .None
     verifier: VerifierBinding = VerifierBinding {}
     kind: RequestKind
@@ -31,12 +33,15 @@ pub struct SessionRequest {
     read_only: bool = false
     approval: str = ""
     project_sha256: str = ""
+    report_json: str = ""
 }
 
 @derive(std.Json)
 pub struct SessionState {
+    allow_verifier_observation: bool = false
     disclosure: Option<DisclosureRoute> = .None
     goal_disclosure: Option<DisclosureRoute> = .None
+    request_manifest_sha256: str = ""
     verifier: VerifierBinding = VerifierBinding {}
     session_id: str
     objective_id: str
@@ -58,6 +63,7 @@ pub struct SessionState {
     candidate_sha256: str = ""
     approval_sha256: str = ""
     review_sha256: str = ""
+    report_sha256: str = ""
     save_sha256: str = ""
     changed_files: Vec<str> = []
     pending: str = ""
@@ -74,6 +80,7 @@ pub struct SessionState {
 @derive(std.Json)
 pub struct SessionEntry {
     disclosure: Option<DisclosureRoute> = .None
+    request_manifest_sha256: str = ""
     request_id: str
     attempt_id: str
     revision: u64
@@ -89,6 +96,7 @@ pub struct SessionEntry {
     output_tokens: u64
     held_tokens: u64
     review_sha256: str
+    report_sha256: str
     save_sha256: str
     observed_usage: Option<inference.TokenUsage>
 }
@@ -96,6 +104,7 @@ pub struct SessionEntry {
 pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
     SessionEntry {
         disclosure: state.disclosure.clone()
+        request_manifest_sha256: state.request_manifest_sha256.clone()
         request_id: state.request_id.clone(), attempt_id: state.attempt_id.clone()
         revision: state.revision, sequence: state.sequence, updated_ms: state.updated_ms
         instruction: if admission { state.instruction.clone() } else { "" }
@@ -103,6 +112,7 @@ pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
         summary: if state.status == "running" { "" } else { state.summary.clone() }
         pending: state.pending.clone(), prompt_tokens: state.prompt_tokens, output_tokens: state.output_tokens
         observed_usage: state.observed_usage
+        report_sha256: state.report_sha256.clone()
         held_tokens: state.held_tokens, review_sha256: state.review_sha256.clone(), save_sha256: state.save_sha256.clone()
     }
 }
@@ -136,12 +146,17 @@ pub fn valid_request_key(key: str) -> bool {
 
 pub fn check_request(scope: SessionScope, input: SessionRequest) fails { Rejected } {
     if input.scope != scope.scope || scope.scope.is_empty() { reject("the request belongs to another scope")? }
+    if input.allow_verifier_observation && (input.kind != .Investigate || input.read_only || input.verifier.selection_sha256.is_empty()) {
+        reject("candidate observation requires a selected verifier and an explicit investigation")?
+    }
     if input.disclosure is .Some(route) { if !route.valid() { reject("invalid owner disclosure route")? } }
+    if input.expected_sequence > MAX_EXACT_INTEGER || (input.objective_id.is_empty() && input.expected_sequence != 0) { reject("invalid admission sequence fence")? }
     if !input.verifier.valid() { reject("invalid verifier selection")? }
     if !valid_request_key(input.request_id) || !identity.is_sha256(input.input_sha256) { reject("invalid request identity")? }
     if input.objective_id.is_empty() != (input.expected_revision == 0) || input.expected_revision > MAX_SESSION_REVISION {
         reject("an existing objective requires its current revision")?
     }
+    if !input.report_json.is_empty() { let _ = read_diagnosis_report(input.report_json)? }
     if input.kind == .Investigate {
         validate_text(input.task, MAX_TASK_BYTES)?
         if input.task.trim().is_empty() || input.route.is_empty() || !identity.is_sha256(input.project_sha256) {
@@ -157,13 +172,14 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         session_id: fresh.session_id.clone(), objective_id: fresh.objective_id.clone()
         attempt_id: fresh.attempt_id.clone(), request_id: input.request_id.clone()
         task: input.task.clone(), instruction: input.task.clone(), route: input.route.clone()
-        read_only: input.read_only, verifier: input.verifier.clone(), baseline_sha256: input.project_sha256.clone()
+        report_sha256: if input.report_json.is_empty() { "" } else { identity.sha256(input.report_json) }
+        allow_verifier_observation: input.allow_verifier_observation, read_only: input.read_only, verifier: input.verifier.clone(), baseline_sha256: input.project_sha256.clone()
     }
     let .Some(previous) = prior else {
         if !input.objective_id.is_empty() { reject("objective is unavailable")? }
         return move start
     }
-    if previous.objective_id != input.objective_id || previous.revision != input.expected_revision {
+    if previous.objective_id != input.objective_id || previous.revision != input.expected_revision || (input.expected_sequence != 0 && input.expected_sequence != previous.sequence) {
         reject("the objective changed. Inspect its current revision")?
     }
     if input.kind == .Fork {
@@ -178,6 +194,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         start.route = ""
         start.read_only = previous.read_only
         start.baseline_sha256 = ""
+        start.report_sha256 = previous.report_sha256.clone()
         return move start
     }
     if input.kind == .Investigate && previous.goal_disclosure != input.disclosure {
@@ -214,7 +231,10 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         start.changed_files = previous.changed_files.clone()
         start.summary = previous.summary.clone()
     }
+    if input.kind == .Investigate && !previous.report_sha256.is_empty() && input.report_json.is_empty() { reject("Continuation requires an explicitly authorized diagnosis report")? }
+    if input.kind == .Apply { start.report_sha256 = previous.report_sha256.clone() }
     start.read_only = previous.read_only || input.read_only
+    if start.read_only && start.allow_verifier_observation { reject("read-only work cannot admit candidate observation")? }
     move start
 }
 
@@ -225,6 +245,10 @@ pub fn session_charge(state: SessionState) -> u64 fails { Rejected } {
 
 priv fn record_observation(mut state: SessionState, offer: ProjectOffer, digest: str) fails { Rejected } {
     if !identity.is_sha256(digest) || digest != identity.sha256(std.json.encode(offer)) { reject("review identity mismatch")? }
+    if offer.diagnosis is .Some(diagnosis) {
+        validate_diagnosis(diagnosis, state.baseline_sha256)?
+        if diagnosis.report_sha256 != state.report_sha256 { reject("the diagnosis belongs to another admitted report")? }
+    } else if !state.report_sha256.is_empty() { reject("the admitted report requires a diagnosis result")? }
     state.summary = offer.summary.clone()
     state.review_sha256 = digest.clone()
     state.status = offer.status.clone()
@@ -326,10 +350,12 @@ pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionSt
     if state.status != "running" { reject("the current attempt cannot start work")? }
     match event {
         .Activity(label) => {
-            if state.read_only && (label == "patch" || label == "check") { reject("a read-only objective cannot edit or run checks")? }
+            if state.read_only && (label == "patch" || label == "check" || label == "observe") { reject("a read-only objective cannot edit or run checks")? }
+            if label == "observe" && !state.allow_verifier_observation { reject("candidate observation was not authorized for this turn")? }
             state.activity = label.clone()
         },
         .Reserve(tokens) => {
+            state.request_manifest_sha256 = ""
             let charged = session_charge(state)?
             if tokens == 0 || tokens > MAX_SESSION_TOKENS || charged > MAX_SESSION_TOKENS - tokens {
                 reject("the objective has insufficient remaining tokens")?

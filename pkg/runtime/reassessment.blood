@@ -1,0 +1,139 @@
+namespace runtime
+
+@derive(std.Json)
+pub struct RetainedFile {
+    path: str
+    state: str
+    original_sha256: str
+    proposed_sha256: str
+    actual_sha256: str
+    original: str
+    proposed: str
+    actual: Option<str>
+}
+
+@derive(std.Json)
+pub struct Reassessment {
+    status: str
+    regression_status: str = "insufficient_evidence"
+    reference_approval_sha256: str
+    approval_sha256: str = ""
+    original_project_sha256: str
+    proposed_project_sha256: str
+    actual_project: identity.ProjectInputs
+    actual_project_sha256: str
+    compiler_sha256: str
+    checked_project_sha256: str = ""
+    checked_suites: Vec<identity.FileDigest> = []
+    checked_tests: Vec<str> = []
+    files: Vec<RetainedFile>
+    unresolved: Vec<str>
+    required_verifier_sha256: str
+    verifier_status: str
+    diagnosis_sha256: str
+    diagnosis_status: str
+    test_identity_status: str
+    can_rerun: bool
+}
+
+pub fn reassess_project(plan: RepairPlan, root: str, actual: identity.ProjectInputs, compiler_sha256: str, rerun_tests: bool)
+    -> Reassessment needs { Source, Trials } fails { Rejected }
+{
+    let assessment = reassess_reference(plan, root, actual, compiler_sha256)?
+    if !rerun_tests || !assessment.can_rerun { return move assessment }
+    reassess_observation(move assessment, plan, Trials.run(plan.evidence.suites, [])?)
+}
+
+priv fn record_stale_requirements(plan: RepairPlan, mut unresolved: Vec<str>) {
+    if !plan.required_verifier_sha256.is_empty() { unresolved.push("The required external verifier has not observed the retained candidate.") }
+    if !plan.diagnosis_sha256.is_empty() { unresolved.push("The original operator report has not been reassessed against the retained candidate.") }
+}
+
+priv fn reassess_reference(plan: RepairPlan, root: str, actual: identity.ProjectInputs, compiler_sha256: str)
+    -> Reassessment needs { Source } fails { Rejected }
+{
+    if root != plan.root { reject("the review belongs to another root")? }
+    let _ = test_extensions(plan.changes)?
+    if plan.changes.is_empty() || !identity.is_sha256(plan.project_sha256) || !identity.is_sha256(plan.compiler_sha256) {
+        reject("the review has incomplete project identities")?
+    }
+    let reconstructed = actual.clone()
+    let files: Vec<RetainedFile> = []
+    let tests_equal = true
+    for change in plan.changes {
+        let index = actual.files.find_index(|file| file.path == change.path)
+        let current: Option<str> = if index.is_some() { .Some(Source.read(change.path)?) } else { .None }
+        let hash = if current is .Some(bytes) { identity.sha256(bytes) } else { "" }
+        if index is .Some(at) { if actual.files[at].sha256 != hash { reject("current source differs from captured identity")? } }
+        let state = if current is .None { "missing" }
+            else if hash == identity.sha256(change.before) { "rejected" }
+            else if hash == identity.sha256(change.after) { "kept" }
+            else { "owner_edited" }
+        if domain.is_source_path(change.path, true) && state != "kept" { tests_equal = false }
+        if index is .Some(at) { reconstructed.files[at].sha256 = identity.sha256(change.before) }
+        files.push(RetainedFile {
+            path: change.path.clone(), state: state.clone(), original_sha256: identity.sha256(change.before)
+            proposed_sha256: identity.sha256(change.after), actual_sha256: hash.clone()
+            original: change.before.clone(), proposed: change.after.clone(), actual: move current
+        })
+    }
+    let unchanged_inputs = reconstructed.digest() == plan.project_sha256
+    if unchanged_inputs { plan.validate(root, reconstructed, plan.compiler_sha256)? }
+    let unresolved: Vec<str> = ["Fresh checks of the retained candidate have not run. Prior checks and approval are stale. Further writes require a new exact review and permission."]
+    if !unchanged_inputs { unresolved.push("Untouched dependencies, test bytes or project membership cannot be bound to the reference. The aggregate reference cannot identify which untouched input changed. Test execution is refused.") }
+    if !tests_equal { unresolved.push("A reviewed test extension was rejected, changed or removed. Approved test identity is unresolved. Test execution is refused.") }
+    if compiler_sha256 != plan.compiler_sha256 { unresolved.push("The current compiler does not match the reviewed compiler. Test execution is refused.") }
+    record_stale_requirements(plan, mut unresolved)
+    Reassessment {
+        status: "insufficient_evidence", reference_approval_sha256: plan.digest()
+        original_project_sha256: plan.project_sha256.clone(), proposed_project_sha256: plan.evidence.candidate_sha256.clone()
+        actual_project: actual.clone(), actual_project_sha256: actual.digest(), compiler_sha256: compiler_sha256.clone()
+        files: move files, unresolved: move unresolved, required_verifier_sha256: plan.required_verifier_sha256.clone()
+        verifier_status: if plan.required_verifier_sha256.is_empty() { "not_required" } else { "stale" }
+        diagnosis_sha256: plan.diagnosis_sha256.clone()
+        diagnosis_status: if plan.diagnosis_sha256.is_empty() { "not_required" } else { "stale" }
+        test_identity_status: if unchanged_inputs && tests_equal { "unchanged" } else { "unconfirmed" }
+        can_rerun: unchanged_inputs && tests_equal && compiler_sha256 == plan.compiler_sha256
+    }
+}
+
+priv fn reassess_observation(move assessment: Reassessment, plan: RepairPlan, run: ProjectRun) -> Reassessment {
+    if !assessment.can_rerun { return move assessment }
+    assessment.unresolved.clear()
+    assessment.unresolved.push("Task criteria beyond the approved regressions remain unproven. Further writes require a new exact review and permission.")
+    record_stale_requirements(plan, mut assessment.unresolved)
+    if !run.diagnostic.is_empty() {
+        assessment.unresolved.push("The selected checks are incomplete. ${run.diagnostic}")
+        return move assessment
+    }
+    let original: Vec<domain.TestResult> = []
+    for name in plan.evidence.tests { original.push(domain.TestResult { name: name.clone(), passed: !plan.evidence.failed_before.contains(name) }) }
+    let .Ok(failing) = domain.assess_original(original) else {
+        assessment.unresolved.push("The reference has no valid regression identity.")
+        return move assessment
+    }
+    let regression = failing.assess_candidate(run.results)
+    let verdict = regression.verdict()
+    assessment.checked_project_sha256 = assessment.actual_project_sha256.clone()
+    for input in assessment.actual_project.files {
+        if plan.evidence.suites.contains(input.path) { assessment.checked_suites.push(input.clone()) }
+    }
+    for result in run.results { assessment.checked_tests.push(result.name.clone()) }
+    assessment.regression_status = match verdict { .Blocked => "blocked", .ReadyForReview => "ready_for_review", .InsufficientEvidence => "insufficient_evidence" }
+    assessment.status = match domain.assess_verdict([match verdict {
+        .Blocked => .Contradicted,
+        .ReadyForReview => .Supported,
+        .InsufficientEvidence => .Unknown
+    }], false) {
+        .Blocked => "blocked", .ReadyForReview => "ready_for_review", .InsufficientEvidence => "insufficient_evidence"
+    }
+    match regression {
+        .Failed { new_failures, still_failing } => {
+            for name in still_failing { assessment.unresolved.push("Required regression still fails: $name") }
+            for name in new_failures { assessment.unresolved.push("New regression failure: $name") }
+        },
+        .Repaired { .. } => {},
+        _ => assessment.unresolved.push("The observed tests differ from the reviewed distinct named tests.")
+    }
+    move assessment
+}

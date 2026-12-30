@@ -219,3 +219,53 @@ test "project verification needs an explicit private file and a retained editor"
     assert (try parse(args)).is_err()
     assert help("catalog").contains("--require-verifier")
 }
+
+
+test "project report classification requires explicit trust and permits no account" {
+    let args: Vec<str> = ["solve", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/private/scratch", "--prompt", "Check the report", "--report", "/private/report.json", "--trust-report"]
+    let options = parse(args)?
+    assert options.report == "/private/report.json" && options.trust_report && options.key_fd == -1 && options.provider.is_empty()
+    assert (try parse(omit_session_flag(args, "--report"))).is_err()
+    let no_trust: Vec<str> = []
+    for item in args { if item != "--trust-report" { no_trust.push(item.clone()) } }
+    assert (try parse(no_trust)).is_err()
+    assert (try parse(set_session_flag(args, "--report", "relative.json"))).is_err()
+    let persistent = args.clone()
+    persistent[0] = "run"
+    persistent.push("--session-dir"); persistent.push("/private/sessions")
+    persistent.push("--scope"); persistent.push(SESSION_SCOPE.clone())
+    persistent.push("--request-id"); persistent.push("report-1")
+    assert parse(persistent)?.mode == .Solve
+}
+
+
+test "model observation requires separate explicit authorization and a selected verifier" {
+    let args = session_solve_args()
+    args.push("--allow-verifier-observation")
+    assert (try parse(args)).is_err()
+    args.push("--require-verifier"); args.push("/private/verifier.json")
+    assert parse(args)?.allow_verifier_observation
+    let reversed: Vec<str> = ["solve", "--allow-verifier-observation", "--require-verifier", "/private/verifier.json"]
+    for item in session_solve_args()[1..session_solve_args().len()] { reversed.push(item.clone()) }
+    assert parse(reversed)?.allow_verifier_observation
+    let editor = omit_session_flag(omit_session_flag(args, "--request-id"), "--prompt")
+    editor[0] = "acp"
+    editor.push("--agent")
+    assert parse(editor)?.allow_verifier_observation
+    let detached = omit_session_flag(omit_session_flag(editor, "--session-dir"), "--scope")
+    assert (try parse(detached)).is_err()
+    let terminal = omit_session_flag(omit_session_flag(session_solve_args(), "--request-id"), "--prompt")
+    terminal[0] = "tui"
+    terminal.push("--require-verifier"); terminal.push("/private/verifier.json")
+    terminal.push("--allow-verifier-observation")
+    assert parse(terminal)?.allow_verifier_observation
+    for mode in [Mode.Apply, Mode.Recover] {
+        assert !allows(mode, "--allow-verifier-observation")
+    }
+    args.push("--read-only")
+    assert (try parse(args)).is_err()
+    let apply = session_solve_args()
+    apply[0] = "apply"
+    apply.push("--allow-verifier-observation")
+    assert (try parse(apply)).is_err()
+}

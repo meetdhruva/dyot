@@ -128,3 +128,19 @@ test "a required selection follows a fork and cannot be dropped or changed on co
     request.verifier.selection_sha256 = ""
     assert (try check_request(scope_fixture(), request)).is_err()
 }
+
+
+test "an admission sequence fence rejects a stop committed after permission" {
+    let state = session_fixture()
+    let request = SessionRequest { kind: .Investigate, scope: "scope", request_id: "after-permission", input_sha256: identity.sha256("permission"), objective_id: state.objective_id.clone(), expected_revision: state.revision, expected_sequence: state.sequence, route: "work", task: "Continue", project_sha256: state.baseline_sha256.clone() }
+    let fresh = SessionIdentity { session_id: "new", objective_id: "unused", attempt_id: "next" }
+    assert admit_request(scope_fixture(), request, .Some(state.clone()), fresh)?.revision == state.revision + 1
+    let stopped = advance_session(state, .Stop)?
+    assert stopped.revision == state.revision && stopped.sequence != request.expected_sequence
+    assert (try admit_request(scope_fixture(), request, .Some(stopped.clone()), fresh)).is_err()
+    request.expected_sequence = stopped.sequence
+    assert admit_request(scope_fixture(), request, .Some(stopped.clone()), fresh)?.revision == state.revision + 1
+    request.objective_id = ""
+    request.expected_revision = 0
+    assert (try admit_request(scope_fixture(), request, .None, fresh)).is_err()
+}

@@ -1,0 +1,74 @@
+namespace runtime
+
+priv fn manifest_context() -> str {
+    let context = AgentContext {}
+    let result = context_result()
+    result.changes = [domain.Change { path: "rules.blood", before: "ORIGINAL_SOURCE_PRIVATE", after: "CANDIDATE_SOURCE_PRIVATE" }]
+    append_context(mut context, ContextInput { operation: "read", body: "TOOL_BODY_PRIVATE", observation: "", fingerprint: "reference" })
+    build_context_request(mut context, "OWNER_GOAL_PRIVATE", "PATH_PRIVATE", ["PATH_PRIVATE"], result, 0, MAX_AGENT_CONTEXT_BYTES).body.clone()
+}
+
+test "request manifest records bounded identities without source prompts or query bodies" {
+    let state = session_fixture()
+    let request = manifest_context()
+    let reserved = request.len() + 200
+    let manifest = prepare_request_manifest(state, request, "SYSTEM_PRIVATE", "SCHEMA_PRIVATE", reserved, .None)?
+    let body = std.json.encode(manifest)
+    for hidden in ["OWNER_GOAL_PRIVATE", "PATH_PRIVATE", "ORIGINAL_SOURCE_PRIVATE", "CANDIDATE_SOURCE_PRIVATE", "TOOL_BODY_PRIVATE", "SYSTEM_PRIVATE", "SCHEMA_PRIVATE"] { assert !body.contains(hidden) }
+    assert manifest.request_sha256 == identity.sha256(request) && manifest.inputs.len() == 11
+    assert manifest.source_references.len() == 1 && manifest.candidate_references.len() == 1
+    assert manifest.ordinal == 1 && manifest.reservation_sequence == state.sequence + 1
+    let held = advance_session(state, .Reserve(reserved))?
+    validate_request_manifest(read_request_manifest(body)?, held, true)?
+    assert (try validate_request_manifest(manifest, advance_session(held, .Stop)?, true)).is_err()
+}
+
+test "request manifest refuses malformed oversized and misbound input before dispatch" {
+    let state = session_fixture()
+    let request = manifest_context()
+    for malformed in ["", "{}", request.replace("\"issue\":", "\"issue\":0,\"issue\":"), request.replace("\"issue\":", "\"unknown\":"), request.replace("\"read_files\":[", "\"read_files\":{}")] {
+        assert (try prepare_request_manifest(state, malformed, "system", "schema", 4000, .None)).is_err()
+    }
+    let manifest = prepare_request_manifest(state, request, "system", "schema", 4000, .None)?
+    manifest.ordinal += 1
+    assert (try validate_request_manifest(manifest, state, false)).is_err()
+    manifest.ordinal -= 1
+    manifest.request_sha256 = "invalid"
+    assert (try validate_request_manifest(manifest, state, false)).is_err()
+    let text = std.json.encode(prepare_request_manifest(state, request, "system", "schema", 4000, .None)?)
+    assert (try read_request_manifest(text.replace("\"version\":1", "\"version\":2"))).is_err()
+    assert (try read_request_manifest(text.replace("\"version\":1,", ""))).is_err()
+    let refs: Vec<str> = []
+    for index in 0..512 { refs.push("file-$index") }
+    let excessive = request.replace("\"read_files\":[\"PATH_PRIVATE\"]", "\"read_files\":${std.json.encode(refs)}")
+    assert excessive != request && excessive.len() < MAX_AGENT_CONTEXT_BYTES
+    assert (try prepare_request_manifest(state, excessive, "system", "schema", 4000, .None)).is_err()
+    let exhausted = state.clone()
+    exhausted.model_calls = 18446744073709551615
+    assert (try prepare_request_manifest(exhausted, request, "system", "schema", 4000, .None)).is_err()
+    let large = ""
+    while large.len() <= MAX_AGENT_CONTEXT_BYTES { large.push("x") }
+    assert (try prepare_request_manifest(state, large, "system", "schema", 4000, .None)).is_err()
+}
+
+test "manifest covers the admitted model recipient and permitted operations" {
+    let state = session_fixture()
+    state.disclosure = .Some(DisclosureRoute { connection: "work", provider: "example-host" })
+    let request = manifest_context()
+    let route = attributed_proposal()?.route.clone()
+    let system = observation_system_prompt(false)
+    let schema = observation_action_schema(false)
+    let manifest = prepare_request_manifest(state, request, system, schema, 4096, route)?
+    assert std.json.encode(manifest.route) == std.json.encode(route)
+    assert (try prepare_request_manifest(state, request, system, schema, 4096, .None)).is_err()
+    state.disclosure = .Some(DisclosureRoute { connection: "second", provider: "example-host" })
+    assert (try validate_request_manifest(manifest, state, false)).is_err()
+    state.disclosure = .Some(DisclosureRoute { connection: "work", provider: "example-host" })
+    state.allow_verifier_observation = true
+    assert (try validate_request_manifest(manifest, state, false)).is_err()
+    assert (try prepare_request_manifest(state, request, observation_system_prompt(true), schema, 4096, route)).is_err()
+    assert (try prepare_request_manifest(state, request, system, observation_action_schema(true), 4096, route)).is_err()
+    let enabled = prepare_request_manifest(state, request, observation_system_prompt(true), observation_action_schema(true), 4096, route)?
+    assert enabled.allow_verifier_observation
+    assert enabled.request_sha256 == manifest.request_sha256 && enabled.action_schema_sha256 != manifest.action_schema_sha256
+}

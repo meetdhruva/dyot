@@ -1,7 +1,7 @@
 namespace dyot
 
 test "persistent terminal previews the shared session without credentials or new inference" {
-    provide { std.os.Libc, std.sys.Host, QuietProgress, ReadThenExplain, terminal.TermWakeSys, std.tasks.PoolTasks } {
+    provide { std.os.Libc, std.sys.Host, QuietProgress, ReadThenExplain, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
         let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "bridge-project")?
         defer std.os.remove_all(project)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "bridge-records")?
@@ -18,6 +18,10 @@ test "persistent terminal previews the shared session without credentials or new
         options.provider = "opencode-go"
         let paths = project_paths(options)
         let result = investigate_session(store, paths, runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "seed", input_sha256: identity.sha256("seed"), task: "Explain", route: "offline", read_only: true }, 4096) catch { runtime.Rejected { message } => { assert message == "no error expected"; return } }
+        let second = seed_terminal_dispatch(store, runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "another-task", input_sha256: identity.sha256("another-task"), task: "Inspect another task", route: "offline", read_only: true, project_sha256: localfiles.capture_declared(project)?.manifest().digest() })?
+        assert result.state.session_id != result.state.objective_id
+        assert second.session_id != second.objective_id && second.session_id != result.state.session_id
+        let before_second = sessionstore.history(store, second.objective_id, 0)?.len()
         let before_events = sessionstore.history(store, result.state.objective_id, 0)?.len()
         let initial = hosted.resolve(preferences(options))?
         let request_cache = std.sync.Mutex.new<InteractiveDispatch>(InteractiveDispatch {})
@@ -28,6 +32,23 @@ test "persistent terminal previews the shared session without credentials or new
             assert preview.context.revision == result.state.revision
             let accepted = InteractiveWork.accept(preview.context, preview.context.session_id) catch { InteractiveFailure { message } => { assert message == "no accept error expected"; return } }
             assert accepted.review_id.is_empty()
+            let page = InteractiveWork.browse(interactive.SessionQuery { request: 1, filter: "Inspect another task" })?
+            assert page.rows.len() == 1 && page.rows[0].id == second.objective_id
+            let wake = terminal.WakeChannel.open()
+            defer terminal.WakeChannel.close(move wake)
+            let output = std.sync.Channel.new<interactive.Message>(128)
+            defer { output.close(); std.sync.Channel.release(move output) }
+            let controller = InteractiveController { snapshot: accepted }
+            let _ = interactive_command(mut controller, .InspectSession(page.rows[0].id.clone()), false, output, wake.waker())
+            let .Some(selected) = controller.preview else { assert false; return }
+            assert selected.context.objective_id == second.objective_id && selected.context.session_id == second.session_id
+            let reference = controller.preview_reference.clone()
+            assert reference != second.session_id && reference != second.objective_id
+            let _ = interactive_command(mut controller, .Resume(reference), false, output, wake.waker())
+            assert controller.snapshot.context.objective_id == second.objective_id
+            assert controller.snapshot.context.session_id == second.session_id
+            assert controller.next_request is .None && controller.snapshot.review_id.is_empty()
+            assert sessionstore.history(store, second.objective_id, 0)?.len() == before_second
             assert sessionstore.show(store, result.state.objective_id)?.model_calls == 2
             assert sessionstore.history(store, result.state.objective_id, 0)?.len() == before_events
         }
@@ -125,4 +146,27 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime
     let writer = sessionstore.acquire(store)?
     defer sessionstore.Writer.release(move writer)
     sessionstore.admit(store, writer, command)?.state
+}
+
+test "terminal session rows show pending and stopped state before long Unicode titles" {
+    let state = runtime.SessionState {
+        session_id: "session", objective_id: "objective", attempt_id: "attempt", request_id: "request"
+        task: "Repair overdue invoices 中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中"
+        instruction: "Repair", route: "offline", read_only: false, status: "uncertain", pending: "save", stopped: true
+    }
+    let choice = backend_session_choice(state)
+    assert choice.id == "objective" && choice.label.starts_with("pending save | stopped | uncertain | ")
+    let preview = backend_preview(state, "changed", true, state.task.clone())
+    assert preview.starts_with("State: uncertain\nStopped | pending save\nInputs: stale (changed)\nWriter: active | inspect only\n")
+    state.pending = "model"
+    assert backend_session_choice(state).label.starts_with("pending model | stopped | uncertain | ")
+    state.pending = ""
+    for outcome in ["saved_unverified", "verified", "baseline_observed"] {
+        state.status = outcome.clone()
+        assert backend_session_choice(state).label.starts_with("$outcome | stopped | ")
+        assert backend_preview(state, "candidate", false, "details").starts_with("State: $outcome\nStopped | no pending action\n")
+        state.pending = "save"
+        assert backend_session_choice(state).label.starts_with("pending save | stopped | $outcome | ")
+        state.pending = ""
+    }
 }

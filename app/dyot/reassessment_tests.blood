@@ -1,0 +1,47 @@
+namespace dyot
+
+priv fn retained_review(input: CapturedProject) -> runtime.ProjectOffer fails { runtime.Rejected } {
+    let project = input.files.manifest()
+    let changes: Vec<domain.Change> = [domain.Change {
+        path: "rules.blood", before: input.files.source("rules.blood") ?? "missing"
+        after: "namespace sample\npub fn included(n: u64) -> bool { n < 8 }\n"
+    }]
+    runtime.project_offer(input.paths.root, project, input.compiler_sha256, runtime.AgentResult {
+        status: "ready_for_review", summary: "Fixture", changes: changes.clone(), tests: "rules_tests.blood"
+        evidence: std.json.encode(runtime.ProjectProof {
+            baseline_sha256: project.digest(), candidate_sha256: runtime.changed_manifest(project, changes)?.digest()
+            suites: ["rules_tests.blood"], tests: ["rules_tests.blood > sample.boundary"], failed_before: ["rules_tests.blood > sample.boundary"]
+        }), model: "fixture", model_calls: 0, prompt_tokens: 0, output_tokens: 0
+    })?
+}
+
+test "retained inspection preserves dirty files permissions and private scratch without executing compiler" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "retained-project")?
+        defer std.os.remove_all(project)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "retained-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        std.sys.Fs.write("$project/operator-note.txt", std.bytes.of_str("private dirty note"))?
+        let paths = ProjectPaths { root: project.clone(), scratch: scratch.clone(), compiler: std.os.physical_path("/usr/bin/false")? }
+        let offer = retained_review(capture_inputs(paths)?)?
+        let source = "namespace sample\npub fn included(n: u64) -> bool { n < 7 }\n"
+        std.sys.Fs.write("$project/rules.blood", std.bytes.of_str(source))?
+        let mode = std.sys.stat_mode(std.os.lstat("$project/rules.blood")?)
+        let before = localfiles.capture_declared(project)?.manifest().digest()
+        let result = reassess_project(paths, std.json.encode(offer), offer.approval_sha256, false)?
+        assert result.status == "insufficient_evidence" && result.files[0].state == "owner_edited"
+        assert result.checked_project_sha256.is_empty() && result.approval_sha256.is_empty()
+        assert result.files[0].actual == .Some(source)
+        assert localfiles.capture_declared(project)?.manifest().digest() == before
+        assert std.sys.stat_mode(std.os.lstat("$project/rules.blood")?) == mode
+        assert std.sys.Fs.read_text("$project/operator-note.txt")? == "private dirty note"
+        assert (try reassess_project(paths, std.json.encode(offer), identity.sha256("stale"), false)).is_err()
+        std.sys.Fs.write("$project/rules_tests.blood", std.bytes.of_str("namespace sample\ntest \"weakened\" { assert true }\n"))?
+        let changed = reassess_project(paths, std.json.encode(offer), offer.approval_sha256, true)?
+        assert !changed.can_rerun && changed.checked_project_sha256.is_empty()
+        let scratch_dir = std.os.DirFd.open_dir_nofollow(scratch)?
+        defer std.os.DirFd.close_quiet(move scratch_dir)
+        assert scratch_dir.list_dir()?.is_empty()
+    }
+}

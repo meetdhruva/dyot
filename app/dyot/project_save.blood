@@ -15,6 +15,8 @@ priv struct SaveResult {
     evidence: runtime.ProjectProof
     changed_files: Vec<str>
     recovery: str
+    diagnosis_sha256: str = ""
+    report_sha256: str = ""
 }
 
 @derive(std.Json)
@@ -29,6 +31,8 @@ priv fn confirm_saved(paths: ProjectPaths, plan: SaveResult)
     fails { runtime.Rejected }
 {
     let saved = capture_inputs(paths)?
+    let report_sha256 = if saved.report_json.is_empty() { "" } else { identity.sha256(saved.report_json) }
+    if report_sha256 != plan.report_sha256 || plan.diagnosis_sha256.is_empty() != report_sha256.is_empty() { fail runtime.Rejected { message: "The saved receipt requires its unchanged authorized report." } }
     if saved.files.manifest().digest() != plan.evidence.candidate_sha256 || saved.compiler_sha256 != plan.compiler_sha256 {
         fail runtime.Rejected { message: "saved project or compiler differs from the verified candidate" }
     }
@@ -100,6 +104,7 @@ priv fn write_current(paths: ProjectPaths, record: str, approval: str, source: A
     let plan = runtime.read_approved(record, approval)?
     let input = capture_inputs(paths)?
     plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
+    let report_sha256 = confirm_plan_report(paths, input.files.manifest(), plan)?
     if source is .Imported { confirm_imported(input, plan)? }
     recheck_required_verifier(paths, record, plan)?
     let changed_files: Vec<str> = []
@@ -120,6 +125,7 @@ priv fn write_current(paths: ProjectPaths, record: str, approval: str, source: A
         compiler_sha256: plan.compiler_sha256.clone()
         evidence: plan.evidence.clone()
         changed_files: move changed_files
+        diagnosis_sha256: plan.diagnosis_sha256.clone(), report_sha256
         recovery
     }
 }

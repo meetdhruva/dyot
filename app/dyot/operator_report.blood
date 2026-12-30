@@ -1,0 +1,78 @@
+namespace dyot
+
+priv fn read_operator_report(paths: ProjectPaths) -> str needs { std.os.Libc } fails { runtime.Rejected } {
+    if paths.report.is_empty() {
+        if !paths.report_current_executable.is_empty() || !paths.report_observed_executable.is_empty() { fail runtime.Rejected { message: "Executable observations require an authorized report." } }
+        return ""
+    }
+    let text = localfiles.read_private_settings(paths.report, paths.root, runtime.MAX_DIAGNOSIS_REPORT_BYTES) catch {
+        _ => fail runtime.Rejected { message: "The authorized report must be bounded UTF-8 in an regular owner-only file outside the project." }
+    }
+    let report = runtime.read_diagnosis_report(text)?
+    confirm_report_executable(paths.report_current_executable, report.current)?
+    if report.reported is .Some(observed) { confirm_report_executable(paths.report_observed_executable, observed)? }
+    else if !paths.report_observed_executable.is_empty() { fail runtime.Rejected { message: "An observed executable requires its corresponding report observation." } }
+    std.json.encode(report)
+}
+
+priv fn confirm_report_executable(path: str, build: runtime.BuildEvidence) needs { std.os.Libc } fails { runtime.Rejected } {
+    if path.is_empty() {
+        if build.confirmed { fail runtime.Rejected { message: "A confirmed build requires its explicit measured executable path." } }
+        return
+    }
+    let measured = localfiles.compiler_sha256(path) catch { _ => fail runtime.Rejected { message: "Cannot measure the report executable through its physical path." } }
+    if measured != build.executable_sha256 { fail runtime.Rejected { message: "The report executable differs from the measured bytes." } }
+}
+
+priv fn investigate_input(instruction: str, input: CapturedProject) -> runtime.AgentResult
+    needs { runtime.Source, runtime.Model, runtime.Checks, runtime.AgentEvents, runtime.CandidateObservations } fails { runtime.Rejected }
+{
+    let report: Option<runtime.DiagnosisReport> = if input.report_json.is_empty() { .None } else { .Some(runtime.read_diagnosis_report(input.report_json)?) }
+    runtime.investigate_with_observation(instruction, input.files.manifest(), input.paths.allow_verifier_observation, report)?
+}
+
+priv fn classified_report_result(diagnosis: runtime.Diagnosis) -> runtime.AgentResult fails { runtime.Rejected } {
+    if diagnosis.disposition == .Repair { fail runtime.Rejected { message: "A confirmed repair requires the model and independent verification path." } }
+    runtime.AgentResult {
+        status: runtime.diagnosis_name(diagnosis.disposition), summary: diagnosis.summary.clone()
+        changes: [], tests: "", evidence: "", model: "", model_calls: 0, prompt_tokens: 0, output_tokens: 0
+        diagnosis: .Some(diagnosis.clone())
+    }
+}
+
+priv fn classify_operator_report(options: dyotcli.Options) -> Option<u8>
+    needs { std.os.Libc, std.sys.Stdio } fails { runtime.Rejected, std.sys.IoError }
+{
+    if options.report.is_empty() { return .None }
+    let input = capture_inputs(project_paths(options))?
+    let diagnosis = runtime.diagnose_report(input.files.manifest(), runtime.read_diagnosis_report(input.report_json)?)?
+    if diagnosis.disposition == .Repair { return .None }
+    let offer = runtime.project_offer(input.paths.root, input.files.manifest(), input.compiler_sha256, classified_report_result(diagnosis)?)?
+    confirm_inputs(input)?
+    print_result(std.json.encode(offer))?
+    .Some(if diagnosis.disposition == .AlreadyCorrect { 0u8 } else { 3u8 })
+}
+
+layer ForbiddenReportInference: SessionInference {
+    fn validate(instruction: str) {}
+    fn attribution() -> Option<runtime.Attribution> { .None }
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
+        fail runtime.Rejected { message: "Local report classification cannot dispatch inference." }
+    }
+}
+
+priv fn confirm_plan_report(paths: ProjectPaths, baseline: identity.ProjectInputs, plan: runtime.RepairPlan) -> str
+    needs { std.os.Libc } fails { runtime.Rejected }
+{
+    let report = read_operator_report(paths)?
+    if plan.diagnosis_sha256.is_empty() {
+        if !report.is_empty() { fail runtime.Rejected { message: "This approved change has no bound report. Inspect it before adding new evidence." } }
+        return ""
+    }
+    if report.is_empty() { fail runtime.Rejected { message: "This approved change requires its original authorized report and executable observations." } }
+    let diagnosis = runtime.diagnose_report(baseline, runtime.read_diagnosis_report(report)?)?
+    if diagnosis.disposition != .Repair || identity.sha256(std.json.encode(diagnosis)) != plan.diagnosis_sha256 {
+        fail runtime.Rejected { message: "The authorized report no longer matches the approved repair diagnosis." }
+    }
+    identity.sha256(report)
+}

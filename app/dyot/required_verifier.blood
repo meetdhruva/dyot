@@ -22,7 +22,9 @@ pub struct RequiredVerifierProof {
 @derive(std.Json)
 priv struct CandidateVerifierArguments { candidate_root: str, candidate_sha256: str, criterion: str }
 
-priv fn observe_verifier(paths: ProjectPaths, input: CapturedProject, changes: Vec<domain.Change>, candidate_sha256: str) -> RequiredVerifierProof
+priv struct SelectedCandidateObservation { selection: VerifierSelection, observation: mcptools.Observation }
+
+priv fn capture_verifier_observation(paths: ProjectPaths, input: CapturedProject, changes: Vec<domain.Change>, candidate_sha256: str) -> SelectedCandidateObservation
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
 {
     let selected = selected_verifier(paths)?
@@ -30,8 +32,6 @@ priv fn observe_verifier(paths: ProjectPaths, input: CapturedProject, changes: V
     let directory = input.files.stage_trial(paths.scratch, changes) catch { _ => fail runtime.Rejected { message: "cannot stage the exact candidate" } }
     defer std.os.remove_all(directory) catch { _ => fail runtime.Rejected { message: "cannot remove the owned verifier candidate" } }
     input.files.confirm_trial(directory, changes) catch { _ => fail runtime.Rejected { message: "staged verifier candidate differs" } }
-    let expectation = config.expectation.clone()
-    expectation.candidate_sha256 = candidate_sha256.clone()
     let arguments = std.json.encode(CandidateVerifierArguments { candidate_root: directory.clone(), candidate_sha256: candidate_sha256.clone(), criterion: config.criterion.clone() })
     let invocation = mcptools.Invocation { request_id: identity.sha256("${selected.configuration_sha256}\n$candidate_sha256\n$directory"), candidate_sha256: candidate_sha256.clone(), tool: config.tool.clone(), arguments }
     let result = mcptools.invoke(config.installation, invocation)
@@ -42,6 +42,18 @@ priv fn observe_verifier(paths: ProjectPaths, input: CapturedProject, changes: V
         .Observed { observation } => move observation,
         .Blocked { failure } => fail runtime.Rejected { message: "Required external verification incomplete. ${failure.message}" }
     }
+    SelectedCandidateObservation { selection: move selected, observation: move observation }
+}
+
+priv fn observe_verifier(paths: ProjectPaths, input: CapturedProject, changes: Vec<domain.Change>, candidate_sha256: str) -> RequiredVerifierProof
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
+{
+    let observed = capture_verifier_observation(paths, input, changes, candidate_sha256)?
+    let selected = observed.selection
+    let config = selected.configuration
+    let observation = observed.observation
+    let expectation = config.expectation.clone()
+    expectation.candidate_sha256 = candidate_sha256.clone()
     let assessment = runtime.assess_verifier(observation.result, expectation)
     if assessment.status != "passed" { fail runtime.Rejected { message: "Required external verification ${assessment.status}. ${assessment.reason}" } }
     RequiredVerifierProof { configuration_sha256: selected.configuration_sha256.clone(), candidate_sha256: candidate_sha256.clone(), installation_sha256: config.installation.digest(), tool: config.tool.clone(), expectation_sha256: identity.sha256(std.json.encode(expectation)), result_sha256: identity.sha256(observation.result) }

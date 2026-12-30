@@ -118,9 +118,16 @@ pub fn invoke_sequence(installation: Installation, input: SequenceInvocation) ->
         }
         result.received_wire_bytes = pump.received_bytes
         cancel_pending(mut child, mut client, pump)
-        stop_child(mut child)
-        work?
+        let shutdown = stop_child(mut child, mut pump)
+        if work is .Err(failure) { fail shutdown_failure(failure, shutdown) }
         if result.failure.is_none() { check_installation(installation)? }
+        if !shutdown.is_empty() {
+            if result.failure is .Some(previous) {
+                result.failure = .Some(SequenceFailure { ordinal: previous.ordinal, tool: previous.tool.clone(), failure: shutdown_failure(previous.failure, shutdown), observation_sha256: previous.observation_sha256.clone(), observation_bytes: previous.observation_bytes })
+            } else {
+                result.failure = .Some(SequenceFailure { ordinal: 0, failure: Failure { kind: .Transport, execution: if result.completed.is_empty() { .NotStarted } else { .MayHaveRun }, message: shutdown } })
+            }
+        }
     }
     if outcome is .Err(failure) {
         let ordinal = if result.failure is .Some(previous) { previous.ordinal } else { 0 }

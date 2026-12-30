@@ -25,12 +25,16 @@ pub struct HistoryRecord {
 pub struct HistorySession { session_id: str, cwd: str, title: str = "", updated_at: str = "" }
 pub struct HistoryPage { sessions: Vec<HistorySession>, next_cursor: str = "" }
 
+@derive(std.Json, Eq)
+pub struct ObservationOffer { content: str, expected_sequence: u64 }
+
 pub shareable service History {
     fn create(cwd: str) -> HistoryContext fails { PromptError }
     fn list(cwd: Option<str>, cursor: Option<str>) -> HistoryPage fails { PromptError }
     fn restore(session_id: str, cwd: str) -> HistoryRecord fails { PromptError }
     fn authorize(context: HistoryContext) fails { PromptError }
-    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> HistoryContext fails { PromptError }
+    fn observation_content(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> Option<ObservationOffer> fails { PromptError }
+    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>, observation: Option<ObservationOffer>) -> HistoryContext fails { PromptError }
     fn record(context: HistoryContext, update: HistoryItem) fails { PromptError }
 }
 
@@ -39,7 +43,8 @@ layer NoHistory: History {
     fn list(cwd: Option<str>, cursor: Option<str>) -> HistoryPage fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
     fn restore(session_id: str, cwd: str) -> HistoryRecord fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
     fn authorize(context: HistoryContext) fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
-    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> HistoryContext fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
+    fn observation_content(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> Option<ObservationOffer> { .None }
+    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>, observation: Option<ObservationOffer>) -> HistoryContext fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
     fn record(context: HistoryContext, update: HistoryItem) fails { PromptError } { fail PromptError { message: "Session history is unavailable." } }
 }
 

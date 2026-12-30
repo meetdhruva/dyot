@@ -1,19 +1,26 @@
 namespace runtime
 
-priv fn operation_examples() -> Vec<AgentOperation> {
-    [
+priv fn operation_examples(observe: bool) -> Vec<AgentOperation> {
+    let examples: Vec<AgentOperation> = [
         AgentOperation.Inspect { query: ReadOperation.List { path: "." } },
         AgentOperation.Inspect { query: ReadOperation.Search { text: "allowed" } },
         AgentOperation.Inspect { query: ReadOperation.Locate { text: "allowed boundary" } },
         AgentOperation.Inspect { query: ReadOperation.Read { path: "rules.blood", start_line: 1, line_count: 100 } },
         AgentOperation.Patch { patch: PatchOperation { path: "rules.blood", before: "v <= 1", after: "v < 1" } },
         AgentOperation.Check { tests: "rules_tests.blood" },
-        AgentOperation.Finish
     ]
+    if observe { examples.push(.Observe) }
+    examples.push(.Finish)
+    move examples
 }
 
 test "typed operation catalog exactly matches portable schema and nine field wire actions" {
-    let doc = std.json.Doc.parse(ACTION_SCHEMA)?
+    check_operation_catalog(false)?
+    check_operation_catalog(true)?
+}
+
+priv fn check_operation_catalog(observe: bool) fails { std.json.Bad, Rejected } {
+    let doc = std.json.Doc.parse(observation_action_schema(observe))?
     let .Some(properties) = doc.root().get("properties") else { assert false; return }
     let .Some(op) = properties.get("op") else { assert false; return }
     let .Some(names) = op.get("enum") else { assert false; return }
@@ -27,8 +34,8 @@ test "typed operation catalog exactly matches portable schema and nine field wir
         assert properties.get(name).is_some()
     }
     assert additional.as_bool() == .Some(false)
-    let catalog = agent_operation_names()
-    let examples = operation_examples()
+    let catalog = agent_operation_names(observe)
+    let examples = operation_examples(observe)
     assert names.len() == catalog.len()
     assert examples.len() == catalog.len()
     for index in 0..catalog.len() {

@@ -13,14 +13,13 @@ pub struct AgentAction {
     line_count: u64
 }
 
-pub const ACTION_SCHEMA: str = r#"{"type":"object","properties":{"op":{"type":"string","enum":["list","search","locate","read","patch","check","finish"]},"path":{"type":"string"},"text":{"type":"string"},"before":{"type":"string"},"after":{"type":"string"},"tests":{"type":"string"},"summary":{"type":"string"},"start_line":{"type":"integer"},"line_count":{"type":"integer"}},"required":["op","path","text","before","after","tests","summary","start_line","line_count"],"additionalProperties":false}"#
-
 priv const LIST_OPERATION: str = "list"
 priv const SEARCH_OPERATION: str = "search"
 priv const LOCATE_OPERATION: str = "locate"
 priv const READ_OPERATION: str = "read"
 priv const PATCH_OPERATION: str = "patch"
 priv const CHECK_OPERATION: str = "check"
+priv const OBSERVE_OPERATION: str = "observe"
 priv const FINISH_OPERATION: str = "finish"
 
 @derive(Eq)
@@ -31,11 +30,22 @@ pub enum AgentOperation {
     Inspect { query: ReadOperation }
     Patch { patch: PatchOperation }
     Check { tests: str }
+    Observe
     Finish
 }
 
-pub fn agent_operation_names() -> Vec<str> {
-    [LIST_OPERATION, SEARCH_OPERATION, LOCATE_OPERATION, READ_OPERATION, PATCH_OPERATION, CHECK_OPERATION, FINISH_OPERATION]
+pub fn agent_operation_names(observe: bool = false) -> Vec<str> {
+    let operations: Vec<str> = [LIST_OPERATION, SEARCH_OPERATION, LOCATE_OPERATION, READ_OPERATION, PATCH_OPERATION, CHECK_OPERATION]
+    if observe { operations.push(OBSERVE_OPERATION.clone()) }
+    operations.push(FINISH_OPERATION.clone())
+    move operations
+}
+
+pub fn observation_action_schema(allowed: bool) -> str {
+    let schema = r#"{"type":"object","properties":{"op":{"type":"string","enum":"#
+    schema.push(std.json.encode(agent_operation_names(allowed)))
+    schema.push(r#"},"path":{"type":"string"},"text":{"type":"string"},"before":{"type":"string"},"after":{"type":"string"},"tests":{"type":"string"},"summary":{"type":"string"},"start_line":{"type":"integer"},"line_count":{"type":"integer"}},"required":["op","path","text","before","after","tests","summary","start_line","line_count"],"additionalProperties":false}"#)
+    move schema
 }
 
 pub fn agent_operation_name(operation: AgentOperation) -> str {
@@ -46,6 +56,7 @@ pub fn agent_operation_name(operation: AgentOperation) -> str {
         .Inspect { query: .Read { .. } } => READ_OPERATION,
         .Patch { .. } => PATCH_OPERATION,
         .Check { .. } => CHECK_OPERATION,
+        .Observe => OBSERVE_OPERATION,
         .Finish => FINISH_OPERATION
     }
 }
@@ -76,7 +87,7 @@ pub fn prepare_agent_operation(action: AgentAction) -> AgentOperation fails { Re
     if action.op != SEARCH_OPERATION && action.op != LOCATE_OPERATION && !action.text.is_empty() { reject("unused text must be empty")? }
     if action.op != CHECK_OPERATION && !action.tests.is_empty() { reject("unused tests must be empty")? }
     if action.op != READ_OPERATION && (action.start_line != 0 || action.line_count != 0) { reject("unused line numbers must be zero")? }
-    if (action.op == CHECK_OPERATION || action.op == FINISH_OPERATION || action.op == SEARCH_OPERATION || action.op == LOCATE_OPERATION) && !action.path.is_empty() { reject("unused path must be empty")? }
+    if (action.op == CHECK_OPERATION || action.op == FINISH_OPERATION || action.op == OBSERVE_OPERATION || action.op == SEARCH_OPERATION || action.op == LOCATE_OPERATION) && !action.path.is_empty() { reject("unused path must be empty")? }
     if action.op == PATCH_OPERATION {
         if !domain.is_source_path(action.path, false) && !domain.is_source_path(action.path, true) { reject("patch requires a Blood source path")? }
         validate_text(action.before, MAX_SOURCE_BYTES)?
@@ -90,6 +101,7 @@ pub fn prepare_agent_operation(action: AgentAction) -> AgentOperation fails { Re
         if !domain.is_source_path(action.tests, true) { reject("check requires an existing regression suite path")? }
         return AgentOperation.Check { tests: action.tests.clone() }
     }
+    if action.op == OBSERVE_OPERATION { return AgentOperation.Observe }
     if action.op == FINISH_OPERATION { return AgentOperation.Finish }
     let query = if action.op == LIST_OPERATION { ReadOperation.List { path: action.path.clone() } }
     else if action.op == SEARCH_OPERATION { ReadOperation.Search { text: action.text.clone() } }
@@ -112,7 +124,7 @@ priv fn agent_operation_action(operation: AgentOperation) -> AgentAction {
         .Inspect { query: .Read { path, start_line, line_count } } => { action.path = path.clone(); action.start_line = start_line; action.line_count = line_count },
         .Patch { patch } => { action.path = patch.path.clone(); action.before = patch.before.clone(); action.after = patch.after.clone() },
         .Check { tests } => action.tests = tests.clone(),
-        .Finish => {}
+        .Observe | .Finish => {}
     }
     move action
 }
@@ -121,7 +133,7 @@ priv fn agent_operation_admitted(operation: AgentOperation, read_paths: Vec<str>
     match operation {
         .Patch { patch } => read_paths.contains(patch.path),
         .Check { tests } => read_paths.contains(tests),
-        .Inspect { .. } | .Finish => true
+        .Inspect { .. } | .Observe | .Finish => true
     }
 }
 

@@ -1,6 +1,6 @@
 namespace dyot
 
-@derive(std.Eq, std.Show)
+@derive(std.Eq, std.Show, std.Json)
 pub struct InteractiveContext {
     session_id: str = "",
     objective_id: str = "",
@@ -17,6 +17,7 @@ pub struct InteractiveRequest {
     context: InteractiveContext,
     action: InteractiveAction,
     correction: bool = false,
+    allow_verifier_observation: bool = false,
     dispatch_id: u64 = 0
 }
 

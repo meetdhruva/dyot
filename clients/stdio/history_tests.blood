@@ -25,8 +25,10 @@ layer FixtureHistory(mode: str): History needs { std.sys.Stdio, std.sys.Stdio.Ca
         let recorded = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed => fail PromptError { message: "Bad test state" } }
         if mode == "revoked" || (mode == "revoke_after_first" && recorded.split("authorized").len() > 3) { fail PromptError { message: "History access withdrawn" } }
     }
-    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> HistoryContext {
+    fn observation_content(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> Option<ObservationOffer> { if mode == "observe" { .Some(ObservationOffer { content: "[]", expected_sequence: 0 }) } else { .None } }
+    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>, observation: Option<ObservationOffer>) -> HistoryContext {
         assert context == fixture_context()
+        assert observation.is_some() == (mode == "observe")
         std.sys.Stdio.eprintln("admitted")
         context.clone()
     }
@@ -75,7 +77,9 @@ test "resume restores context without replay or executing a prompt" {
     provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("complete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
         run_history_input(load_record("session/resume"))?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.contains("\"id\":2,\"result\":{}") && !output.contains("session/update")
+        let parts = output.split("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
+        assert parts.len() == 2 && parts[1] == "${acp.encode_commands_update("saved")}\n"
+        assert !output.contains("agent_message_chunk") && !output.contains("user_message_chunk")
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
     }
 }
@@ -207,7 +211,9 @@ test "resume accepts a declared incomplete transcript without replaying its visi
     provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("incomplete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
         run_history_input(load_record("session/resume"))?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.contains("\"id\":2,\"result\":{}") && !output.contains("session/update")
+        let parts = output.split("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")
+        assert parts.len() == 2 && parts[1] == "${acp.encode_commands_update("saved")}\n"
+        assert !output.contains("agent_message_chunk") && !output.contains("user_message_chunk")
         assert !std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
     }
 }
@@ -219,6 +225,30 @@ test "resume still refuses malformed or withdrawn editor history" {
             run_history_input(load_record("session/resume"))?
             let output = std.sys.Stdio.Capture.stdout_text()?
             assert output.contains("\"error\":") && !output.contains("session/update")
+        }
+    }
+}
+
+
+test "each observation prompt needs a fresh permission before history admission" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("observe"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        let prompt = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"saved\",\"prompt\":[{\"type\":\"text\",\"text\":\"investigate\"}]}}\n"
+        let allow = "{\"jsonrpc\":\"2.0\",\"id\":\"dyot-permission-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}\n"
+        run_history_input("${load_record("session/load")}$prompt$allow")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Observe a private candidate") && output.contains("\"kind\":\"read\"")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
+    }
+}
+
+test "denied cancelled and invalid observation grants never admit a prompt" {
+    for outcome in [r#"{"outcome":{"outcome":"selected","optionId":"reject_once"}}"#, r#"{"outcome":{"outcome":"cancelled"}}"#, r#"{"outcome":{"outcome":"selected","optionId":"allow_always"}}"#] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("observe"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+            let prompt = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"saved\",\"prompt\":[{\"type\":\"text\",\"text\":\"investigate\"}]}}\n"
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":\"dyot-permission-1\",\"result\":$outcome}\n"
+            run_history_input("${load_record("session/load")}$prompt$reply")?
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("new response")
         }
     }
 }

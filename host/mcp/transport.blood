@@ -62,7 +62,10 @@ priv fn flush(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut pum
             let end = std.num.min(bytes.len(), sent + 4096)
             let step = child.write_some(bytes.slice(sent, end)) catch {
                 std.sys.IoError { kind: .WouldBlock, .. } => 0,
-                _ => fail Failure { kind: .Transport, execution: .NotStarted, message: "cannot send the tool request" }
+                _ => {
+                    if std.tasks.scope_cancelled() { refuse(.Cancelled, "tool request cancelled")? }
+                    fail Failure { kind: .Transport, execution: .NotStarted, message: "cannot send the tool request" }
+                }
             }
             if step > 0 && frame.context.method == .Some("tools/call") { pump.tool_dispatched = true }
             sent += step
@@ -112,7 +115,10 @@ priv fn receive(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut p
         let input = std.bytes.Bytes.new()
         let count = child.read_stdout_within(mut input, READ_SLICE_NS) catch {
             std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .TimedOut, .. } => { continue },
-            _ => fail Failure { kind: .Transport, execution: .NotStarted, message: "cannot read the tool response" }
+            _ => {
+                if std.tasks.scope_cancelled() { refuse(.Cancelled, "tool request cancelled")? }
+                fail Failure { kind: .Transport, execution: .NotStarted, message: "cannot read the tool response" }
+            }
         }
         if count == 0 { refuse(.Transport, "tool server closed before returning the requested result")? }
         pump.received_bytes += input.len()
@@ -133,16 +139,45 @@ priv fn exchange(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut 
     response
 }
 
-priv fn stop_child(mut child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } {
+priv fn stop_child(mut child: std.sys.IoChild, mut pump: Pump) -> str needs { std.sys.Process, std.sys.Clock } {
     child.close_stdin()
     let started = std.sys.Clock.now()
     while std.sys.Clock.now() - started < 50000000 {
         let stdout = std.bytes.Bytes.new()
-        let stderr = std.bytes.Bytes.new()
         let _ = child.read_stdout_within(mut stdout, 1000000) catch { std.sys.IoError { .. } => 0 }
-        let _ = child.read_stderr_within(mut stderr, 0) catch { std.sys.IoError { .. } => 0 }
+        drain_diagnostics(mut child, mut pump)
         let waited = try child.wait_within(1000000)
-        if waited is .Ok(.Some(_)) { return }
+        if waited is .Ok(.Some(exit)) {
+            drain_diagnostics(mut child, mut pump)
+            return match exit {
+                .Code { code: 0 } => "",
+                .Code { code } => "[dyot host] Tool server exited with code $code.",
+                .Signal { number } => "[dyot host] Tool server exited from signal $number.",
+                .Unknown => "[dyot host] Tool server exit status is unknown."
+            }
+        }
+        if waited is .Err(_) { return "[dyot host] Could not read the tool server exit status. The host requested process cleanup." }
+    }
+    "[dyot host] The tool server did not report completion within the shutdown allowance. The host requested process cleanup."
+}
+
+priv fn shutdown_failure(failure: Failure, shutdown: str) -> Failure {
+    let result = failure.clone()
+    if !shutdown.is_empty() { result.message.push(" $shutdown") }
+    move result
+}
+
+priv fn shutdown_diagnostics(pump: Pump, shutdown: str) -> (str, u64) {
+    let (text, omitted) = diagnostics(pump)
+    if shutdown.is_empty() { return (text, omitted) }
+    let prefix = "$shutdown\n"
+    let bytes = std.bytes.of_str(text)
+    let kept = std.num.min(bytes.len(), MAX_DIAGNOSTIC_BYTES - prefix.len())
+    loop {
+        let retained = try std.text.from_utf8(bytes.slice(0, kept))
+        if retained is .Ok(value) { return ("$prefix$value", omitted + bytes.len() - kept) }
+        if kept == 0 { return (prefix, omitted + bytes.len()) }
+        kept -= 1
     }
 }
 

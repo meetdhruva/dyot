@@ -1,17 +1,22 @@
 namespace dyot
 
 priv struct ProjectPaths {
+    allow_verifier_observation: bool = false
     required_verifier: str = ""
     verifier: runtime.VerifierBinding = runtime.VerifierBinding {}
     root: str
     scratch: str
     compiler: str
+    report: str = ""
+    report_current_executable: str = ""
+    report_observed_executable: str = ""
 }
 
 priv struct CapturedProject {
     paths: ProjectPaths
     files: localfiles.ProjectFiles
     compiler_sha256: str
+    report_json: str = ""
 }
 
 priv fn capture_inputs(paths: ProjectPaths) -> CapturedProject
@@ -25,6 +30,7 @@ priv fn capture_inputs(paths: ProjectPaths) -> CapturedProject
             paths: paths.clone()
             files: move files
             compiler_sha256: localfiles.compiler_sha256(paths.compiler)?
+            report_json: read_operator_report(paths)?
         }
     } catch {
         localfiles.Refused { message } => fail runtime.Rejected { message },
@@ -37,6 +43,7 @@ priv fn confirm_inputs(input: CapturedProject) needs { std.os.Libc } fails { run
     try {
         localfiles.require_idle_project(input.paths.root)?
         input.files.confirm_current(input.paths.root)?
+        if read_operator_report(input.paths)? != input.report_json { fail runtime.Rejected { message: "The authorized report or its executable inputs changed during the task." } }
         if localfiles.compiler_sha256(input.paths.compiler)? != input.compiler_sha256 {
             fail runtime.Rejected { message: "the compiler changed during the task" }
         }

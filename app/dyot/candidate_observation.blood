@@ -1,0 +1,44 @@
+namespace dyot
+
+priv fn observation_facts(text: str, expected: runtime.VerificationExpectation, installation: str, tool: str, candidate: str) -> runtime.CandidateFacts fails { runtime.Rejected } {
+    let doc = mcptools.read_settings(text, mcptools.MAX_RESULT_BYTES) catch { _ => fail runtime.Rejected { message: "candidate observation is malformed" } }
+    let root = doc.root()
+    if root.get("isError") is .Some(flag) && flag.as_bool() != .Some(false) { fail runtime.Rejected { message: "candidate observation failed" } }
+    if root.get("resultType") is .Some(kind) && kind.as_str() != .Some("complete") { fail runtime.Rejected { message: "candidate observation is incomplete" } }
+    let .Some(body) = root.get("structuredContent") else { fail runtime.Rejected { message: "candidate observation has no structured facts" } }
+    let .Some(digest) = body.get(expected.candidate_field) else { fail runtime.Rejected { message: "candidate observation lacks its identity" } }
+    if digest.as_str() != .Some(candidate.clone()) { fail runtime.Rejected { message: "candidate observation belongs to different bytes" } }
+    let .Some(rows) = body.get(expected.rows_field) else { fail runtime.Rejected { message: "candidate row observations are missing" } }
+    let .Some(missing) = body.get(expected.missing_field) else { fail runtime.Rejected { message: "candidate missing-input observations are absent" } }
+    let facts = runtime.CandidateFacts { candidate_sha256: candidate.clone(), installation_sha256: installation.clone(), tool_sha256: tool.clone(), observed_rows: fact_identifiers(rows)?, missing_input: fact_identifiers(missing)? }
+    runtime.check_candidate_facts(facts, candidate)?
+    move facts
+}
+
+priv fn fact_identifiers(node: std.json.DocNode) -> Vec<str> fails { runtime.Rejected } {
+    if !node.is_array() || node.len() > 128 { fail runtime.Rejected { message: "candidate identifiers exceed their bound" } }
+    let values: Vec<str> = []
+    let items = node.elems()
+    loop {
+        let .Some(item) = items.next(node) else { break }
+        let .Some(value) = item.as_str() else { fail runtime.Rejected { message: "candidate identifiers must be text" } }
+        values.push(value.clone())
+    }
+    move values
+}
+
+layer SelectedCandidateObservations(input: CapturedProject): runtime.CandidateObservations
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    fn observe(changes: Vec<domain.Change>) -> runtime.CandidateFacts fails { runtime.Rejected } {
+        if !input.paths.allow_verifier_observation || input.paths.required_verifier.is_empty() {
+            fail runtime.Rejected { message: "candidate observation was not authorized for this turn" }
+        }
+        check_cancellation()?
+        confirm_inputs(input)?
+        let candidate = runtime.changed_manifest(input.files.manifest(), changes)?.digest()
+        let record = capture_verifier_observation(input.paths, input, changes, candidate)?
+        check_cancellation()?
+        observation_facts(record.observation.result, record.selection.configuration.expectation, record.selection.configuration.installation.digest(), identity.sha256(std.json.encode(record.observation.tool)), candidate)?
+    }
+}

@@ -1,0 +1,72 @@
+namespace dyot
+
+layer NoLocalCommandInference: EditorRoute {
+    fn disclosure(choice: Option<acp.ModelChoice>) -> Option<runtime.DisclosureRoute> { assert false; .None }
+    fn attribution(choice: Option<acp.ModelChoice>) -> Option<runtime.Attribution> { assert false; .None }
+    fn describe(choice: Option<acp.ModelChoice>) -> str { assert false; "" }
+    fn output_limit(choice: Option<acp.ModelChoice>) -> u64 { assert false; 0 }
+    fn validate(task: str) { assert false }
+    fn exchange(choice: Option<acp.ModelChoice>, request: str, observation_allowed: bool) -> SessionReply { assert false; refused_reply(inference.TokenUsage { input_tokens: 0, output_tokens: 0 }, "unexpected model request") }
+}
+
+test "a native objective can be inspected in an editor without another revision or model request" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoEditorAttachments, NoLocalCommandInference } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "local-command-project")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "local-command-store")?
+        defer std.os.remove_all(directory)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "local-command-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(root)?
+        let paths = fixture_editor_paths(root, scratch)?
+        let store = sessionstore.initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let state = {
+            let writer = sessionstore.acquire(store)?
+            defer sessionstore.Writer.release(move writer)
+            sessionstore.admit(store, writer, runtime.SessionRequest {
+                kind: .Investigate, scope: store.scope.scope.clone(), request_id: "native-review"
+                task: "Inspect a native objective ```", input_sha256: identity.sha256("native-review")
+                route: "work", project_sha256: identity.sha256("project")
+            })?.state.clone()
+        }
+        let before = std.json.encode(state)
+        paths.allow_verifier_observation = true
+        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths, true) } {
+            let restored = acpstdio.History.restore(state.session_id, root)?
+            assert !restored.complete && restored.updates.is_empty()
+            for text in ["/review", "/apply", "/review extra"] {
+                assert acpstdio.History.observation_content(restored.context, [.Text(text.clone())], .None)?.is_none()
+            }
+            let context = acpstdio.History.admit(restored.context, [.Text("/review")], .None, .None)?
+            assert context == restored.context
+            let answer = acpstdio.HistoryPrompt.run(context, [.Text("/review")], .None, .None)?
+            assert answer.review.is_none() && answer.usage.is_none()
+            assert answer.text.contains("Inspect a native objective \\u0060\\u0060\\u0060")
+            assert answer.text.contains("Inspect a native objective") && answer.text.contains("Local inspection")
+            assert std.json.encode(sessionstore.show(store, state.objective_id)?) == before
+            acpstdio.History.record(context, acpstdio.HistoryItem { session_update: "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(answer.text)}}}" })?
+            let reopened = acpstdio.History.restore(state.session_id, root)?
+            assert !reopened.complete && reopened.updates.len() == 2
+            assert reopened.updates[0].session_update.contains("/review")
+            assert (try acpstdio.HistoryPrompt.run(context, [.Text("/apply")], .None, .None)).is_err()
+            assert (try acpstdio.History.admit(context, [.Text("/review extra")], .None, .None)).is_err()
+            assert (try acpstdio.History.admit(context, [.Text("/apply"), .Text("extra")], .None, .None)).is_err()
+            assert acpstdio.History.restore(state.session_id, root)?.updates.len() == 2
+            assert std.json.encode(sessionstore.show(store, state.objective_id)?) == before
+            let next = {
+                let writer = sessionstore.acquire(store)?
+                defer sessionstore.Writer.release(move writer)
+                sessionstore.admit(store, writer, runtime.SessionRequest {
+                    kind: .Investigate, scope: store.scope.scope.clone(), request_id: "native-next"
+                    objective_id: state.objective_id.clone(), expected_revision: state.revision
+                    task: "Inspect the next revision", input_sha256: identity.sha256("native-next")
+                    route: "work", project_sha256: identity.sha256("next-project")
+                })?.state.clone()
+            }
+            assert next.revision == state.revision + 1 && next.model_calls == 0
+            assert (try acpstdio.History.admit(context, [.Text("/review")], .None, .None)).is_err()
+            assert (try acpstdio.HistoryPrompt.run(context, [.Text("/review")], .None, .None)).is_err()
+            assert acpstdio.History.restore(state.session_id, root)?.updates.len() == 2
+        }
+    }
+}

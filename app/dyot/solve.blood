@@ -1,7 +1,7 @@
 namespace dyot
 
 priv fn project_paths(options: dyotcli.Options) -> ProjectPaths {
-    ProjectPaths { verifier: options.verifier.clone(), required_verifier: options.required_verifier.clone(), root: options.root.clone(), scratch: options.scratch.clone(), compiler: options.compiler.clone() }
+    ProjectPaths { allow_verifier_observation: options.allow_verifier_observation, verifier: options.verifier.clone(), required_verifier: options.required_verifier.clone(), root: options.root.clone(), scratch: options.scratch.clone(), compiler: options.compiler.clone(), report: options.report.clone(), report_current_executable: options.report_current_executable.clone(), report_observed_executable: options.report_observed_executable.clone() }
 }
 
 layer QuietEvents: runtime.AgentEvents {
@@ -19,6 +19,7 @@ layer ReviewEvents: runtime.AgentEvents needs { std.sys.Stdio } {
             "read" => "Reading source",
             "patch" => "Staging a change in memory",
             "check" => "Checking the project in private copies",
+            "observe" => "Observing the candidate with the selected verifier",
             "finish" => "Preparing the result",
             _ => "Requesting the next action"
         }
@@ -33,9 +34,9 @@ priv fn solve_project(paths: ProjectPaths, instruction: str, session: inferenceh
 {
     let input = capture_inputs(paths)?
     let project = input.files.manifest()
-    let result = provide { FrozenSources(input.files), ProjectTrials(input), HostedModel(session, .Investigation) } {
-        provide { ProjectChecks(project) } {
-            runtime.investigate(instruction, project)?
+    let result = provide { FrozenSources(input.files), ProjectTrials(input), HostedModel(session, .Investigation, paths.allow_verifier_observation) } {
+        provide { ProjectChecks(project), SelectedCandidateObservations(input) } {
+            investigate_input(instruction, input)?
         }
     }
     confirm_inputs(input)?

@@ -369,7 +369,7 @@ test "agent appends a regression without copying the final line of the suite" {
 }
 
 test "portable action schema leaves unsigned range checks to the runtime" {
-    assert !ACTION_SCHEMA.contains("\"minimum\"")
+    assert !observation_action_schema(false).contains("\"minimum\"")
     let read = std.json.encode(agent_read("rules.blood"))
     assert (try read_agent_action(read.replace("\"start_line\":1", "\"start_line\":-1"))).is_err()
 }
@@ -459,7 +459,7 @@ layer AgentLongContext: Model {
     fn complete(request: str) -> Completion {
         let step = calls.fetch_add(1, .Relaxed)
         assert request.contains("Boundary issue")
-        assert request.len() + agent_system_prompt().len() + ACTION_SCHEMA.len() <= MAX_AGENT_CONTEXT_BYTES
+        assert request.len() + agent_system_prompt().len() + observation_action_schema(false).len() <= MAX_AGENT_CONTEXT_BYTES
         if step >= 7 { assert request.contains("older observation omitted to fit the request byte limit") }
         let action = if step < 11 {
             let next = agent_read("rules.blood")

@@ -2,6 +2,7 @@ namespace dyot
 
 @derive(std.Json)
 priv struct RequestBody {
+    allow_verifier_observation: bool
     verifier: runtime.VerifierBinding
     operation: str
     scope: str
@@ -18,10 +19,14 @@ priv struct RequestBody {
     model: str
     thinking: str
     output_limit: str
+    report: str
+    report_current_executable: str
+    report_observed_executable: str
 }
 
 priv fn request_digest(options: dyotcli.Options) -> str {
     identity.sha256(std.json.encode(RequestBody {
+        allow_verifier_observation: options.allow_verifier_observation
         verifier: options.verifier.clone()
         operation: if options.mode == .Apply { "apply" } else { "investigate" }
         scope: options.scope.clone(), objective_id: options.objective.clone(), revision: options.revision
@@ -29,6 +34,7 @@ priv fn request_digest(options: dyotcli.Options) -> str {
         instruction: options.prompt.clone(), read_only: options.read_only, approval: options.approval.clone()
         connection: options.connection.clone(), provider: options.provider.clone(), model: options.model.clone()
         thinking: options.thinking.clone(), output_limit: options.max_output_tokens.clone()
+        report: options.report.clone(), report_current_executable: options.report_current_executable.clone(), report_observed_executable: options.report_observed_executable.clone()
     }))
 }
 
@@ -43,6 +49,7 @@ priv fn current_review(store: sessionstore.Store, paths: ProjectPaths, state: ru
     require_review_binding(paths, body, plan)?
     let input = capture_inputs(paths)?
     plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
+    let _ = confirm_plan_report(paths, input.files.manifest(), plan)?
     body
 }
 
@@ -99,6 +106,8 @@ priv fn investigate_session(store: sessionstore.Store, paths: ProjectPaths, requ
     let input = capture_inputs(paths)?
     let command = request.clone()
     command.project_sha256 = input.files.manifest().digest()
+    if request.report_json != input.report_json { fail runtime.Rejected { message: "The report changed before objective admission." } }
+    command.report_json = input.report_json.clone()
     let admission = sessionstore.admit(store, writer, command)?
     if admission.replay { return move admission }
     let attempt = RecordedAttempt { store: store.clone(), state: admission.state.clone() }
@@ -156,13 +165,15 @@ priv fn run_persistent(move options: dyotcli.Options) -> u8
     let store = sessionstore.open(options.session_dir)?
     require_scope(store, options)?
     if options.stdin_prompt { options.prompt = read_document("task", runtime.MAX_TASK_BYTES)? }
-    let digest = request_digest(options)
+    let paths = project_paths(options)
+    let report = read_operator_report(paths)?
+    let digest = if report.is_empty() { request_digest(options) } else { identity.sha256("${request_digest(options)}\n$report") }
     if sessionstore.by_request(store, options.request_id, digest)? is .Some(previous) {
         return session_result(store, runtime.Admission { state: previous.clone(), replay: true }, options.json, start_ns)?
     }
     validate_paths(options)?
-    let paths = project_paths(options)
     let request = runtime.SessionRequest {
+        allow_verifier_observation: options.allow_verifier_observation
         verifier: options.verifier.clone()
         kind: if options.mode == .Apply { .Apply } else { .Investigate }
         scope: options.scope.clone(), request_id: options.request_id.clone()
@@ -174,19 +185,35 @@ priv fn run_persistent(move options: dyotcli.Options) -> u8
         let state = sessionstore.show(store, options.objective)?
         return session_result(store, apply_session(store, state, paths, request)?, options.json, start_ns)?
     }
+    if !options.objective.is_empty() {
+        let prior = sessionstore.show(store, options.objective)?
+        if !prior.report_sha256.is_empty() && report.is_empty() { fail runtime.Rejected { message: "Continuation requires an explicitly authorized diagnosis report." } }
+    }
+    let preflight = capture_inputs(paths)?
+    if preflight.report_json != report { fail runtime.Rejected { message: "The authorized report changed before objective admission." } }
+    request.report_json = preflight.report_json.clone()
+    if !preflight.report_json.is_empty() {
+        let diagnosis = runtime.diagnose_report(preflight.files.manifest(), runtime.read_diagnosis_report(preflight.report_json)?)?
+        if diagnosis.disposition != .Repair {
+            request.route = "local/diagnosis"
+            let result = provide { ForbiddenReportInference, QuietProgress } { investigate_session(store, paths, request, 1)? }
+            return session_result(store, result, options.json, start_ns)?
+        }
+    }
     let plan = hosted.prepare(preferences(options), false)?
     let session = start_session(plan, options)?
     validate_private_task(session, request.task)?
+    if !report.is_empty() { validate_private_task(session, report)? }
     let selection = session.selection()
     request.disclosure = identify_disclosure_route(selection)
     request.route = selection_label(selection)
     let result = if options.json {
         provide { StreamProgress, PrintTransfers } {
-            provide { UseHostedSession(session) } { investigate_session(store, paths, request, selection.output_limit())? }
+            provide { UseHostedSession(session, options.allow_verifier_observation) } { investigate_session(store, paths, request, selection.output_limit())? }
         }
     } else {
         provide { QuietProgress, QuietTransfers } {
-            provide { UseHostedSession(session) } { investigate_session(store, paths, request, selection.output_limit())? }
+            provide { UseHostedSession(session, options.allow_verifier_observation) } { investigate_session(store, paths, request, selection.output_limit())? }
         }
     }
     session_result(store, result, options.json, start_ns)?

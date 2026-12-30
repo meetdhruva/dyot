@@ -34,13 +34,28 @@ priv fn backend_selection(initial: hosted.Selection, route: str) -> hosted.Selec
     fail InteractiveFailure { message: "Select a displayed model and effort on the bound connection." }
 }
 
+priv fn backend_phase(state: runtime.SessionState) -> str {
+    let outcome = state.status.clone()
+    if state.pending.is_empty() { return if state.stopped { "$outcome | stopped" } else { outcome } }
+    let pending = "pending ${state.pending}"
+    if state.stopped { "$pending | stopped | $outcome" } else { "$pending | $outcome" }
+}
+
 priv fn backend_session_choice(state: runtime.SessionState) -> interactive.Choice {
     let heading = dyotcli.plain(state.task)
     let end = std.num.min(heading.len(), 100)
     while !std.text.is_char_boundary(heading, end) { end -= 1 }
     let title = if end == heading.len() { heading.clone() } else { "${heading[0..end]}…" }
-    let phase = if state.pending.is_empty() { state.status.clone() } else { "pending ${state.pending}" }
-    interactive.Choice { id: state.objective_id.clone(), label: "$title | $phase | r${state.revision} | ${state.objective_id}" }
+    let phase = backend_phase(state)
+    interactive.Choice { id: state.objective_id.clone(), label: "$phase | $title | r${state.revision} | ${state.objective_id}" }
+}
+
+priv fn backend_preview(state: runtime.SessionState, project_state: str, writer_present: bool, description: str) -> str {
+    let inputs = if project_state == "changed" { "stale (changed)" } else { project_state.clone() }
+    let writer = if writer_present { "active | inspect only" } else { "available" }
+    let action = if state.pending.is_empty() { "no pending action" } else { "pending ${state.pending}" }
+    let stopped = if state.stopped { "Stopped | " } else { "" }
+    "State: ${state.status}\n$stopped$action\nInputs: $inputs\nWriter: $writer\nSelecting starts no work.\n\n$description"
 }
 
 priv fn backend_rows(store: sessionstore.Store) -> Vec<interactive.Choice>
@@ -51,15 +66,19 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Interac
     rows
 }
 
-priv fn backend_snapshot(store: sessionstore.Store, state: runtime.SessionState, route: str, review: bool) -> InteractiveSnapshot
+priv fn backend_snapshot(store: sessionstore.Store, state: runtime.SessionState, route: str, review: bool, inspect: bool = false) -> InteractiveSnapshot
 needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { InteractiveFailure } {
     let view = session_view(store, state, "show", false) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+    let description = dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)
     let snapshot = InteractiveSnapshot {
         context: backend_context(state, route), task_text: state.task.clone()
-        messages: [.Sessions(backend_rows(store)?), .Activity(dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)),
+        messages: [.Sessions(backend_rows(store)?), .Activity(description.clone()),
             .Usage(dyotcli.describe_usage(state)),
             .Status { text: view.next_action.clone(), busy: false }]
         accept_next: state.pending.is_empty() && !view.writer_present && (state.status == "verified" || state.status == "explanation" || state.status == "already_correct")
+    }
+    if inspect {
+        snapshot.messages.push(.ResumePreview { id: state.session_id.clone(), text: backend_preview(state, view.project_state, view.writer_present, description) })
     }
     if review && state.status == "ready_for_review" && !state.stopped && state.pending.is_empty() && !view.writer_present && view.project_state == "baseline" && !state.read_only {
         snapshot.review_id = state.approval_sha256.clone()
@@ -123,6 +142,9 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 .Activity("Project ${store.scope.root}"),
                 .Activity(if session.is_none() { "Offline review. Inspect a session with Ctrl+S. No model calls are available." } else { "Inspect a session with Ctrl+S or describe a new task. No work has started." })]
         }
+        if options.allow_verifier_observation && !options.required_verifier.is_empty() && session.is_some() {
+            snapshot.messages.push(.ObservationPolicy("For this prompt only, allow up to ${runtime.MAX_CANDIDATE_OBSERVATIONS} extra calls to the selected verifier ${options.required_verifier}, selection ${options.verifier.selection_sha256}, descriptor ${options.verifier.descriptor_sha256}. Bounded observed facts may be sent to the active provider shown above. Expected rows stay private. This grants no save approval."))
+        }
         snapshot
     }
 
@@ -155,13 +177,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             else { return InteractiveSnapshot { context: context.clone(), messages: [.Sessions(backend_rows(store)?)] } }
         }
         let state = sessionstore.show(store, objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-        let snapshot = backend_snapshot(store, state, context.route_id, false)?
-        let preview = "Selecting this session makes no model call and saves nothing.\n\n"
-        for message in snapshot.messages {
-            if message is .Activity(text) { preview.push(text) }
-        }
-        snapshot.messages.push(.ResumePreview { id: state.session_id.clone(), text: move preview })
-        snapshot
+        backend_snapshot(store, state, context.route_id, false, true)?
     }
 
     fn reconcile(request: InteractiveRequest) -> InteractiveSnapshot fails { InteractiveFailure } {
@@ -204,6 +220,8 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             backend_validate(state, request.context)?
         }
         let turn = options.clone()
+        turn.allow_verifier_observation = options.allow_verifier_observation && request.allow_verifier_observation && !request.correction
+        if request.allow_verifier_observation && !turn.allow_verifier_observation { fail InteractiveFailure { message: "Observation submission was not enabled at launch." } }
         turn.objective = request.context.objective_id.clone()
         turn.revision = request.context.revision
         turn.scope = store.scope.scope.clone()
@@ -218,7 +236,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
             }
         }
-        let command = runtime.SessionRequest { disclosure: identify_disclosure_route(selected), verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+        let command = runtime.SessionRequest { disclosure: identify_disclosure_route(selected), allow_verifier_observation: action == .Investigate && turn.allow_verifier_observation, verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, expected_sequence: request.context.sequence, input_sha256: identity.sha256("${request_digest(turn)}\n${std.json.encode(request.context)}"), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
         last_request.with() { mut value => { value = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() } } }
         let admission = if action == .Apply {
             let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
@@ -228,7 +246,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             let active = account.for_turn(selected) catch { inferencehttp.CredentialError { message } => fail InteractiveFailure { message } }
             validate_private_task(active, command.task) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
             provide { BackendProgress(progress), TerminalTransfers(progress) } {
-                provide { UseHostedSession(active) } {
+                provide { UseHostedSession(active, turn.allow_verifier_observation) } {
                     investigate_session(store, project_paths(turn), command, selected.output_limit()) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
                 }
             }
