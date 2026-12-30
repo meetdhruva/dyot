@@ -1,0 +1,32 @@
+namespace dyot
+
+priv fn sequence_input() -> str {
+    let installation = mcptools.Installation { publisher: "owner", executable: "/tools/sample", executable_sha256: identity.sha256("sample"), args: [], directory: "/", generation: "1" }
+    let tool = mcptools.ToolIdentity {
+        installation_sha256: installation.digest(), publisher: installation.publisher.clone()
+        executable_sha256: installation.executable_sha256.clone(), generation: installation.generation.clone()
+        name: "observe", input_schema_sha256: identity.sha256("input"), output_schema_sha256: ""
+    }
+    let sequence = mcptools.SequenceInvocation {
+        request_id: "inspect", candidate_sha256: identity.sha256("candidate")
+        calls: [mcptools.SequenceCall { tool, arguments: "{}" }]
+    }
+    "{\"installation\":${std.json.encode(installation)},\"trusted_local\":true,\"sequence\":${std.json.encode(sequence)}}"
+}
+
+test "only the requested set of tool calls can pass local input validation" {
+    let text = sequence_input()
+    let .Some(sequence) = parse_tool_request(text, "sequence")?.sequence else { assert false; return }
+    assert sequence.calls.len() == 1
+    for other in ["inspect", "call", "verify"] {
+        assert (try parse_tool_request(text, other)).is_err()
+    }
+    for key in ["installation", "publisher", "calls", "arguments", "input_schema_sha256"] {
+        let changed = text.replace("\"$key\":", "\"extra\":true,\"$key\":")
+        assert changed != text && (try parse_tool_request(changed, "sequence")).is_err()
+    }
+    let duplicate = text.replace("\"trusted_local\":true", "\"trusted_local\":true,\"trusted_local\":true")
+    assert (try parse_tool_request(duplicate, "sequence")).is_err()
+    let denied = text.replace("\"trusted_local\":true", "\"trusted_local\":false")
+    assert (try parse_tool_request(denied, "sequence")).is_err()
+}

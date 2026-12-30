@@ -1,0 +1,53 @@
+namespace runtime
+
+test "project publication binds the approved candidate inputs compiler caller and root" {
+    let offer = sample_offer()?
+    let record = std.json.encode(offer)
+    let plan = read_approved(record, offer.approval_sha256)?
+    let binding = project_publication_binding(record, "/work", "terminal")?
+    assert binding.candidate == plan.evidence.candidate_sha256
+    assert binding.target == "/work" && binding.caller == "terminal"
+    assert binding.originals != plan.project_sha256
+    assert project_publication_binding(record, "/work", "editor")? != binding
+    assert (try project_publication_binding(record, "/other", "terminal")).is_err()
+    assert (try project_publication_binding(record.replace("value < 1", "value < 2"), "/work", "terminal")).is_err()
+    let shown: Vec<domain.Change> = []
+    for change in plan.changes {
+        shown.push(domain.Change { path: std.path.join("/work", change.path), before: change.before.clone(), after: change.after.clone() })
+    }
+    validate_publication_changes(record, "/work", shown)?
+    for component in 0..3 {
+        let changed = shown.clone()
+        if component == 0 { changed[0].path = "/work/other.blood" }
+        if component == 1 { changed[0].before = "stale" }
+        if component == 2 { changed[0].after = "unreviewed" }
+        assert (try validate_publication_changes(record, "/work", changed)).is_err()
+    }
+    assert (try validate_publication_changes(record, "/work", [])).is_err()
+}
+
+test "the same project offer requires a separate current decision in every client" {
+    let offer = sample_offer()?
+    let record = std.json.encode(offer)
+    for client in ["headless", "terminal", "editor"] {
+        let binding = project_publication_binding(record, "/work", client)?
+        let editor = client == "editor"
+        let owner = domain.Publication.new(binding, editor)?
+        defer owner.finish()
+        if editor { let _ = owner.advance(binding, .BuffersMatched)? }
+        let _ = owner.advance(binding, .Decision(true))?
+        if editor { let _ = owner.advance(binding, .BuffersMatched)? }
+        let permit = owner.dispatch(binding)?
+        let effect = permit.consume(binding)?
+        assert effect.observe(.SavedUnverified) == .SavedUnverified
+        assert effect.finish() == .SavedUnverified
+    }
+}
+
+test "typed publication outcomes preserve the existing saved status strings" {
+    for status in ["uncertain", "saved_unverified", "verified"] {
+        assert publication_status(publication_outcome(status)?) == status
+    }
+    assert (try publication_outcome("ready_for_review")).is_err()
+    assert (try publication_outcome("")).is_err()
+}

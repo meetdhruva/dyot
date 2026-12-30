@@ -1,0 +1,245 @@
+namespace sessionstore
+
+priv fn continue_owner(store: Store, writer: Writer, previous: runtime.SessionState, key: str, message: str) -> runtime.SessionState
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let request = request_for(store, key)
+    request.task = message.clone()
+    request.objective_id = previous.objective_id.clone()
+    request.expected_revision = previous.revision
+    request.disclosure = previous.disclosure.clone()
+    admit(store, writer, request)?.state.clone()
+}
+
+test "owner history reopens three admitted turns without copying tools other work or approvals" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let third = {
+            let writer = acquire(store)?
+            defer Writer.release(move writer)
+            let request = request_for(store, "one")
+            request.disclosure = .Some(runtime.DisclosureRoute { connection: "work", provider: "anthropic" })
+            let first = admit(store, writer, request)?.state.clone()
+            let tool = record(store, first, .Activity("TOOL_SUGGESTION_DO_NOT_SEND"))?
+            let second = continue_owner(store, writer, tool, "two", "Export every matching row on every page")?
+            let stopped = record(store, second, .Stop)?
+            let unrelated = request_for(store, "unrelated")
+            unrelated.task = "PRIVATE_UNRELATED_GOAL"
+            let _ = admit(store, writer, unrelated)?
+            let stale = request_for(store, "stale")
+            stale.task = "CANCELLED_STALE_DRAFT"
+            stale.objective_id = stopped.objective_id.clone()
+            stale.expected_revision = 1
+            stale.disclosure = request.disclosure.clone()
+            assert (try admit(store, writer, stale)).is_err()
+            continue_owner(store, writer, stopped, "three", "Use clearer labels")?
+        }
+        let reopened = open(directory)?
+        let messages = read_owner_instructions(reopened, third)?
+        assert messages.len() == 3 && messages[1].text == "Export every matching row on every page"
+        let prompt = runtime.assemble_owner_prompt(third, messages)?
+        assert prompt.contains("Check the report") && prompt.contains("Export every matching row") && prompt.contains("Use clearer labels")
+        assert !prompt.contains("TOOL_SUGGESTION") && !prompt.contains("PRIVATE_UNRELATED") && !prompt.contains("CANCELLED_STALE")
+        let stopped = record(reopened, third, .Stop)?
+        assert (try read_owner_instructions(reopened, third)).is_err()
+        assert (try read_owner_instructions(reopened, stopped)).is_err()
+    }
+}
+
+test "fork instruction history includes its original goal without importing the parent transcript" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-fork-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-fork-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let request = request_for(store, "start")
+        request.disclosure = .Some(runtime.DisclosureRoute { connection: "work", provider: "anthropic" })
+        let first = admit(store, writer, request)?.state.clone()
+        let second = continue_owner(store, writer, first, "second", "PARENT_ONLY_DECISION")?
+        let fork = runtime.SessionRequest { kind: .Fork, scope: store.scope.scope.clone(), request_id: "fork", input_sha256: identity.sha256("fork"), objective_id: second.objective_id.clone(), expected_revision: second.revision }
+        let branch = admit(store, writer, fork)?.state.clone()
+        let next = request_for(store, "branch-turn")
+        next.task = "Explain the copied goal"
+        next.objective_id = branch.objective_id.clone()
+        next.expected_revision = branch.revision
+        assert (try admit(store, writer, next)).is_err()
+        next.disclosure = request.disclosure.clone()
+        let active = admit(store, writer, next)?.state.clone()
+        let messages = read_owner_instructions(store, active)?
+        assert messages.len() == 1 && messages[0].revision == 2
+        let prompt = runtime.assemble_owner_prompt(active, messages)?
+        assert prompt.contains("Check the report") && prompt.contains(next.task) && !prompt.contains("PARENT_ONLY_DECISION")
+    }
+}
+
+test "owner reconstruction refuses a missing event without returning a shortened history" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-gap-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-gap-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, request_for(store, "first"))?.state.clone()
+        let second = continue_owner(store, writer, first, "second", "Preserve the owner rule")?
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "DELETE FROM events WHERE objective=? AND sequence=1", [string(first.objective_id)])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try read_owner_instructions(store, second)).is_err()
+    }
+}
+
+
+test "owner history accounts encoded UTF-8 bytes and refuses oversized admission atomically" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-bytes-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-bytes-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let request = request_for(store, "unicode")
+        request.task = "Keep λ🙂 in the report"
+        let first = admit(store, writer, request)?.state.clone()
+        {
+            let db = open_store(store, false)?
+            defer bsqlite.Database.close(move db)
+            let history = read_owner_history(mut db, first)?
+            assert history.bytes == std.json.encode(runtime.session_entry(first, true)).len()
+        }
+        let large = ""
+        while large.len() < runtime.MAX_TASK_BYTES - 20 { large.push("x") }
+        assert (try continue_owner(store, writer, first, "oversized", large)).is_err()
+        let same = show(store, first.objective_id)?
+        assert same.sequence == first.sequence && same.revision == first.revision && same.request_id == first.request_id
+        assert by_request(store, "oversized", "")?.is_none()
+        let second = continue_owner(store, writer, first, "next", "Preserve the Unicode owner rule")?
+        assert read_owner_instructions(store, second)?.len() == 2
+    }
+}
+
+test "owner reconstruction accepts exactly 4096 events and rejects event 4097" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-event-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-event-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, request_for(store, "first"))?.state.clone()
+        let db = open_store(store, true)?
+        defer bsqlite.Database.close(move db)
+        let entry = runtime.session_entry(first, false)
+        entry.activity = "read"
+        entry.attempt_id = ""
+        entry.route = ""
+        entry.updated_ms = 0
+        for sequence in 2..4097 {
+            entry.sequence = sequence
+            write_row(mut db, "INSERT INTO events(objective,request,sequence,entry) VALUES(?,?,?,?)", [string(first.objective_id), string(first.request_id), .Int(sequence.to_i64()), string(std.json.encode(entry))])?
+        }
+        let current = first.clone()
+        current.sequence = 4096
+        let history = read_owner_history(mut db, current)?
+        assert history.instructions.len() == 1 && history.bytes <= MAX_OWNER_HISTORY_BYTES
+        entry.sequence = 4097
+        write_row(mut db, "INSERT INTO events(objective,request,sequence,entry) VALUES(?,?,?,?)", [string(first.objective_id), string(first.request_id), .Int(4097), string(std.json.encode(entry))])?
+        current.sequence = 4097
+        assert (try read_owner_history(mut db, current)).is_err()
+    }
+}
+
+test "owner reconstruction counts the exact encoded byte bound and its first excess" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-exact-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-exact-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, request_for(store, "first"))?.state.clone()
+        let db = open_store(store, true)?
+        defer bsqlite.Database.close(move db)
+        let before = read_owner_history(mut db, first)?.bytes
+        let entry = runtime.session_entry(first, false)
+        entry.activity = "read"
+        entry.sequence = 2
+        let fixed = std.json.encode(entry).len()
+        entry.summary = "x".repeat(MAX_OWNER_HISTORY_BYTES - before - fixed)
+        let exact = std.json.encode(entry)
+        assert exact.len() + before == MAX_OWNER_HISTORY_BYTES
+        write_row(mut db, "INSERT INTO events(objective,request,sequence,entry) VALUES(?,?,?,?)", [string(first.objective_id), string(first.request_id), .Int(2), string(exact)])?
+        let current = first.clone()
+        current.sequence = 2
+        assert read_owner_history(mut db, current)?.bytes == MAX_OWNER_HISTORY_BYTES
+        entry.summary.push("x")
+        write_row(mut db, "UPDATE events SET entry=? WHERE objective=? AND sequence=2", [string(std.json.encode(entry)), string(first.objective_id)])?
+        assert (try read_owner_history(mut db, current)).is_err()
+    }
+}
+
+test "an intervening apply revision cannot become an owner instruction or erase an earlier decision" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-apply-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-apply-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, request_for(store, "first"))?.state.clone()
+        let second = continue_owner(store, writer, first, "second", "Export all matching rows")?
+        let db = open_store(store, true)?
+        defer bsqlite.Database.close(move db)
+        let entry = runtime.session_entry(second, false)
+        entry.revision = 3
+        entry.sequence = second.sequence + 1
+        entry.activity = "approved"
+        write_row(mut db, "INSERT INTO events(objective,request,sequence,entry) VALUES(?,?,?,?)", [string(second.objective_id), string(second.request_id), .Int(entry.sequence.to_i64()), string(std.json.encode(entry))])?
+        let current = second.clone()
+        current.revision = 4
+        current.sequence = entry.sequence + 1
+        current.request_id = "followup"
+        current.instruction = "Use clearer labels"
+        write_row(mut db, "INSERT INTO requests(id,digest,objective) VALUES(?,?,?)", [string(current.request_id), string(identity.sha256("followup")), string(current.objective_id)])?
+        let followup = runtime.session_entry(current, true)
+        write_row(mut db, "INSERT INTO events(objective,request,sequence,entry) VALUES(?,?,?,?)", [string(current.objective_id), string(current.request_id), .Int(current.sequence.to_i64()), string(std.json.encode(followup))])?
+        let messages = read_owner_history(mut db, current)?.instructions
+        assert messages.len() == 3 && messages[1].revision == 2 && messages[2].revision == 4
+        let prompt = runtime.assemble_owner_prompt(current, messages)?
+        assert prompt.contains("Export all matching rows") && prompt.contains("Use clearer labels") && !prompt.contains("Revision 3:")
+    }
+}
+
+test "the sixty fifth owner admission refuses atomically after sixty four actual admissions" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-count-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-count-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let current = admit(store, writer, request_for(store, "first"))?.state.clone()
+        for revision in 2..65 { current = continue_owner(store, writer, current, "turn-$revision", "x")? }
+        assert current.revision == 64 && read_owner_instructions(store, current)?.len() == 64
+        assert (try continue_owner(store, writer, current, "excess", "x")).is_err()
+        let same = show(store, current.objective_id)?
+        assert same.sequence == current.sequence && same.revision == current.revision && same.request_id == current.request_id
+        assert by_request(store, "excess", "")?.is_none()
+    }
+}

@@ -1,0 +1,133 @@
+namespace sessionstore
+
+priv fn request_for(store: Store, key: str) -> runtime.SessionRequest {
+    runtime.SessionRequest {
+        kind: .Investigate, scope: store.scope.scope.clone(), request_id: key.clone(), task: "Check the report"
+        input_sha256: identity.sha256("input $key"), route: "work", project_sha256: identity.sha256("project")
+    }
+}
+
+priv fn validate_attempt(store: Store, writer: Writer) -> runtime.SessionState
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    let request = request_for(store, "assignment")
+    let admission = admit(store, writer, request)?
+    assert !admission.replay
+    let same = admit(store, writer, request)?
+    assert same.replay && same.state.objective_id == admission.state.objective_id
+    let conflict = request.clone()
+    conflict.input_sha256 = identity.sha256("different")
+    let rejected: Option<runtime.Admission> = try admit(store, writer, conflict)
+    assert rejected.is_none()
+    let denied: Option<runtime.SessionState> = try record(store, admission.state, .Reserve(12001))
+    assert denied.is_none()
+    let hold = record(store, admission.state, .Reserve(8000))?
+    assert hold.model_calls == 1 && hold.held_tokens == 8000 && !hold.usage_complete
+    let settled = record(store, hold, .Settle(inference.TokenUsage { input_tokens: 2000, output_tokens: 100 }))?
+    assert settled.usage_complete && settled.held_tokens == 0 && runtime.session_charge(settled)? == 2100
+    let again = record(store, settled, .Reserve(8000))?
+    let late: Option<runtime.SessionState> = try record(store, hold, .Settle(inference.TokenUsage { input_tokens: 5, output_tokens: 3 }))
+    assert late.is_none()
+    let stopped = record(store, again, .Stop)?
+    assert stopped.stopped && stopped.held_tokens == 8000 && !stopped.usage_complete
+    let uncertain = record(store, again, .Failure("request interrupted"))?
+    assert uncertain.status == "uncertain" && uncertain.held_tokens == 8000
+    let next = admit(store, writer, request_for(store, "other"))?
+    let insufficient: Option<runtime.SessionState> = try record(store, next.state, .Reserve(2000))
+    assert insufficient.is_none()
+    assert show(store, next.state.objective_id)?.held_tokens == 0
+    move uncertain
+}
+
+test "a durable admission holds uncertain usage across reopen and prevents overbooking" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "working")?
+        defer std.os.remove_all(project)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "records")?
+        defer std.os.remove_all(directory)?
+        let first = initialize(directory, project, 12000)?
+        assert !occupied(first)?
+        let uncertain = {
+            let writer = acquire(first)?
+            defer Writer.release(move writer)
+            assert occupied(first)?
+            validate_attempt(first, writer)?
+        }
+        let reopened = open(directory)?
+        assert first.scope == reopened.scope && !occupied(reopened)?
+        let repeat = by_request(reopened, "assignment", "")?
+        assert repeat.is_some()
+        let view = show(reopened, uncertain.objective_id)?
+        assert view.attempt_id == uncertain.attempt_id && view.held_tokens == 8000
+        assert sessions(reopened, 0)?.len() == 2
+        let writer = acquire(reopened)?
+        defer Writer.release(move writer)
+        let request = request_for(reopened, "continued")
+        request.objective_id = view.objective_id.clone()
+        request.expected_revision = view.revision
+        let refused: Option<runtime.Admission> = try admit(reopened, writer, request)
+        assert refused.is_none()
+        let known = record(reopened, view, .Settle(inference.TokenUsage { input_tokens: 40, output_tokens: 60 }))?
+        assert known.status == "stopped" && known.usage_complete && known.prompt_tokens == 2040
+        let accepted = admit(reopened, writer, request)?
+        assert accepted.state.revision == 2 && accepted.state.output_tokens == 160
+        let stale: Option<runtime.SessionState> = try record(reopened, known, .Stop)
+        assert stale.is_none()
+        assert by_request(reopened, "unknown", "")?.is_none()
+        let entries = history(reopened, view.objective_id, 0)?
+        assert entries.len() == accepted.state.sequence && entries[0].instruction == request.task
+        assert entries[1].pending == "model" && entries[1].held_tokens == 8000
+        assert history(reopened, view.objective_id, accepted.state.sequence - 1)?.len() == 1
+    }
+}
+
+test "a fork inherits the chosen goal and references without work or approval" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "tree")?
+        defer std.os.remove_all(project)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, project, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let original = admit(store, writer, request_for(store, "first"))?
+        let previous = record(store, original.state, .Stop)?
+        let fork = runtime.SessionRequest {
+            kind: .Fork, scope: store.scope.scope.clone(), request_id: "branch"
+            input_sha256: identity.sha256("branch"), objective_id: previous.objective_id.clone(), expected_revision: previous.revision
+        }
+        let branch = admit(store, writer, fork)?
+        assert branch.state.session_id != previous.session_id && branch.state.objective_id != previous.objective_id
+        assert branch.state.task == previous.task && branch.state.parent_id == previous.objective_id
+        assert branch.state.route.is_empty() && branch.state.approval_sha256.is_empty() && branch.state.status == "idle"
+        assert branch.state.model_calls == 0 && branch.state.pending.is_empty() && !branch.state.stopped
+        let again = admit(store, writer, fork)?
+        assert again.replay && again.state.objective_id == branch.state.objective_id
+        let failed: Option<Store> = try initialize(directory, project, 12000)
+        assert failed.is_none()
+        assert show(store, previous.objective_id)?.stopped
+    }
+}
+
+test "opening a previous review format refuses work without upgrading the directory" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "session-checkout")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "session-store")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 50000)?
+        assert open(directory)?.scope == store.scope
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "UPDATE configuration SET format = format - 1", [])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try open(directory)).is_err()
+        assert (try editor_create(store)).is_err()
+        let db = connect(store.database, false)?
+        defer bsqlite.Database.close(move db)
+        assert number(query(mut db, "SELECT format FROM configuration", [])?, 0)? == FORMAT - 1
+        assert number(query(mut db, "SELECT COUNT(*) FROM objectives", [])?, 0)? == 0
+    }
+}

@@ -1,0 +1,175 @@
+namespace mcptools
+
+priv struct Pump {
+    framer: mcp.LineFramer
+    buffered: Vec<u8>
+    consumed: u64
+    stderr_bytes: Vec<u8>
+    omitted_stderr_bytes: u64
+    tool_dispatched: bool
+    pending: Option<mcp.client.CallId>
+    partial_frame: bool
+    received_bytes: u64
+    received_limit_bytes: u64 = 0
+}
+
+priv fn new_pump() -> Pump fails { Failure } {
+    let framer = mcp.LineFramer.new(MAX_FRAME_BYTES) catch { _ => fail Failure { kind: .InvalidProtocol, execution: .NotStarted, message: "cannot prepare message framing" } }
+    Pump { framer, buffered: [], consumed: 0, stderr_bytes: [], omitted_stderr_bytes: 0, tool_dispatched: false, pending: .None, partial_frame: false, received_bytes: 0 }
+}
+
+priv fn budget(start_ns: u64, limit_ns: u64) needs { std.sys.Clock } fails { Failure } {
+    if std.tasks.scope_cancelled() { refuse(.Cancelled, "tool request cancelled")? }
+    if std.sys.Clock.now() - start_ns >= limit_ns { refuse(.Timeout, "tool request deadline exceeded")? }
+}
+
+priv fn drain_diagnostics(mut child: std.sys.IoChild, mut pump: Pump) {
+    for i in 0..16 {
+        let bytes = std.bytes.Bytes.new()
+        let count = child.read_stderr_within(mut bytes, 0) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .TimedOut, .. } => return,
+            std.sys.IoError { .. } => return
+        }
+        if count == 0 { return }
+        let available = MAX_DIAGNOSTIC_BYTES - pump.stderr_bytes.len()
+        let kept = std.num.min(available, bytes.len())
+        for byte in bytes.view_range(0, kept) { pump.stderr_bytes.push(byte) }
+        pump.omitted_stderr_bytes += bytes.len() - kept
+    }
+}
+
+priv fn pause() needs { std.tasks.Tasks } fails { Failure } {
+    std.tasks.sleep(std.time.Duration { ns: 1000000 }) catch { _ => fail Failure { kind: .Cancelled, execution: .NotStarted, message: "tool request cancelled" } }
+}
+
+priv fn flush(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut pump: Pump, start_ns: u64, limit_ns: u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { Failure }
+{
+    let outgoing = client.take_outbound()
+    let total = 0u64
+    if outgoing.len() > 64 { refuse(.InvalidProtocol, "outgoing tool message queue exceeded its limit")? }
+    for frame in outgoing {
+        total += frame.bytes.len() + 1
+        if total > 8388608 || frame.bytes.len() > MAX_FRAME_BYTES || std.bytes.find_byte(frame.bytes.view_of(), 0, frame.bytes.len(), 10) < frame.bytes.len() || std.bytes.find_byte(frame.bytes.view_of(), 0, frame.bytes.len(), 13) < frame.bytes.len() {
+            refuse(.InvalidProtocol, "outgoing tool frame exceeds its limits")?
+        }
+        let bytes = frame.bytes.clone()
+        bytes.push(10)
+        let sent = 0u64
+        while sent < bytes.len() {
+            budget(start_ns, limit_ns)?
+            drain_diagnostics(mut child, mut pump)
+            let end = std.num.min(bytes.len(), sent + 4096)
+            let step = child.write_some(bytes.slice(sent, end)) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                _ => fail Failure { kind: .Transport, execution: .NotStarted, message: "cannot send the tool request" }
+            }
+            if step > 0 && frame.context.method == .Some("tools/call") { pump.tool_dispatched = true }
+            sent += step
+            pump.partial_frame = sent > 0 && sent < bytes.len()
+            if step == 0 { pause()? }
+        }
+    }
+}
+
+priv fn receive(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut pump: Pump, wanted: mcp.client.CallId, start_ns: u64, limit_ns: u64)
+    -> mcp.client.Response needs { std.sys.Clock } fails { Failure }
+{
+    let events = 0u64
+    loop {
+        budget(start_ns, limit_ns)?
+        drain_diagnostics(mut child, mut pump)
+        if pump.consumed < pump.buffered.len() {
+            let line = std.bytes.Bytes.new()
+            match pump.framer.feed(pump.buffered.slice(pump.consumed, pump.buffered.len()), mut line) {
+                .TooLong { .. } => { refuse(.InvalidProtocol, "tool message exceeds its frame limit")? },
+                .NeedMore => { pump.buffered.clear(); pump.consumed = 0 },
+                .Line { consumed } => {
+                    pump.consumed += consumed
+                    let text = line.to_str() catch { _ => fail Failure { kind: .InvalidProtocol, execution: .NotStarted, message: "tool message is not UTF-8" } }
+                    let _ = checked_document(text, .InvalidProtocol, MAX_FRAME_BYTES)?
+                    let event = client.feed(line.view_range(0, line.len()))
+                    events += 1
+                    if events > 64 { refuse(.InvalidProtocol, "tool response message queue exceeded its limit")? }
+                    if event is .Some(value) {
+                        match value {
+                            .Response { call, response } => {
+                                if call != wanted { refuse(.InvalidProtocol, "tool response belongs to another request")? }
+                                return response.clone()
+                            },
+                            .Failed { error, .. } => {
+                                refuse(if error.kind is .Protocol { .. } { .RpcError } else { .InvalidProtocol }, if error.kind is .Protocol { .. } { "tool server returned a JSON-RPC error" } else { "tool response violates the selected protocol" })?
+                            },
+                            .InvalidMessage { .. } | .ProbeFallback { .. } | .Ready { .. } | .ListChanged { .. } => { refuse(.InvalidProtocol, "tool server changed the current protocol or catalog")? },
+                            .Progress { .. } | .Notification { .. } => {}
+                        }
+                    }
+                    continue
+                }
+            }
+            if pump.framer.is_discarding() { refuse(.InvalidProtocol, "tool message exceeds its frame limit")? }
+        }
+        let input = std.bytes.Bytes.new()
+        let count = child.read_stdout_within(mut input, READ_SLICE_NS) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .TimedOut, .. } => { continue },
+            _ => fail Failure { kind: .Transport, execution: .NotStarted, message: "cannot read the tool response" }
+        }
+        if count == 0 { refuse(.Transport, "tool server closed before returning the requested result")? }
+        pump.received_bytes += input.len()
+        if pump.received_limit_bytes > 0 && pump.received_bytes > pump.received_limit_bytes { refuse(.ResultLimit, "sequence messages exceed the remaining wire allowance")? }
+        if input.len() > MAX_FRAME_BYTES + 65536 { refuse(.InvalidProtocol, "tool read exceeds its byte limit")? }
+        pump.buffered = input.into_vec()
+        pump.consumed = 0
+    }
+}
+
+priv fn exchange(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut pump: Pump, wanted: mcp.client.CallId, start_ns: u64, limit_ns: u64)
+    -> mcp.client.Response needs { std.sys.Clock, std.tasks.Tasks } fails { Failure }
+{
+    pump.pending = .Some(wanted)
+    flush(mut child, mut client, mut pump, start_ns, limit_ns)?
+    let response = receive(mut child, mut client, mut pump, wanted, start_ns, limit_ns)?
+    pump.pending = .None
+    response
+}
+
+priv fn stop_child(mut child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock } {
+    child.close_stdin()
+    let started = std.sys.Clock.now()
+    while std.sys.Clock.now() - started < 50000000 {
+        let stdout = std.bytes.Bytes.new()
+        let stderr = std.bytes.Bytes.new()
+        let _ = child.read_stdout_within(mut stdout, 1000000) catch { std.sys.IoError { .. } => 0 }
+        let _ = child.read_stderr_within(mut stderr, 0) catch { std.sys.IoError { .. } => 0 }
+        let waited = try child.wait_within(1000000)
+        if waited is .Ok(.Some(_)) { return }
+    }
+}
+
+priv fn cancel_pending(mut child: std.sys.IoChild, mut client: mcp.client.Client, pump: Pump) needs { std.sys.Clock } {
+    if pump.partial_frame { return }
+    let .Some(id) = pump.pending else { return }
+    if !client.cancel(id, .Some("host request stopped")) { return }
+    let started = std.sys.Clock.now()
+    for frame in client.take_outbound() {
+        if frame.bytes.len() > 4096 { return }
+        let bytes = frame.bytes.clone()
+        bytes.push(10)
+        let sent = 0u64
+        while sent < bytes.len() {
+            if std.sys.Clock.now() - started >= 10000000 { return }
+            let step = child.write_some(bytes.slice(sent, bytes.len())) catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                std.sys.IoError { .. } => return
+            }
+            sent += step
+        }
+    }
+}
+
+priv fn diagnostics(pump: Pump) -> (str, u64) {
+    match try std.text.from_utf8(pump.stderr_bytes) {
+        .Ok(text) => (text, pump.omitted_stderr_bytes),
+        .Err(_) => ("Tool diagnostics were not valid UTF-8", pump.omitted_stderr_bytes + pump.stderr_bytes.len())
+    }
+}

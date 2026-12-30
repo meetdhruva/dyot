@@ -1,0 +1,51 @@
+namespace dyot
+
+priv fn make_guidance_state() -> runtime.SessionState {
+    runtime.SessionState {
+        session_id: "session", objective_id: "objective", attempt_id: "attempt", request_id: "request"
+        task: "Explain", instruction: "Explain", route: "private-provider", read_only: true
+        pending: "model", held_tokens: 8000, model_calls: 1, prompt_tokens: 2000, output_tokens: 100, usage_complete: false
+    }
+}
+
+test "uncertain model guidance names supported actions without changing the hold" {
+    let state = make_guidance_state()
+    state.status = "uncertain"
+    let before = std.json.encode(state)
+    let guidance = recommend(state, "baseline", false)
+    assert guidance.contains("show or resume") && guidance.contains("use fork deliberately")
+    assert guidance.contains("current revision and a new request ID")
+    assert guidance.contains("leaves the reservation on the original objective")
+    assert guidance.contains("shares the remaining scope allowance")
+    assert guidance.contains("This build cannot settle unknown provider usage")
+    assert guidance.contains("recover handles saves") && !guidance.contains(state.route)
+    assert std.json.encode(state) == before
+}
+
+test "an active model writer requires stopping and inspection before a fork" {
+    let guidance = recommend(make_guidance_state(), "baseline", true)
+    assert guidance.contains("Use stop") && guidance.contains("show or resume")
+    assert guidance.contains("Wait for the writer to exit") && guidance.contains("reservation stays held")
+}
+
+test "model delivery guidance never replaces save recovery" {
+    let state = make_guidance_state()
+    state.pending = "save"
+    let guidance = recommend(state, "candidate", false)
+    assert guidance.contains("interrupted save") && !guidance.contains("fork")
+    state.pending = ""
+    state.status = "saved_unverified"
+    assert recommend(state, "candidate", false).contains("retry verification without writing source")
+}
+
+test "usage labels keep reported counts and unknown reservation distinct" {
+    let state = make_guidance_state()
+    let summary = dyotcli.describe_usage(state)
+    assert summary.contains("2000 input / 100 output tokens") && summary.contains("8000 tokens remain reserved")
+    assert summary.contains("Actual usage is incomplete")
+    state.usage_complete = true
+    state.held_tokens = 0
+    let settled = dyotcli.describe_usage(state)
+    assert !settled.contains("reserved") && !settled.contains("incomplete")
+    assert settled.contains("2000 input / 100 output tokens")
+}

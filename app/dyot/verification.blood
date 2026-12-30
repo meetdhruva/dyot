@@ -77,7 +77,7 @@ priv fn explain_regression(assessment: domain.Regression, baseline: str, candida
         .InvalidTests => "Check that every regression test has a distinct, nonempty name.",
         .DifferentTests => "the two runs selected different tests. Check the suite and test names",
         .Failed { new_failures, still_failing } => {
-            let message = terminal.failed_tests(new_failures, still_failing)
+            let message = reviewterminal.failed_tests(new_failures, still_failing)
             if candidate is .Some(directory) {
                 message.push("\nCompare ${stage_path(baseline)} (original) and ${stage_path(directory)} (candidate).")
             }
@@ -93,6 +93,7 @@ priv fn explain_trial(version: runtime.TrialVersion, directory: str, error: bloo
         .InvalidReport => "Check that the source and suite compile with Blood ${identity.BLOOD_VERSION}.",
         .NoTests => "No tests ran. Check the suite path and add named tests.",
         .SpawnFailed => "Check the compiler path and execute permission.",
+        .Cancelled => "The trial was cancelled before a complete result was observed.",
         .TimedOut => "The test process exceeded the time limit.",
         .OutputLimit => "The test report exceeded ${bloodchecks.MAX_REPORT_BYTES / 1048576} MiB.",
         .IncompleteRun => "Run every selected test to completion without cache reuse.",
@@ -102,7 +103,7 @@ priv fn explain_trial(version: runtime.TrialVersion, directory: str, error: bloo
     "Cannot verify the $subject in ${stage_path(directory)}. $reason ($error)"
 }
 
-layer Regression(compiler: str, scratch: str, root: str, prepared: PreparedReview): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
+layer Regression(compiler: str, scratch: str, root: str, prepared: PreparedReview): runtime.Verifier needs { std.os.Libc, std.sys.Process, std.sys.Clock } {
     fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial fails { runtime.Rejected } {
         try {
             let source = match version {

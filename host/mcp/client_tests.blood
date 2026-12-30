@@ -1,0 +1,134 @@
+namespace mcptools
+
+priv const FIXTURE_SCHEMA: str = r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}"#
+priv const FIXTURE_DISCOVERY: str = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}"#
+priv const FIXTURE_SUCCESS: str = r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","content":[{"type":"text","text":"observed"}]}}"#
+
+priv fn fixture_page() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"resultType\":\"complete\",\"tools\":[{\"name\":\"observe\",\"inputSchema\":$FIXTURE_SCHEMA}]}}"
+}
+
+priv fn fixture_installation(page: str, result: str) -> Installation needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno } {
+    let executable = std.os.physical_path("/bin/sh")?
+    Installation {
+        publisher: "fixture"
+        executable: executable.clone()
+        executable_sha256: localfiles.compiler_sha256(executable)?
+        args: ["-c", "test \u{24}{HOME+x}x != xx || exit 9; IFS= read -r first || exit 0; printf '%s\\n' '$FIXTURE_DISCOVERY'; IFS= read -r second || exit 0; printf '%s\\n' '$page'; IFS= read -r third || exit 0; printf '%s\\n' '$result'"]
+        directory: "/"
+        generation: "fixture-1"
+    }
+}
+
+priv fn fixture_identity(installation: Installation) -> ToolIdentity {
+    ToolIdentity {
+        installation_sha256: installation.digest()
+        publisher: installation.publisher.clone()
+        executable_sha256: installation.executable_sha256.clone()
+        generation: installation.generation.clone()
+        name: "observe"
+        input_schema_sha256: identity.sha256(FIXTURE_SCHEMA)
+        output_schema_sha256: ""
+    }
+}
+
+priv fn fixture_invocation(installation: Installation) -> Invocation {
+    Invocation { request_id: "test-1", candidate_sha256: identity.sha256("candidate"), tool: fixture_identity(installation), arguments: "{\"value\":\"candidate\"}", deadline_ns: 1000000000 }
+}
+
+test "modern discovery and tool call run with an explicitly empty environment" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        let .Discovered { catalog } = inspect(installation) else { assert false; return }
+        assert catalog.tools.len() == 1 && catalog.tools[0].identity == fixture_identity(installation)
+        let .Observed { observation } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+        assert observation.request_id == "test-1" && observation.result == r#"{"resultType":"complete","content":[{"type":"text","text":"observed"}]}"#
+        assert observation.stderr.is_empty() && observation.omitted_stderr_bytes == 0
+    }
+}
+
+test "malformed or duplicate catalog entries discard the entire catalog" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for page in [
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"observe\",\"inputSchema\":$FIXTURE_SCHEMA},7]}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"observe\",\"inputSchema\":$FIXTURE_SCHEMA},{\"name\":\"observe\",\"inputSchema\":$FIXTURE_SCHEMA}]}}"
+        ] {
+            let installation = fixture_installation(page, FIXTURE_SUCCESS)?
+            let .Blocked { failure } = inspect(installation) else { assert false; return }
+            assert failure.kind == .InvalidCatalog && failure.execution == .NotStarted
+        }
+    }
+}
+
+test "executable generation and schema replacement cannot reuse a tool approval" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        let invocation = fixture_invocation(installation)
+        invocation.tool.generation = "fixture-2"
+        let .Blocked { failure } = invoke(installation, invocation) else { assert false; return }
+        assert failure.kind == .IdentityChanged && failure.execution == .NotStarted
+        invocation.tool = fixture_identity(installation)
+        invocation.tool.input_schema_sha256 = identity.sha256("changed schema")
+        let .Blocked { failure: changed } = invoke(installation, invocation) else { assert false; return }
+        assert changed.kind == .IdentityChanged && changed.execution == .NotStarted
+        installation.executable_sha256 = identity.sha256("changed executable")
+        let .Blocked { failure: build } = invoke(installation, invocation) else { assert false; return }
+        assert build.kind == .IdentityChanged && build.execution == .NotStarted
+    }
+}
+
+test "tool failure protocol error and incomplete output remain distinct" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let tool_error = r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"failed"}]}}"#
+        let protocol_error = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"invalid arguments"}}"#
+        let incomplete = r#"{"jsonrpc":"2.0","id":3,"result":{"resultType":"future","content":[]}}"#
+        let results = [tool_error, protocol_error, incomplete]
+        let kinds: Vec<FailureKind> = [.ToolError, .RpcError, .Incomplete]
+        for index in 0..results.len() {
+            let installation = fixture_installation(fixture_page(), results[index])?
+            let .Blocked { failure } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+            assert failure.kind == kinds[index] && failure.execution == .MayHaveRun
+        }
+    }
+}
+
+test "changing launch arguments invalidates the installation approval" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        let invocation = fixture_invocation(installation)
+        installation.args[1] = "true; ${installation.args[1]}"
+        let .Blocked { failure } = invoke(installation, invocation) else { assert false; return }
+        assert failure.kind == .IdentityChanged && failure.execution == .NotStarted
+    }
+}
+
+test "structured output must satisfy the independently advertised schema" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let page = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"observe\",\"inputSchema\":$FIXTURE_SCHEMA,\"outputSchema\":$FIXTURE_SCHEMA}]}}"
+        let reply = r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"value":4}}}"#
+        let installation = fixture_installation(page, reply)?
+        let invocation = fixture_invocation(installation)
+        invocation.tool.output_schema_sha256 = identity.sha256(FIXTURE_SCHEMA)
+        let .Blocked { failure } = invoke(installation, invocation) else { assert false; return }
+        assert failure.kind == .InvalidResult && failure.execution == .MayHaveRun
+    }
+}
+
+test "oversized tool output is refused after dispatch" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        installation.args[1] = "IFS= read -r first || exit 0; printf '%s\\n' '$FIXTURE_DISCOVERY'; IFS= read -r second || exit 0; printf '%s\\n' '${fixture_page()}'; IFS= read -r third || exit 0; printf '%s' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"'; printf '%70000s' x; printf '%s\\n' '\"}]}}'"
+        let .Blocked { failure } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+        assert failure.kind == .ResultLimit && failure.execution == .MayHaveRun
+    }
+}
+
+test "child diagnostics are bounded while the tool response still drains" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(fixture_page(), FIXTURE_SUCCESS)?
+        installation.args[1] = "printf '%70000s' x >&2; ${installation.args[1]}"
+        let .Observed { observation } = invoke(installation, fixture_invocation(installation)) else { assert false; return }
+        assert observation.stderr.len() == MAX_DIAGNOSTIC_BYTES
+        assert observation.omitted_stderr_bytes == 70000 - MAX_DIAGNOSTIC_BYTES
+    }
+}

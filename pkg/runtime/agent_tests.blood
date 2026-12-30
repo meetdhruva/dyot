@@ -276,7 +276,7 @@ layer AgentStaleSource: Source {
 test "agent refuses source changes after a prior admitted read" {
     let changes: Vec<domain.Change> = []
     provide { AgentStaleSource } {
-        assert (try agent_patch(agent_edit("rules.blood", "source", "other"), agent_project(), ["rules.blood"], mut changes)).is_err()
+        assert (try agent_patch(PatchOperation { path: "rules.blood", before: "source", after: "other" }, "Investigate", agent_project(), ["rules.blood"], mut changes)).is_err()
         assert changes.is_empty()
     }
 }
@@ -340,7 +340,7 @@ test "agent preserves original assertions for every supported regression path ca
     let project = inspection_fixture(["RULES_TESTS.blood", "package.blood"], [suite.clone(), "manifest"])
     let changes: Vec<domain.Change> = []
     provide { InspectionSource(project, [suite, "manifest"]) } {
-        assert (try agent_patch(agent_edit("RULES_TESTS.blood", "allowed(0)", "allowed(2)"), project, ["RULES_TESTS.blood"], mut changes)).is_err()
+        assert (try agent_patch(PatchOperation { path: "RULES_TESTS.blood", before: "allowed(0)", after: "allowed(2)" }, "Investigate", project, ["RULES_TESTS.blood"], mut changes)).is_err()
     }
 }
 
@@ -428,4 +428,92 @@ test "a redundant check of another suite cannot discard whole-project evidence" 
     assert result.status == "ready_for_review"
     assert result.tests == "rules_tests.blood"
     assert result.evidence == "PRIVATE_HOST_PROOF"
+}
+
+layer AgentCandidateProof: Checks {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult {
+        let generation = calls.fetch_add(1, .Relaxed) + 1
+        assert changes.len() == generation
+        CheckResult { verdict: "ready_for_review", summary: "Candidate generation $generation passed", evidence: "PRIVATE_HOST_PROOF_$generation" }
+    }
+}
+
+test "agent checks changed regression inputs instead of reusing an earlier candidate proof" {
+    provide { AgentFixtureSource, AgentScript([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        agent_edit("rules_tests.blood", "", "test \"boundary\" { assert !allowed(1) }"),
+        agent_check(), agent_action("finish")
+    ]), AgentProgress, AgentCandidateProof } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "ready_for_review"
+        assert result.evidence == "PRIVATE_HOST_PROOF_2"
+        assert result.changes.len() == 2
+        assert result.model_calls == 7
+    }
+}
+
+layer AgentLongContext: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let step = calls.fetch_add(1, .Relaxed)
+        assert request.contains("Boundary issue")
+        assert request.len() + agent_system_prompt().len() + ACTION_SCHEMA.len() <= MAX_AGENT_CONTEXT_BYTES
+        if step >= 7 { assert request.contains("older observation omitted to fit the request byte limit") }
+        let action = if step < 11 {
+            let next = agent_read("rules.blood")
+            next.start_line = step * 10 + 1
+            move next
+        } else if step == 11 { agent_read("rules.blood") } else { agent_action("finish") }
+        Completion { model: "offline", content: std.json.encode(action), prompt_tokens: 10, output_tokens: 4 }
+    }
+}
+
+test "agent compacts large observations and continues within its original cumulative allowance" {
+    let line = ""
+    for _ in 0..200 { line.push("a") }
+    let source = ""
+    for i in 0..300 { source.push("$line $i\n") }
+    let project = inspection_fixture(["package.blood", "rules.blood"], ["manifest", source.clone()])
+    provide { InspectionSource(project, ["manifest", source]), AgentLongContext, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", project)?
+        assert result.status == "explanation" && result.model_calls == 13
+        assert result.prompt_tokens == 130 && result.output_tokens == 52
+        assert result.context.requests == 13 && result.context.compacted_requests > 0
+        assert result.context.omitted_observations > 0
+        assert result.context.request_bytes <= MAX_AGENT_CONTEXT_BYTES * result.model_calls
+    }
+}
+
+
+layer AgentDuplicateRanges: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion fails { Rejected } {
+        let step = calls.fetch_add(1, .Relaxed)
+        if step == 2 {
+            let doc = std.json.Doc.parse(request) catch { std.json.Bad { .. } => fail Rejected { message: "invalid request JSON" } }
+            let .Some(omissions) = doc.root().get("omitted_observations") else { fail Rejected { message: "missing observation references" } }
+            assert omissions.len() == 1
+            let .Some(reference) = omissions.at(0) else { fail Rejected { message: "missing repeated range" } }
+            let .Some(query) = reference.get("inspection") else { fail Rejected { message: "missing inspection query" } }
+            assert field(query, "path")? == "rules.blood"
+            assert query_integer(query, "start_line")? == 1 && query_integer(query, "line_count")? == 100
+            assert field(doc.root(), "observations")?.contains("\"line_count\":1}")
+        }
+        let action = if step >= 2 { agent_action("finish") } else {
+            let read = agent_read("rules.blood")
+            if step == 0 { read.line_count = 1 }
+            move read
+        }
+        Completion { model: "offline", content: std.json.encode(action), prompt_tokens: 7, output_tokens: 3 }
+    }
+}
+
+test "agent retains both read ranges when distinct requests return identical source bytes" {
+    provide { AgentFixtureSource, AgentDuplicateRanges, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "explanation" && result.model_calls == 3
+        assert result.context.repeated_observations == 1 && result.context.omitted_observations == 0
+    }
 }

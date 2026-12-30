@@ -1,0 +1,118 @@
+namespace dyot
+
+@derive(std.Json)
+priv struct ToolRequest {
+    trusted_local: bool
+    installation: mcptools.Installation
+    invocation: Option<mcptools.Invocation> = .None
+    sequence: Option<mcptools.SequenceInvocation> = .None
+    snapshot: str = ""
+    expectation: Option<runtime.VerificationExpectation> = .None
+}
+
+@derive(std.Json)
+pub struct ToolVerification {
+    assessment: runtime.VerificationAssessment
+    observation: Option<mcptools.Observation>
+    failure: Option<mcptools.Failure>
+}
+
+pub fn verify_external_tool(installation: mcptools.Installation, invocation: mcptools.Invocation, snapshot: str, expectation: runtime.VerificationExpectation) -> ToolVerification
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { runtime.Rejected }
+{
+    if !expectation.valid() { fail runtime.Rejected { message: "independent row, candidate and missing input fields must be distinct and bounded" } }
+    let before = tool_snapshot(snapshot)?
+    if identity.sha256(before) != invocation.candidate_sha256 || expectation.candidate_sha256 != invocation.candidate_sha256 { fail runtime.Rejected { message: "snapshot, invocation and expectation must name the same candidate" } }
+    let outcome = mcptools.invoke(installation, invocation)
+    let after: Option<str> = try tool_snapshot(snapshot)
+    match move outcome {
+        .Observed { observation } => {
+            let assessment = runtime.assess_verifier(observation.result, expectation)
+            if after != .Some(before) { assessment.status = "incomplete"; assessment.reason = "snapshot changed during verification" }
+            ToolVerification { assessment, observation: .Some(move observation), failure: .None }
+        },
+        .Blocked { failure } => ToolVerification {
+            assessment: runtime.VerificationAssessment { status: if failure.kind == .ToolError { "failed" } else { "incomplete" }, reason: failure.message.clone(), candidate_sha256: expectation.candidate_sha256.clone(), observed_rows: [] }
+            observation: .None
+            failure: .Some(move failure)
+        }
+    }
+}
+
+priv const MAX_TOOL_REQUEST_BYTES: u64 = 131072
+
+priv fn parse_tool_request(text: str, operation: str) -> ToolRequest fails { runtime.Rejected } {
+    let doc = mcptools.read_settings(text, MAX_TOOL_REQUEST_BYTES) catch { _ => fail runtime.Rejected { message: "provide one bounded tool request with unique fields" } }
+    let request = std.json.decode<ToolRequest>(text) catch { _ => fail runtime.Rejected { message: "tool request has an invalid shape" } }
+    if !request.trusted_local { fail runtime.Rejected { message: "acknowledge trusted_local to launch the reviewed installation" } }
+    let root = doc.root()
+    let .Some(installation) = root.get("installation") else { fail runtime.Rejected { message: "provide the reviewed installation" } }
+    if installation.len() != 6 { fail runtime.Rejected { message: "unexpected installation fields" } }
+    if operation != "verify" && (root.get("expectation").is_some() || root.get("snapshot").is_some()) {
+        fail runtime.Rejected { message: "snapshot and expectation require tools verify" }
+    }
+    if operation == "inspect" {
+        if root.len() != 2 { fail runtime.Rejected { message: "tools inspect only accepts an installation" } }
+    } else if operation == "sequence" {
+        let .Some(sequence) = root.get("sequence") else { fail runtime.Rejected { message: "provide the selected sequence" } }
+        if root.len() != 3 || !sequence.is_object() { fail runtime.Rejected { message: "tools sequence requires one list of approved calls" } }
+        let fields = sequence.fields()
+        loop {
+            let .Some(field) = fields.next(sequence) else { break }
+            let key = field.key_str()
+            if !(key == "request_id" || key == "candidate_sha256" || key == "calls" || key == "deadline_ns" || key == "max_wire_bytes" || key == "max_response_bytes") {
+                fail runtime.Rejected { message: "unexpected sequence field" }
+            }
+        }
+        let .Some(calls) = sequence.get("calls") else { fail runtime.Rejected { message: "provide the approved calls" } }
+        for index in 0..calls.len() {
+            let .Some(call) = calls.at(index) else { fail runtime.Rejected { message: "invalid call" } }
+            let .Some(tool) = call.get("tool") else { fail runtime.Rejected { message: "missing sequence tool" } }
+            if call.len() != 2 || tool.len() != 7 { fail runtime.Rejected { message: "unexpected call fields" } }
+        }
+    } else {
+        let .Some(invocation) = root.get("invocation") else { fail runtime.Rejected { message: "provide the approved invocation" } }
+        let .Some(tool) = invocation.get("tool") else { fail runtime.Rejected { message: "missing tool identity" } }
+        let count = if invocation.get("deadline_ns").is_some() { 5u64 } else { 4u64 }
+        if tool.len() != 7 || invocation.len() != count { fail runtime.Rejected { message: "unexpected invocation fields" } }
+        if operation == "verify" {
+            let .Some(expectation) = root.get("expectation") else { fail runtime.Rejected { message: "provide the independent expectation" } }
+            if root.len() != 5 || expectation.len() != 5 || request.snapshot.is_empty() { fail runtime.Rejected { message: "tools verify requires a snapshot and exact expectation" } }
+        } else if root.len() != 3 { fail runtime.Rejected { message: "tools call requires one invocation" } }
+    }
+    move request
+}
+
+priv fn run_tools(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { runtime.Rejected, std.sys.IoError } {
+    if args.len() != 2 || args[0] != "tools" || !(args[1] == "inspect" || args[1] == "call" || args[1] == "verify" || args[1] == "sequence") { fail runtime.Rejected { message: "use tools inspect, call, sequence or verify with explicit JSON stdin" } }
+    let request = parse_tool_request(read_document("tool request", MAX_TOOL_REQUEST_BYTES)?, args[1])?
+    if args[1] == "sequence" {
+        let .Some(sequence) = request.sequence else { fail runtime.Rejected { message: "provide the approved sequence" } }
+        let result = mcptools.invoke_sequence(request.installation, sequence)
+        print_result(std.json.encode(result))?
+        if result.failure.is_none() && result.unattempted_steps == 0 { 0u8 } else { 1u8 }
+    } else if args[1] == "inspect" {
+        let outcome = mcptools.inspect(request.installation)
+        print_result(std.json.encode(outcome))?
+        if outcome is .Discovered { .. } { 0u8 } else { 1u8 }
+    } else {
+        let .Some(invocation) = request.invocation else { fail runtime.Rejected { message: "provide the approved invocation" } }
+        if args[1] == "call" {
+            let outcome = mcptools.invoke(request.installation, invocation)
+            print_result(std.json.encode(outcome))?
+            if outcome is .Observed { .. } { 0u8 } else { 1u8 }
+        } else {
+            let .Some(expectation) = request.expectation else { fail runtime.Rejected { message: "provide the independent expectation" } }
+            let verification = verify_external_tool(request.installation, invocation, request.snapshot, expectation)?
+            print_result(std.json.encode(verification))?
+            if verification.assessment.status == "passed" { 0u8 } else { 1u8 }
+        }
+    }
+}
+
+pub fn tools_command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    run_tools(args) catch {
+        runtime.Rejected { message } => { std.sys.Stdio.eprintln("dyot: $message"); 2 },
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("dyot: tool request I/O failed. Inspect the requested effect before retrying."); 2 }
+    }
+}

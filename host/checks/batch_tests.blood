@@ -1,0 +1,42 @@
+namespace bloodchecks
+
+priv fn batch_report() -> Report {
+    let output = report(["Complete", "Failed", "Complete"])
+    output.choices[1].path = "other_tests.blood"
+    output
+}
+
+test "a batched report preserves every suite and the same qualified outcomes" {
+    let results = parse_suites(std.json.encode(batch_report()), 1, ["rules_tests.blood", "other_tests.blood"])?
+    assert results.len() == 3 && results[0].name == "rules_tests.blood > case 0" && results[0].passed
+    assert results[1].name == "other_tests.blood > case 1" && !results[1].passed
+    assert results[2].name == "rules_tests.blood > case 2" && results[2].passed
+    assert parse_trial(std.json.encode(report(["Complete"])), 0, "rules_tests.blood")?[0].name == "case 0"
+}
+
+test "batched reports refuse missing duplicate foreign or unmeasured suites" {
+    let original = batch_report()
+    let suites: Vec<str> = ["rules_tests.blood", "other_tests.blood"]
+    assert (try parse_suites(std.json.encode(original), 1, ["rules_tests.blood"])).is_err()
+    assert (try parse_suites(std.json.encode(original), 1, ["rules_tests.blood", "other_tests.blood", "missing_tests.blood"])).is_err()
+    assert (try parse_suites(std.json.encode(original), 1, ["rules_tests.blood", "rules_tests.blood"])).is_err()
+    for variant in 0u64..6 {
+        let changed = original.clone()
+        match variant {
+            0 => changed.choices[0].cached = true,
+            1 => changed.choices[1].observation.ran = 0,
+            2 => changed.choices[0].path = "unrequested_tests.blood",
+            3 => changed.omitted = 1,
+            4 => changed.executed -= 1,
+            _ => changed.failed = 0
+        }
+        assert (try parse_suites(std.json.encode(changed), 1, suites)).is_err()
+    }
+}
+
+test "ambiguous outcomes remain available to the domain verdict" {
+    let ambiguous = batch_report()
+    ambiguous.choices[2].name = ambiguous.choices[0].name.clone()
+    let results = parse_suites(std.json.encode(ambiguous), 1, ["rules_tests.blood", "other_tests.blood"])?
+    assert results.len() == 3 && domain.assess_original(results) is .Err(.InvalidTests)
+}

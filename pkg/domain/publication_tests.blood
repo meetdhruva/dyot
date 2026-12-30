@@ -1,0 +1,260 @@
+namespace domain
+
+priv fn publication_binding() -> PublicationBinding {
+    PublicationBinding { candidate: "candidate", originals: "originals", target: "target", caller: "caller", revision: Revision { value: 0 } }
+}
+
+priv fn approve_publication(mut owner: Publication, binding: PublicationBinding, editor: bool) fails { Rejection } {
+    if editor {
+        assert owner.next() == .ReadBeforeDecision
+        let _ = owner.advance(binding, .BuffersMatched)?
+    }
+    assert owner.next() == .AskDecision
+    let _ = owner.advance(binding, .Decision(true))?
+    if editor {
+        assert owner.next() == .ReadBeforeDispatch
+        let _ = owner.advance(binding, .BuffersMatched)?
+    }
+    assert owner.next() == .Ready
+}
+
+test "terminal headless and editor decisions share one exact publication permit" {
+    for client in 0..3 {
+        let binding = publication_binding()
+        let editor = client == 2
+        let owner = Publication.new(binding, editor)?
+        defer owner.finish()
+        approve_publication(mut owner, binding, editor)?
+        let permit = owner.dispatch(binding)?
+        assert permit.binding() == binding
+        match owner.dispatch(binding) {
+            .Err(reason) => assert reason == .DecisionResolved,
+            .Ok(extra) => { extra.discard(); assert false }
+        }
+        let effect = permit.consume(binding)?
+        assert effect.binding() == binding
+        assert effect.finish() == .Uncertain
+    }
+}
+
+test "unapproved declined stopped and changed inputs never dispatch in any client" {
+    for editor in [false, true] {
+        for control in 0..8 {
+            let binding = publication_binding()
+            let owner = Publication.new(binding, editor)?
+            defer owner.finish()
+            let current = binding.clone()
+            if control == 1 {
+                if editor { let _ = owner.advance(binding, .BuffersMatched)? }
+                let _ = owner.advance(binding, .Decision(false))?
+                assert owner.advance(binding, .Decision(true)) == .Err(.DecisionResolved)
+            } else if control != 0 {
+                approve_publication(mut owner, binding, editor)?
+                if control == 2 { let _ = owner.advance(binding, .Stop)? }
+                if control == 3 { current.revision.value += 1 }
+                if control == 4 { current.originals = "changed" }
+                if control == 5 { current.candidate = "unreviewed" }
+                if control == 6 { current.caller = "other" }
+                if control == 7 { current.target = "other" }
+            }
+            match owner.dispatch(current) {
+                .Err(reason) => {
+                    if control == 0 { assert reason == .DecisionRequired }
+                    else if control == 1 { assert reason == .DecisionResolved }
+                    else if control == 2 { assert reason == .Stopped }
+                    else if control == 3 { assert reason == .StaleRevision }
+                    else { assert reason == .StaleBaseline }
+                },
+                .Ok(permit) => { permit.discard(); assert false }
+            }
+        }
+    }
+}
+
+test "editor cannot answer before the first read or skip the post permission read" {
+    let binding = publication_binding()
+    let owner = Publication.new(binding, true)?
+    defer owner.finish()
+    assert owner.advance(binding, .Decision(true)) == .Err(.DecisionResolved)
+    let _ = owner.advance(binding, .BuffersMatched)?
+    let _ = owner.advance(binding, .Decision(true))?
+    match owner.dispatch(binding) {
+        .Err(reason) => assert reason == .DecisionRequired,
+        .Ok(permit) => { permit.discard(); assert false }
+    }
+    let _ = owner.advance(binding, .Stop)?
+    assert owner.advance(binding, .BuffersMatched) == .Err(.Stopped)
+}
+
+test "correction revokes decisions and rejects stale approval before the corrected candidate" {
+    for editor in [false, true] {
+        let binding = publication_binding()
+        let owner = Publication.new(binding, editor)?
+        defer owner.finish()
+        approve_publication(mut owner, binding, editor)?
+        let replacement = binding.clone()
+        replacement.candidate = "corrected"
+        let current = owner.correct(binding.revision, replacement)?
+        assert current.revision.value == 1
+        assert owner.advance(binding, .Decision(true)) == .Err(.StaleRevision)
+        assert owner.correct(binding.revision, replacement) == .Err(.StaleRevision)
+        match owner.dispatch(current) {
+            .Err(reason) => assert reason == .DecisionRequired,
+            .Ok(permit) => { permit.discard(); assert false }
+        }
+        approve_publication(mut owner, current, editor)?
+        let permit = owner.dispatch(current)?
+        assert permit.binding().candidate == "corrected"
+        permit.discard()
+    }
+}
+
+test "post dispatch correction and stop preserve the earlier effect without another grant" {
+    let binding = publication_binding()
+    let owner = Publication.new(binding, false)?
+    defer owner.finish()
+    approve_publication(mut owner, binding, false)?
+    let permit = owner.dispatch(binding)?
+    let effect = permit.consume(binding)?
+    defer { let _ = effect.finish() }
+    let replacement = binding.clone()
+    replacement.candidate = "corrected"
+    let current = owner.correct(binding.revision, replacement)?
+    assert effect.binding().revision == binding.revision
+    assert effect.binding().candidate == "candidate"
+    match owner.dispatch(current) {
+        .Err(reason) => assert reason == .DecisionResolved,
+        .Ok(extra) => { extra.discard(); assert false }
+    }
+    let _ = owner.advance(current, .Stop)?
+    assert owner.correct(current.revision, replacement) == .Err(.Stopped)
+    assert effect.observe(.SavedUnverified) == .SavedUnverified
+    assert effect.observe(.Uncertain) == .SavedUnverified
+    assert effect.observe(.Verified) == .Verified
+    assert effect.observe(.SavedUnverified) == .Verified
+    assert effect.observe(.Uncertain) == .Verified
+    assert owner.next() == .Stopped
+}
+
+test "a consumed permit rejects every changed binding component" {
+    for control in 0..5 {
+        let binding = publication_binding()
+        let owner = Publication.new(binding, false)?
+        defer owner.finish()
+        approve_publication(mut owner, binding, false)?
+        let permit = owner.dispatch(binding)?
+        let changed = binding.clone()
+        if control == 0 { changed.candidate = "other" }
+        if control == 1 { changed.originals = "other" }
+        if control == 2 { changed.target = "other" }
+        if control == 3 { changed.caller = "other" }
+        if control == 4 { changed.revision.value += 1 }
+        match permit.consume(changed) {
+            .Err(reason) => assert reason == if control == 4 { .StaleRevision } else { .StaleBaseline },
+            .Ok(effect) => { let _ = effect.finish(); assert false }
+        }
+    }
+}
+
+test "invalid corrections leave the current decision intact and revision cannot wrap" {
+    let binding = publication_binding()
+    binding.revision.value = 18446744073709551615
+    let owner = Publication.new(binding, false)?
+    defer owner.finish()
+    approve_publication(mut owner, binding, false)?
+    let invalid = binding.clone()
+    invalid.target = ""
+    assert owner.correct(binding.revision, invalid) == .Err(.EmptyTarget)
+    assert owner.correct(binding.revision, binding) == .Err(.RevisionExhausted)
+    let permit = owner.dispatch(binding)?
+    permit.discard()
+}
+
+@derive(Copy)
+priv struct PublicationModel { step: PublicationStep, revision: u64 }
+
+priv fn model_publication_step(mut model: PublicationModel, editor: bool, command: u64) -> Option<Rejection> {
+    if command == 3 { model.step = .Stopped; return .None }
+    if model.step == .Stopped { return .Some(.Stopped) }
+    if command == 5 && model.revision != 0 { return .Some(.StaleRevision) }
+    if command == 4 {
+        model.revision += 1
+        if model.step != .Dispatched { model.step = if editor { .ReadBeforeDecision } else { .AskDecision } }
+        return .None
+    }
+    if command == 0 {
+        if model.step == .ReadBeforeDecision { model.step = .AskDecision; return .None }
+        if model.step == .ReadBeforeDispatch { model.step = .Ready; return .None }
+        return .Some(.DecisionRequired)
+    }
+    if model.step != .AskDecision { return .Some(.DecisionResolved) }
+    model.step = if command == 2 { .Declined } else if editor { .ReadBeforeDispatch } else { .Ready }
+    .None
+}
+
+test "bounded decision read correction and stop histories match an independent transition table" {
+    for editor in [false, true] {
+        for history in 0..1296 {
+            let binding = publication_binding()
+            let owner = Publication.new(binding, editor)?
+            defer owner.finish()
+            let model = PublicationModel { step: if editor { .ReadBeforeDecision } else { .AskDecision }, revision: 0 }
+            let remaining = history
+            for _ in 0..4 {
+                let command = remaining % 6
+                remaining /= 6
+                let expected = model_publication_step(mut model, editor, command)
+                let actual: Option<Rejection> = .None
+                if command == 4 {
+                    match owner.correct(binding.revision, binding) {
+                        .Ok(current) => binding = current.clone(),
+                        .Err(reason) => actual = .Some(reason)
+                    }
+                } else {
+                    let expected_binding = binding.clone()
+                    if command == 5 { expected_binding.revision.value = 0 }
+                    let input: PublicationInput = if command == 0 { .BuffersMatched }
+                        else if command == 3 { .Stop } else { .Decision(command != 2) }
+                    match owner.advance(expected_binding, input) {
+                        .Ok(_) => (), .Err(reason) => actual = .Some(reason)
+                    }
+                }
+                assert actual == expected
+                assert owner.next() == model.step
+                assert binding.revision.value == model.revision
+            }
+            match owner.dispatch(binding) {
+                .Ok(permit) => {
+                    assert model.step == .Ready
+                    let effect = permit.consume(binding)?
+                    assert effect.finish() == .Uncertain
+                },
+                .Err(reason) => {
+                    assert model.step != .Ready
+                    if model.step == .Stopped { assert reason == .Stopped }
+                    else if model.step == .Declined { assert reason == .DecisionResolved }
+                    else { assert reason == .DecisionRequired }
+                }
+            }
+        }
+    }
+}
+
+test "identical candidates retain independent linear effects and observations" {
+    let binding = publication_binding()
+    let first = Publication.new(binding, false)?
+    defer first.finish()
+    let second = Publication.new(binding, false)?
+    defer second.finish()
+    approve_publication(mut first, binding, false)?
+    approve_publication(mut second, binding, false)?
+    let first_permit = first.dispatch(binding)?
+    let first_effect = first_permit.consume(binding)?
+    defer { let _ = first_effect.finish() }
+    let second_permit = second.dispatch(binding)?
+    let effect = second_permit.consume(binding)?
+    assert effect.observe(.Verified) == .Verified
+    assert effect.finish() == .Verified
+    assert first_effect.observe(.Uncertain) == .Uncertain
+    assert first.next() == .Dispatched
+}

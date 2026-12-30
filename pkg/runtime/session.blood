@@ -1,0 +1,348 @@
+namespace runtime
+
+pub const MAX_SESSION_TOKENS: u64 = MAX_AGENT_TOKENS
+pub const MAX_REQUEST_ID_BYTES: u64 = 96
+pub const MAX_EXACT_INTEGER: u64 = 9007199254740991
+pub const MAX_SESSION_REVISION: u64 = MAX_EXACT_INTEGER
+
+@derive(std.Json, Eq)
+pub struct SessionScope {
+    scope: str
+    root: str
+    checkout: str
+    directory: str
+    token_limit: u64
+}
+
+@derive(Copy, Eq)
+pub enum RequestKind { Investigate, Apply, Fork }
+
+pub struct SessionRequest {
+    disclosure: Option<DisclosureRoute> = .None
+    verifier: VerifierBinding = VerifierBinding {}
+    kind: RequestKind
+    scope: str
+    request_id: str
+    objective_id: str = ""
+    expected_revision: u64 = 0
+    input_sha256: str
+    task: str = ""
+    route: str = ""
+    read_only: bool = false
+    approval: str = ""
+    project_sha256: str = ""
+}
+
+@derive(std.Json)
+pub struct SessionState {
+    disclosure: Option<DisclosureRoute> = .None
+    goal_disclosure: Option<DisclosureRoute> = .None
+    verifier: VerifierBinding = VerifierBinding {}
+    session_id: str
+    objective_id: str
+    parent_id: str = ""
+    parent_revision: u64 = 0
+    attempt_id: str
+    request_id: str
+    revision: u64 = 1
+    sequence: u64 = 1
+    updated_ms: u64 = 0
+    task: str
+    instruction: str
+    route: str
+    read_only: bool
+    status: str = "running"
+    activity: str = "admitted"
+    summary: str = ""
+    baseline_sha256: str = ""
+    candidate_sha256: str = ""
+    approval_sha256: str = ""
+    review_sha256: str = ""
+    save_sha256: str = ""
+    changed_files: Vec<str> = []
+    pending: str = ""
+    pending_sequence: u64 = 0
+    held_tokens: u64 = 0
+    model_calls: u64 = 0
+    prompt_tokens: u64 = 0
+    output_tokens: u64 = 0
+    usage_complete: bool = true
+    observed_usage: Option<inference.TokenUsage> = .None
+    stopped: bool = false
+}
+
+@derive(std.Json)
+pub struct SessionEntry {
+    disclosure: Option<DisclosureRoute> = .None
+    request_id: str
+    attempt_id: str
+    revision: u64
+    sequence: u64
+    updated_ms: u64
+    instruction: str
+    route: str
+    activity: str
+    status: str
+    summary: str
+    pending: str
+    prompt_tokens: u64
+    output_tokens: u64
+    held_tokens: u64
+    review_sha256: str
+    save_sha256: str
+    observed_usage: Option<inference.TokenUsage>
+}
+
+pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
+    SessionEntry {
+        disclosure: state.disclosure.clone()
+        request_id: state.request_id.clone(), attempt_id: state.attempt_id.clone()
+        revision: state.revision, sequence: state.sequence, updated_ms: state.updated_ms
+        instruction: if admission { state.instruction.clone() } else { "" }
+        route: state.route.clone(), activity: state.activity.clone(), status: state.status.clone()
+        summary: if state.status == "running" { "" } else { state.summary.clone() }
+        pending: state.pending.clone(), prompt_tokens: state.prompt_tokens, output_tokens: state.output_tokens
+        observed_usage: state.observed_usage
+        held_tokens: state.held_tokens, review_sha256: state.review_sha256.clone(), save_sha256: state.save_sha256.clone()
+    }
+}
+
+pub struct SessionIdentity { session_id: str, objective_id: str, attempt_id: str }
+
+pub struct Admission { state: SessionState, replay: bool }
+
+pub enum SessionEvent {
+    Activity(str)
+    Reserve(u64)
+    Settle(inference.TokenUsage)
+    Offer { review: ProjectOffer, digest: str }
+    RecoveryBaseline { approval: str, project: str }
+    Approve(str)
+    SaveStarted(str)
+    Saved { receipt: str, verified: bool }
+    Confirmed { saved: str, verified: str }
+    Decline(str)
+    Failure(str)
+    Stop
+}
+
+pub fn valid_request_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_REQUEST_ID_BYTES { return false }
+    for byte in std.bytes.of_str(key) {
+        if !std.text.is_ascii_alnum(byte) && byte != 46 && byte != 95 && byte != 45 { return false }
+    }
+    true
+}
+
+pub fn check_request(scope: SessionScope, input: SessionRequest) fails { Rejected } {
+    if input.scope != scope.scope || scope.scope.is_empty() { reject("the request belongs to another scope")? }
+    if input.disclosure is .Some(route) { if !route.valid() { reject("invalid owner disclosure route")? } }
+    if !input.verifier.valid() { reject("invalid verifier selection")? }
+    if !valid_request_key(input.request_id) || !identity.is_sha256(input.input_sha256) { reject("invalid request identity")? }
+    if input.objective_id.is_empty() != (input.expected_revision == 0) || input.expected_revision > MAX_SESSION_REVISION {
+        reject("an existing objective requires its current revision")?
+    }
+    if input.kind == .Investigate {
+        validate_text(input.task, MAX_TASK_BYTES)?
+        if input.task.trim().is_empty() || input.route.is_empty() || !identity.is_sha256(input.project_sha256) {
+            reject("an investigation requires a task, route and project identity")?
+        }
+    } else if input.objective_id.is_empty() { reject("choose an existing objective")? }
+}
+
+pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<SessionState>, fresh: SessionIdentity) -> SessionState fails { Rejected } {
+    check_request(scope, input)?
+    let start = SessionState {
+        disclosure: input.disclosure.clone(), goal_disclosure: input.disclosure.clone()
+        session_id: fresh.session_id.clone(), objective_id: fresh.objective_id.clone()
+        attempt_id: fresh.attempt_id.clone(), request_id: input.request_id.clone()
+        task: input.task.clone(), instruction: input.task.clone(), route: input.route.clone()
+        read_only: input.read_only, verifier: input.verifier.clone(), baseline_sha256: input.project_sha256.clone()
+    }
+    let .Some(previous) = prior else {
+        if !input.objective_id.is_empty() { reject("objective is unavailable")? }
+        return move start
+    }
+    if previous.objective_id != input.objective_id || previous.revision != input.expected_revision {
+        reject("the objective changed. Inspect its current revision")?
+    }
+    if input.kind == .Fork {
+        start.goal_disclosure = previous.goal_disclosure.clone()
+        start.verifier = previous.verifier.clone()
+        start.parent_id = previous.objective_id.clone()
+        start.parent_revision = previous.revision
+        start.task = previous.task.clone()
+        start.instruction = ""
+        start.activity = "forked"
+        start.status = "idle"
+        start.route = ""
+        start.read_only = previous.read_only
+        start.baseline_sha256 = ""
+        return move start
+    }
+    if input.kind == .Investigate && previous.goal_disclosure != input.disclosure {
+        reject("this objective belongs to another connection or provider. Start a new objective with the text you explicitly authorize for that route")?
+    }
+    if previous.verifier != input.verifier { reject("use this objective's original verifier selection or start a new task")? }
+    if !previous.pending.is_empty() { reject("an earlier action is unresolved. Inspect it before continuing")? }
+    if previous.status == "saved_unverified" { reject("verify the saved candidate before continuing this objective")? }
+    if previous.revision == MAX_SESSION_REVISION { reject("objective revision exhausted")? }
+    start.session_id = previous.session_id.clone()
+    start.objective_id = previous.objective_id.clone()
+    start.parent_id = previous.parent_id.clone()
+    start.parent_revision = previous.parent_revision
+    start.revision = previous.revision + 1
+    start.sequence = previous.sequence + 1
+    start.task = previous.task.clone()
+    start.goal_disclosure = previous.goal_disclosure.clone()
+    start.model_calls = previous.model_calls
+    start.prompt_tokens = previous.prompt_tokens
+    start.output_tokens = previous.output_tokens
+    start.usage_complete = previous.usage_complete
+    if input.kind == .Apply {
+        if previous.status != "ready_for_review" || previous.stopped || previous.read_only || previous.approval_sha256 != input.approval || !identity.is_sha256(input.approval) {
+            reject("the decision does not match a pending review")?
+        }
+        start.status = "approved"
+        start.activity = "approval"
+        start.route = previous.route.clone()
+        start.disclosure = previous.disclosure.clone()
+        start.baseline_sha256 = previous.baseline_sha256.clone()
+        start.candidate_sha256 = previous.candidate_sha256.clone()
+        start.approval_sha256 = previous.approval_sha256.clone()
+        start.review_sha256 = previous.review_sha256.clone()
+        start.changed_files = previous.changed_files.clone()
+        start.summary = previous.summary.clone()
+    }
+    start.read_only = previous.read_only || input.read_only
+    move start
+}
+
+pub fn session_charge(state: SessionState) -> u64 fails { Rejected } {
+    let charged = state.prompt_tokens.checked_add(state.output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "invalid session usage" } }
+    charged.checked_add(state.held_tokens) catch { std.Overflow { .. } => fail Rejected { message: "invalid session hold" } }
+}
+
+priv fn record_observation(mut state: SessionState, offer: ProjectOffer, digest: str) fails { Rejected } {
+    if !identity.is_sha256(digest) || digest != identity.sha256(std.json.encode(offer)) { reject("review identity mismatch")? }
+    state.summary = offer.summary.clone()
+    state.review_sha256 = digest.clone()
+    state.status = offer.status.clone()
+    state.activity = "completed"
+    if offer.review is .Some(plan) {
+        if state.verifier.selection_sha256.is_empty() != plan.required_verifier_sha256.is_empty() { reject("the offer does not match the objective's verifier requirement")? }
+        if state.read_only || offer.status != "ready_for_review" || !identity.is_sha256(offer.approval_sha256) || plan.digest() != offer.approval_sha256 || plan.project_sha256 != state.baseline_sha256 {
+            reject("the offer does not match the admitted project")?
+        }
+        state.candidate_sha256 = plan.evidence.candidate_sha256.clone()
+        state.approval_sha256 = offer.approval_sha256.clone()
+        for change in plan.changes { state.changed_files.push(change.path.clone()) }
+        state.activity = "awaiting_decision"
+    } else if !offer.approval_sha256.is_empty() || offer.status == "ready_for_review" {
+        reject("a reviewable offer needs a matching plan")?
+    }
+}
+
+pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionState fails { Rejected } {
+    if event is .RecoveryBaseline { approval, project } { return observe_session_baseline(previous, approval, project)? }
+    let state = previous.clone()
+    state.observed_usage = .None
+    state.sequence = previous.sequence.checked_add(1) catch { std.Overflow { .. } => fail Rejected { message: "session event index exhausted" } }
+    if event is .Stop {
+        state.stopped = true
+        if state.pending.is_empty() && (state.status == "running" || state.status == "approved" || state.status == "ready_for_review") {
+            state.status = "stopped"
+            state.activity = "stopped"
+        }
+        return move state
+    }
+    if event is .Failure(message) {
+        validate_text(message, MAX_SUMMARY_BYTES)?
+        if state.status != "running" && state.status != "approved" && state.pending.is_empty() { reject("the attempt is already closed")? }
+        state.summary = message.clone()
+        state.status = if state.pending.is_empty() { "blocked" } else { "uncertain" }
+        state.activity = if state.pending.is_empty() { "failed" } else { "reconcile" }
+        return move state
+    }
+    if event is .Settle(usage) {
+        let prompt_tokens = usage.input_tokens
+        let output_tokens = usage.output_tokens
+        let read = if usage.cached_input_tokens is .Some(tokens) { tokens } else { 0 }
+        let written = if usage.cache_creation_input_tokens is .Some(tokens) { tokens } else { 0 }
+        if read > prompt_tokens || written > prompt_tokens - read { reject("cache subtotals exceed input usage")? }
+        if usage.reasoning_tokens is .Some(tokens) && tokens > output_tokens { reject("reasoning exceeds output usage")? }
+        state.observed_usage = .Some(usage)
+        if state.pending != "model" { reject("there is no request awaiting usage")? }
+        state.prompt_tokens = state.prompt_tokens.checked_add(prompt_tokens) catch { std.Overflow { .. } => fail Rejected { message: "input token count overflow" } }
+        state.output_tokens = state.output_tokens.checked_add(output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "output token count overflow" } }
+        state.pending = ""
+        state.pending_sequence = 0
+        state.held_tokens = 0
+        state.usage_complete = true
+        state.activity = "received"
+        if state.stopped { state.status = "stopped" }
+        return move state
+    }
+    if event is .Saved { receipt, verified } {
+        if state.pending != "save" || !identity.is_sha256(receipt) { reject("there is no matching save awaiting an observation")? }
+        state.pending = ""
+        state.pending_sequence = 0
+        state.save_sha256 = receipt.clone()
+        state.status = if verified { "verified" } else { "saved_unverified" }
+        state.activity = "saved"
+        return move state
+    }
+    if event is .Confirmed { saved, verified } {
+        if state.status != "saved_unverified" || saved != state.save_sha256 || !identity.is_sha256(verified) {
+            reject("no matching saved receipt to confirm")?
+        }
+        state.save_sha256 = verified.clone()
+        state.status = "verified"
+        state.activity = "verified"
+        return move state
+    }
+    if !state.pending.is_empty() || state.stopped { reject("the attempt is stopped or has an unresolved action")? }
+    if event is .Decline(approval) {
+        if state.status != "ready_for_review" || state.approval_sha256 != approval { reject("this decision is stale")? }
+        state.status = "declined"
+        state.activity = "declined"
+        return move state
+    }
+    if event is .Approve(approval) {
+        if state.status != "ready_for_review" || state.approval_sha256 != approval || !identity.is_sha256(approval) || state.read_only {
+            reject("no current review for this decision")?
+        }
+        state.status = "approved"
+        state.activity = "approval"
+        return move state
+    }
+    if event is .SaveStarted(approval) {
+        if state.status != "approved" || state.approval_sha256 != approval || !identity.is_sha256(approval) || state.read_only { reject("no current approval for this save")? }
+        state.pending_sequence = state.sequence
+        state.pending = "save"
+        state.activity = "saving"
+        return move state
+    }
+    if state.status != "running" { reject("the current attempt cannot start work")? }
+    match event {
+        .Activity(label) => {
+            if state.read_only && (label == "patch" || label == "check") { reject("a read-only objective cannot edit or run checks")? }
+            state.activity = label.clone()
+        },
+        .Reserve(tokens) => {
+            let charged = session_charge(state)?
+            if tokens == 0 || tokens > MAX_SESSION_TOKENS || charged > MAX_SESSION_TOKENS - tokens {
+                reject("the objective has insufficient remaining tokens")?
+            }
+            state.held_tokens = tokens
+            state.usage_complete = false
+            state.pending_sequence = state.sequence
+            state.pending = "model"
+            state.activity = "requesting"
+            state.model_calls += 1
+        },
+        .Offer { review, digest } => record_observation(mut state, review, digest)?,
+        _ => reject("unexpected session transition")?
+    }
+    move state
+}

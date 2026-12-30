@@ -1,0 +1,85 @@
+namespace sessionstore
+
+priv fn editor_request(store: Store, session: EditorSession, key: str) -> runtime.SessionRequest {
+    runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: key.clone(), objective_id: session.objective_id.clone(), expected_revision: session.revision, task: "Inspect this project", route: "test/selected", input_sha256: identity.sha256(key), project_sha256: identity.sha256("project"), read_only: true }
+}
+
+test "editor admission persists exact visible input with the shared objective transaction" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-project")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 50000)?
+        let session = editor_create(store)?
+        assert session.objective_id.is_empty() && editor_restore(store, session.session_id)?.updates.is_empty()
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let request = editor_request(store, session, "first")
+        let update = "{\"sessionUpdate\":\"user_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Inspect this project\"}}"
+        let broken: Option<EditorAdmission> = try editor_admit(store, writer, session, request, [update.clone(), "invalid json"], "null")
+        assert broken.is_none() && by_request(store, "first", "")?.is_none()
+        assert editor_restore(store, session.session_id)?.updates.is_empty()
+        let admitted = editor_admit(store, writer, session, request, [update.clone()], "null")?
+        assert admitted.admission.state.session_id == session.session_id && admitted.session.count == 1
+        let listed = editor_page(store, "")?
+        assert listed.sessions.len() == 1 && listed.sessions[0].session_id == session.session_id && listed.next_cursor.is_empty()
+        let fresh = editor_restore(store, session.session_id)?
+        assert fresh.session.complete && fresh.updates == [update.clone()]
+        assert by_request(store, "first", request.input_sha256)?.is_some()
+        let again = editor_admit(store, writer, admitted.session, request, [update.clone()], "null")?
+        assert again.admission.replay && editor_restore(store, session.session_id)?.updates.len() == 1
+    }
+}
+
+test "editor replay detects a missing item and never accepts a partial transcript" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-project")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 50000)?
+        let session = editor_create(store)?
+        editor_record(store, session, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Retained\"}}")?
+        let reopened = open(directory)?
+        assert editor_restore(reopened, session.session_id)?.updates.len() == 1
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "DELETE FROM editor_updates WHERE session=? AND sequence=1", [string(session.session_id)])?
+            exec(mut db, "COMMIT")?
+        }
+        let damaged: Option<EditorRecord> = try editor_restore(reopened, session.session_id)
+        assert damaged.is_none()
+    }
+}
+
+test "editor catalog uses scoped stable cursors and adopts CLI work without inventing a transcript" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-project")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 50000)?
+        let request = runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "cli", task: "CLI task", route: "selected", input_sha256: identity.sha256("cli"), project_sha256: identity.sha256("project") }
+        let initial = {
+            let writer = acquire(store)?
+            defer Writer.release(move writer)
+            admit(store, writer, request)?
+        }
+        let native = editor_restore(store, initial.state.session_id)?
+        assert !native.session.complete && native.updates.is_empty()
+        for i in 0u64..51 { let _ = editor_create(store)? }
+        let first = editor_page(store, "")?
+        assert first.sessions.len() == 50 && !first.next_cursor.is_empty()
+        let last = editor_page(store, first.next_cursor)?
+        assert last.sessions.len() == 2 && last.next_cursor.is_empty()
+        for a in first.sessions { for b in last.sessions { assert a.session_id != b.session_id } }
+        let other = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-other")?
+        defer std.os.remove_all(other)?
+        let second = initialize(other, root, 50000)?
+        assert (try editor_page(second, first.next_cursor)).is_err()
+        let bad: Option<EditorPage> = try editor_page(store, "invalid")
+        assert bad.is_none()
+    }
+}

@@ -44,7 +44,9 @@ pub fn Adapter.configured(menu: Option<ModelMenu>) -> Option<Adapter> {
     if menu is .Some(options) {
         if !options.valid() { return .None }
     }
-    .Some(Adapter { menu: menu.clone() })
+    let adapter = Adapter { menu: menu.clone() }
+    adapter.launch_choice = adapter.model_choice()
+    .Some(move adapter)
 }
 
 pub fn Adapter.model_choice(adapter: Adapter) -> Option<ModelChoice> {

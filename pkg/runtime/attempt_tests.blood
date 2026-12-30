@@ -14,35 +14,31 @@ layer ForbiddenAttemptOutput: Output {
     fn create(file: str, source: str) -> str { assert false; "" }
 }
 
-priv fn prepared_attempt() -> domain.Attempt fails { domain.Rejection } {
-    let attempt = domain.Attempt.new("fixed.blood", "before", "after")?
-    let revision = attempt.state().revision
-    let .Ok(_) = attempt.decide(revision, true) else { let _ = attempt.finish(); fail domain.Rejection.DecisionRequired }
-    move attempt
-}
-
-test "runtime readback and lost responses preserve the consumed owner's actual obligation" {
+test "runtime readback and lost responses retain the publication obligation" {
     for mode in 0..3 {
-        let attempt = prepared_attempt()?
-        let revision = attempt.state().revision
+        let binding = publication_binding(PublicationInputs { candidate: "after", originals: "before", target: "fixed.blood", caller: "file" })
+        let owner = domain.Publication.new(binding, false)?
+        defer owner.finish()
+        let _ = owner.advance(binding, .Decision(true))?
+        let permit = owner.dispatch(binding)?
         provide { AttemptOutput(mode) } {
-            let state = create_verified(move attempt, "before")?
-            let expected: domain.Disposition = if mode == 0 { .Confirmed } else { .Unresolved }
-            assert state.disposition == .Some(expected)
-            assert state.effect_revision == .Some(revision)
+            let outcome = create_publication(move permit, binding, "fixed.blood", "after")?
+            assert outcome == if mode == 0 { .Verified } else { .Uncertain }
         }
     }
 }
 
-test "runtime dispatch rejects stop correction and changed baseline before output" {
-    for control in 0..3 {
-        let attempt = prepared_attempt()?
-        let revision = attempt.state().revision
-        if control == 0 { attempt.stop() }
-        if control == 1 { assert attempt.correct(revision, "fixed.blood", "before", "corrected") == .Ok(()) }
-        let baseline = if control == 2 { "changed" } else { "before" }
+test "runtime permits cannot authorize a different output or replacement" {
+    for control in 0..2 {
+        let binding = publication_binding(PublicationInputs { candidate: "after", originals: "before", target: "fixed.blood", caller: "file" })
+        let owner = domain.Publication.new(binding, false)?
+        defer owner.finish()
+        let _ = owner.advance(binding, .Decision(true))?
+        let permit = owner.dispatch(binding)?
         provide { ForbiddenAttemptOutput } {
-            assert (try create_verified(move attempt, baseline)).is_err()
+            let target = if control == 0 { "other.blood" } else { "fixed.blood" }
+            let replacement = if control == 1 { "unapproved" } else { "after" }
+            assert (try create_publication(move permit, binding, target, replacement)).is_err()
         }
     }
 }

@@ -1,0 +1,12 @@
+Package {
+    name: "mcptools"
+    caps: [.Fs, .Process, .Clock, .Scheduler]
+    test_caps: [.Process, .Clock, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "identity", caps: [] }
+        Dep { name: "localfiles", caps: [.Fs], allow_ffi: true }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "mcp.client", source: .Blood, caps: [] }
+    ]
+}

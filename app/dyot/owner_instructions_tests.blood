@@ -1,0 +1,70 @@
+namespace dyot
+
+layer OwnerRuleProbe(required: Vec<str>, excluded: Vec<str>): SessionInference {
+    fn validate(instruction: str) {
+        for text in required { assert instruction.contains(text) }
+        for text in excluded { assert !instruction.contains(text) }
+    }
+    fn exchange(request: str) -> SessionReply {
+        for text in required { assert request.contains(text) }
+        for text in excluded { assert !request.contains(text) }
+        let action = runtime.AgentAction { op: "finish", path: "", text: "", before: "", after: "", tests: "", summary: "The owner instructions were retained.", start_line: 0, line_count: 0 }
+        SessionReply { usage: inference.TokenUsage { input_tokens: 11, output_tokens: 5 }, completion: .Ok(runtime.Completion { content: std.json.encode(action), model: "offline", prompt_tokens: 11, output_tokens: 5 }) }
+    }
+}
+
+layer OwnerInputRefusal: SessionInference {
+    fn validate(instruction: str) fails { runtime.Rejected } { fail runtime.Rejected { message: "private input refused before reservation" } }
+    fn exchange(request: str) -> SessionReply { assert false; refused_reply(inference.TokenUsage { input_tokens: 0, output_tokens: 0 }, "unexpected request") }
+}
+
+test "retained owner decisions enter third turn inference after reopening on a new model" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, QuietProgress } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-work")?
+        defer std.os.remove_all(root)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-records")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(root)?
+        let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
+        let paths = fixture_editor_paths(root, scratch)?
+        let request = runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "one", input_sha256: identity.sha256("one"), route: "same/model-one [off]", disclosure: .Some(runtime.DisclosureRoute { connection: "work", provider: "anthropic" }), task: "Explain the report" }
+        let first = provide { OwnerRuleProbe(["Explain the report"], ["QUEUE_UNSENT_DRAFT"]) } { investigate_session(store, paths, request, 1024)? }
+        request.objective_id = first.state.objective_id.clone()
+        request.expected_revision = first.state.revision
+        request.request_id = "two"
+        request.input_sha256 = identity.sha256("two")
+        request.task = "Export every matching row on every page"
+        let second = provide { OwnerRuleProbe(["Explain the report", "Export every matching row on every page"], []) } { investigate_session(store, paths, request, 1024)? }
+        let reopened = sessionstore.open(records)?
+        request.expected_revision = second.state.revision
+        request.request_id = "three"
+        request.input_sha256 = identity.sha256("three")
+        request.route = "same/other-model [high]"
+        request.task = "Use clearer labels"
+        let third = provide { OwnerRuleProbe(["Explain the report", "Export every matching row on every page", "Use clearer labels"], ["QUEUE_UNSENT_DRAFT"]) } { investigate_session(reopened, paths, request, 1024)? }
+        assert third.state.status == "explanation" && third.state.revision == 3 && third.state.model_calls == 3
+        request.expected_revision = third.state.revision
+        request.request_id = "different-account"
+        request.input_sha256 = identity.sha256("different-account")
+        request.disclosure = .Some(runtime.DisclosureRoute { connection: "personal", provider: "anthropic" })
+        assert (try { provide { OwnerInputRefusal } { investigate_session(reopened, paths, request, 1024)? } }).is_err()
+        assert sessionstore.show(reopened, third.state.objective_id)?.revision == 3
+        request.disclosure = third.state.disclosure.clone()
+        request.request_id = "private-input"
+        request.input_sha256 = identity.sha256("private-input")
+        let refused = provide { OwnerInputRefusal } { investigate_session(reopened, paths, request, 1024)? }
+        assert refused.state.status == "blocked" && refused.state.held_tokens == 0 && refused.state.model_calls == 3
+    }
+}
+
+test "hosted selection attribution separates account provider and model from its display label" {
+    let first = hosted.resolve(hosted.Preferences { provider: "anthropic", connection: "work", model: "claude-haiku-5-5", thinking: "off" })?
+    let model = hosted.resolve(hosted.Preferences { provider: "anthropic", connection: "work", model: "claude-sonnet-5-6", thinking: "medium" })?
+    let other = hosted.resolve(hosted.Preferences { provider: "anthropic", connection: "personal", model: "claude-haiku-5-5", thinking: "off" })?
+    assert identify_disclosure_route(first) == identify_disclosure_route(model)
+    assert identify_disclosure_route(first) != identify_disclosure_route(other)
+    let .Some(route) = identify_disclosure_route(first) else { assert false; return }
+    assert route.connection == "work" && route.provider == "anthropic" && route.valid()
+}

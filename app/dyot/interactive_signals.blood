@@ -1,0 +1,84 @@
+namespace dyot
+
+priv const TERMINAL_SIGNAL_WAIT_NS: u64 = 50000000
+priv const TERMINAL_SIGNAL_EXIT_BASE: u8 = 128
+
+priv fn terminal_watches_signal(handler: u64, blocked: u64, signal: std.sys.Signal) -> bool {
+    let bit = 1u64 << (signal.number() - 1).to_u64()
+    handler == std.os.SIG_DFL && (blocked & bit) == 0
+}
+
+priv fn open_terminal_watcher() -> Option<std.sys.SignalWatcher>
+needs { std.sys.ProcSys, std.sys.Signals } fails { runtime.Rejected } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let empty = std.sys.SigSet { words: [0u64; 16] }
+    let mask = std.sys.SigSet { words: [0u64; 16] }
+    if std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut empty, mut mask) != 0 {
+        fail runtime.Rejected { message: "cannot inspect terminal signal mask" }
+    }
+    let selected: Vec<std.sys.Signal> = []
+    for signal in [std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup] {
+        let action = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+        let _ = std.sys.ProcSys.darwin_sigaction(signal.number(), .None, mut action) catch {
+            std.os.Errno { .. } => fail runtime.Rejected { message: "cannot inspect terminal signal ownership" }
+        }
+        if terminal_watches_signal(action.handler, mask.words[0], signal) { selected.push(signal) }
+    }
+    if selected.is_empty() { return .None }
+    .Some(std.sys.Signals.open(selected) catch {
+        std.sys.IoError { .. } => fail runtime.Rejected { message: "cannot watch terminal stop signals" }
+    })
+}
+
+priv fn notify_terminal_exit(output: std.sync.Channel<interactive.Message>, waker: terminal.Waker, exit_code: u8)
+needs { terminal.TermWakeSys } {
+    let _ = waker.wake()
+    let _ = output.send(.Shutdown(exit_code))
+    let _ = waker.wake()
+}
+
+priv fn monitor_terminal_signals(move watcher: std.sys.SignalWatcher, finished: std.sync.WaitFlag, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) -> u8
+needs { std.sys.Signals, terminal.TermWakeSys } {
+    let exit_code = 0u8
+    while !finished.is_set() {
+        let signal = std.sys.Signals.wait(watcher, .Some(TERMINAL_SIGNAL_WAIT_NS)) catch {
+            std.sys.IoError { .. } => {
+                exit_code = 4
+                notify_terminal_exit(output, waker, exit_code)
+                let _ = finished.wait_cancel(.None)
+                break
+            }
+        }
+        if signal is .Some(stop) {
+            exit_code = TERMINAL_SIGNAL_EXIT_BASE + stop.number().to_u8()
+            notify_terminal_exit(output, waker, exit_code)
+            let _ = finished.wait_cancel(.None)
+            break
+        }
+        if finished.is_set() { break }
+    }
+    std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => return 4 }
+    exit_code
+}
+
+priv fn select_terminal_exit_code(render_code: i32, signal_code: u8) -> i32 {
+    if signal_code == 0 { return render_code }
+    if signal_code == 4 || render_code == 0 || (render_code >= 128 && render_code <= 255) { return signal_code.to_i32() }
+    render_code
+}
+
+priv fn receive_terminal_signals(ownership: std.sync.Channel<std.sys.SignalWatcher>, finished: std.sync.WaitFlag, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) -> u8
+needs { std.sys.Signals, terminal.TermWakeSys } {
+    let watcher = ownership.recv() catch { std.sync.ChannelClosed {} => return 4 }
+    monitor_terminal_signals(move watcher, finished, output, waker)
+}
+
+priv fn close_terminal_watcher(move watcher: Option<std.sys.SignalWatcher>)
+needs { std.sys.Signals } fails { runtime.Rejected } {
+    match move watcher {
+        .Some(owned) => std.sys.Signals.close(move owned) catch {
+            std.sys.IoError { .. } => fail runtime.Rejected { message: "cannot restore terminal signal ownership" }
+        },
+        .None => ()
+    }
+}

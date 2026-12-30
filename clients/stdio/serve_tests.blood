@@ -78,7 +78,7 @@ test "invalid UTF-8 record clears frame" {
 }
 
 test "stdio serves a prompt and frames every output" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Echo } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Echo, DirectDelivery } {
         std.sys.Stdio.Capture.feed_text(seed())
         std.sys.Stdio.Capture.feed_text(prompt_record())
         serve_cancellable("/tmp/project")?
@@ -96,7 +96,7 @@ test "stdio serves a prompt and frames every output" {
 }
 
 test "stdio refuses a different root" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Echo } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Echo, DirectDelivery } {
         std.sys.Stdio.Capture.feed_text(seed())
         serve_cancellable("/tmp/other")?
         let output = std.sys.Stdio.Capture.stdout_text()?
@@ -106,7 +106,7 @@ test "stdio refuses a different root" {
 }
 
 test "stdio reports callback failure without success" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Broken } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Broken, DirectDelivery } {
         std.sys.Stdio.Capture.feed_text(seed())
         std.sys.Stdio.Capture.feed_text(prompt_record())
         serve_cancellable("/tmp/project")?
@@ -118,7 +118,7 @@ test "stdio reports callback failure without success" {
 }
 
 test "malformed and incomplete records report errors" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Echo } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, Echo, DirectDelivery } {
         std.sys.Stdio.Capture.feed_text("{bad}\n{}")
         serve_cancellable("/tmp/project")?
         let output = std.sys.Stdio.Capture.stdout_text()?
@@ -139,7 +139,7 @@ layer ChoiceEcho: Prompt {
 }
 
 test "configured stdio dispatches the current exact model and effort" {
-    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, ChoiceEcho } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, ChoiceEcho, DirectDelivery } {
         std.sys.Stdio.Capture.feed_text(seed())
         std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"session-1","configId":"model","value":"b@exact"}}"#)
         std.sys.Stdio.Capture.feed_text("\n")

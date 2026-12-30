@@ -1,0 +1,110 @@
+namespace mcptools
+
+priv fn stalled_child() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sleep")
+    cmd.args = ["30"]
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 0
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+test "silent stderr cannot block the tool response deadline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let child = stalled_child()?
+    defer std.sys.IoChild.abort(move child)
+    let client = client()?
+    let pump = new_pump()?
+    let id = client.discover()?
+    let started = std.sys.Clock.now()
+    let .Err(reason) = try exchange(mut child, mut client, mut pump, id, started, 50000000) else { assert false; return }
+    assert reason.kind == .Timeout
+    assert !pump.tool_dispatched
+    assert std.sys.Clock.now() - started < 1000000000
+    }
+}
+
+test "a child that stops reading cannot block a partially written tool call" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+    let child = stalled_child()?
+    defer std.sys.IoChild.abort(move child)
+    let client = client()?
+    let pump = new_pump()?
+    let text = std.bytes.Bytes.new()
+    text.push_str("{\"value\":\"")
+    for _ in 0..262144 { text.push_byte(120) }
+    text.push_str("\"}")
+    let args = mcp.JsonObject.parse(text.into_str_lossy())?
+    let id = client.call_tool("stalled", .Some(args))?
+    let started = std.sys.Clock.now()
+    let .Err(reason) = try exchange(mut child, mut client, mut pump, id, started, 50000000) else { assert false; return }
+    assert reason.kind == .Timeout
+    assert pump.tool_dispatched && pump.partial_frame
+    assert std.sys.Clock.now() - started < 1000000000
+    }
+}
+
+test "cancelling a tool read stops and reaps the owned process" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pids = std.sync.Channel.new<u32>(1)
+        defer std.sync.Channel.release(move pids)
+        let pid = 0u32
+        let started = std.sys.Clock.now()
+        scope(max_concurrency = 1) {
+            let task = fork {
+                let child = stalled_child() catch { std.sys.IoError { .. } => fail Failure { kind: .SpawnFailed, execution: .NotStarted, message: "test child could not start" } }
+                defer std.sys.IoChild.abort(move child)
+                assert pids.send(child.pid()).is_ok()
+                let client = client()?
+                let pump = new_pump()?
+                let id = client.discover() catch { _ => fail request_failed() }
+                let _ = exchange(mut child, mut client, mut pump, id, std.sys.Clock.now(), MAX_DEADLINE_NS)?
+            }
+            let .Ok(child_pid) = pids.recv_timeout(1000000000) else { std.tasks.Task.cancel(move task); assert false; return }
+            pid = child_pid
+            std.tasks.Task.cancel(move task)
+        }
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+        assert std.sys.Clock.now() - started < 1000000000
+    }
+}
+
+test "modern client metadata never falls back to an initialize request" {
+    let client = client()?
+    let _ = client.discover()?
+    let frames = client.take_outbound()
+    assert frames.len() == 1
+    let request = std.text.from_utf8(frames[0].bytes.clone())?
+    assert request.contains("server/discover") && request.contains(PROTOCOL_VERSION)
+    assert request.contains("io.modelcontextprotocol/clientCapabilities")
+    assert !request.contains("initialize")
+    let _ = client.feed(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unsupported"}}"#)
+    assert client.take_outbound().is_empty()
+}
+
+test "an oversized unterminated frame closes admission without waiting for newline" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "printf '%5000000s' x; /bin/sleep 30"]
+        cmd.cwd = "/"
+        cmd.env = .Some([])
+        cmd.timeout_ns = 0
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let client = client()?
+        let pump = new_pump()?
+        let id = client.discover()?
+        let started = std.sys.Clock.now()
+        let .Err(reason) = try exchange(mut child, mut client, mut pump, id, started, MAX_DEADLINE_NS) else { assert false; return }
+        assert reason.kind == .InvalidProtocol
+        assert std.sys.Clock.now() - started < 2000000000
+    }
+}
+
+test "binary diagnostics cannot expand past the retained text limit" {
+    let pump = new_pump()?
+    pump.stderr_bytes = Vec.filled<u8>(MAX_DIAGNOSTIC_BYTES, 255)
+    let (text, omitted) = diagnostics(pump)
+    assert text.len() < MAX_DIAGNOSTIC_BYTES
+    assert omitted == MAX_DIAGNOSTIC_BYTES
+}

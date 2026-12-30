@@ -1,0 +1,144 @@
+namespace dyot
+
+layer ReadThenExplain: SessionInference {
+    fn validate(instruction: str) {}
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn exchange(request: str) -> SessionReply {
+        let index = count.fetch_add(1, .Relaxed)
+        assert index <= 1
+        let read = index == 0
+        let action = runtime.AgentAction {
+            op: if read { "read" } else { "finish" }, path: if read { "rules.blood" } else { "" }
+            start_line: if read { 1 } else { 0 }, line_count: if read { 8 } else { 0 }
+            before: "", after: "", tests: "", text: "", summary: "The rule includes the boundary."
+        }
+        SessionReply {
+            usage: inference.TokenUsage { input_tokens: 21, output_tokens: 8 }
+            completion: .Ok(runtime.Completion { content: std.json.encode(action), model: "test", prompt_tokens: 21, output_tokens: 8 })
+        }
+    }
+}
+
+layer LostReply: SessionInference {
+    fn validate(instruction: str) {}
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
+        fail runtime.Rejected { message: "lost reply" }
+    }
+}
+
+priv fn fixture_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"sample\", caps: [], test_caps: [] }\n"))?
+    std.sys.Fs.write("$root/rules.blood", std.bytes.of_str("namespace sample\npub fn included(n: u64) -> bool { n <= 8 }\n"))?
+    std.sys.Fs.write("$root/rules_tests.blood", std.bytes.of_str("namespace sample\ntest \"boundary\" { assert included(8) }\n"))?
+}
+
+test "a completed turn can be inspected reopened and delivered twice without repeating inference" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, QuietProgress, ReadThenExplain } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "work")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "records")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let paths = ProjectPaths { root: project.clone(), scratch: scratch.clone(), compiler: std.os.physical_path("/usr/bin/true")? }
+        let input = runtime.SessionRequest {
+            kind: .Investigate, scope: store.scope.scope.clone(), request_id: "first"
+            input_sha256: identity.sha256("first"), route: "selected", task: "Explain the boundary", read_only: true
+        }
+        let result = investigate_session(store, paths, input, 4096)?
+        assert !result.replay && result.state.status == "explanation"
+        let reopened = sessionstore.open(records)?
+        let again = investigate_session(reopened, paths, input, 4096)?
+        assert again.replay && again.state.model_calls == 2 && again.state.prompt_tokens == 42 && again.state.output_tokens == 16
+        let view = session_view(reopened, again.state, "resume", false)?
+        assert view.review.is_some() && view.save.is_none() && !view.writer_present && view.project_state == "baseline"
+        let .Some(retained) = view.review else { assert false; return }
+        assert retained.context.requests == 2 && retained.context.request_bytes > 0
+        let displayed = dyotcli.describe_session(view.state, view.project_state, view.next_action, view.replay, view.review)
+        assert displayed.contains("Context 2 requests") && displayed.contains("request bytes")
+        assert project_answer(retained).text.contains("Context 2 requests")
+        assert !view.events.is_empty() && view.events[0].instruction == input.task
+        std.sys.Fs.write("$project/rules.blood", std.bytes.of_str("namespace sample\npub fn included(n: u64) -> bool { n < 8 }\n"))?
+        assert session_view(reopened, again.state, "show", false)?.project_state == "changed"
+        let correction = input.clone()
+        correction.request_id = "correction"
+        correction.input_sha256 = identity.sha256("second")
+        correction.task = "Recheck the edited rule"
+        correction.objective_id = result.state.objective_id.clone()
+        correction.expected_revision = result.state.revision
+        let lost = provide { LostReply } { investigate_session(reopened, paths, correction, 4096)? }
+        assert lost.state.status == "uncertain" && !lost.state.usage_complete && lost.state.held_tokens >= 4096
+        assert lost.state.prompt_tokens == 42 && lost.state.model_calls == 3
+        assert lost.state.task == input.task && lost.state.instruction == correction.task
+        let retry = investigate_session(reopened, paths, correction, 4096)?
+        assert retry.replay && retry.state.held_tokens == lost.state.held_tokens
+        let uncertain_view = session_view(reopened, retry.state, "show", false)?
+        assert uncertain_view.next_action.contains("use fork deliberately")
+        assert uncertain_view.next_action.contains("leaves the reservation on the original objective")
+        let description = dyotcli.describe_session(uncertain_view.state, uncertain_view.project_state, uncertain_view.next_action, false, .None)
+        assert description.contains("${lost.state.held_tokens} tokens remain reserved")
+        assert description.contains("Actual usage is incomplete")
+        assert description.contains("recover handles saves")
+        let forked = {
+            let writer = sessionstore.acquire(reopened)?
+            defer sessionstore.Writer.release(move writer)
+            sessionstore.admit(reopened, writer, runtime.SessionRequest {
+                kind: .Fork, scope: reopened.scope.scope.clone(), request_id: "separate-objective"
+                objective_id: lost.state.objective_id.clone(), expected_revision: lost.state.revision
+                input_sha256: identity.sha256("explicit fork")
+            })?
+        }
+        assert !forked.replay && forked.state.pending.is_empty() && forked.state.held_tokens == 0
+        assert forked.state.status == "idle" && forked.state.parent_id == lost.state.objective_id
+        assert forked.state.approval_sha256.is_empty() && forked.state.review_sha256.is_empty() && forked.state.save_sha256.is_empty()
+        assert forked.state.task == lost.state.task && forked.state.read_only == lost.state.read_only
+        let final_store = sessionstore.open(records)?
+        let original = sessionstore.show(final_store, lost.state.objective_id)?
+        assert std.json.encode(original) == std.json.encode(lost.state)
+        let copy = sessionstore.show(final_store, forked.state.objective_id)?
+        assert runtime.session_charge(original)? + runtime.session_charge(copy)? == runtime.session_charge(lost.state)?
+    }
+}
+
+layer ChargedRefusal: SessionInference {
+    fn validate(instruction: str) {}
+    fn exchange(request: str) -> SessionReply {
+        refused_reply(inference.TokenUsage { input_tokens: 32, cached_input_tokens: .Some(8), output_tokens: 9, reasoning_tokens: .Some(3) }, "refused")
+    }
+}
+
+test "known usage settles on a refused answer and no operation follows" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, QuietProgress, ChargedRefusal } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "work")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "records")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let paths = ProjectPaths { root: project.clone(), scratch: scratch.clone(), compiler: std.os.physical_path("/usr/bin/true")? }
+        let input = runtime.SessionRequest {
+            kind: .Investigate, scope: store.scope.scope.clone(), request_id: "refusal"
+            input_sha256: identity.sha256("refusal"), route: "selected", task: "Check the boundary"
+        }
+        let decision = investigate_session(store, paths, input, 4096)?
+        assert decision.state.status == "blocked" && decision.state.usage_complete && decision.state.held_tokens == 0
+        assert decision.state.review_sha256.is_empty() && decision.state.model_calls == 1
+        let reopened = sessionstore.open(records)?
+        let view = session_view(reopened, decision.state, "show", false)?
+        assert view.project_state == "baseline" && runtime.session_charge(view.state)? == 41
+        let seen = 0u64
+        for item in view.events {
+            if item.observed_usage is .Some(usage) {
+                seen += 1
+                assert usage.cached_input_tokens == .Some(8) && usage.reasoning_tokens == .Some(3)
+            }
+        }
+        assert seen == 1
+        assert investigate_session(reopened, paths, input, 4096)?.replay
+    }
+}

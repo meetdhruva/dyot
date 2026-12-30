@@ -1,0 +1,65 @@
+namespace runtime
+
+@derive(std.Json, Eq)
+pub struct VerifierBinding { selection_sha256: str = "", descriptor_sha256: str = "" }
+
+pub fn VerifierBinding.valid(binding: VerifierBinding) -> bool {
+    if binding.selection_sha256.is_empty() { return binding.descriptor_sha256.is_empty() }
+    identity.is_sha256(binding.selection_sha256) && identity.is_sha256(binding.descriptor_sha256)
+}
+
+@derive(std.Json, Eq)
+pub struct VerificationExpectation { candidate_sha256: str, candidate_field: str, rows_field: str, missing_field: str, expected_rows: Vec<str> }
+
+@derive(std.Json, Eq)
+pub struct VerificationAssessment { status: str, reason: str, candidate_sha256: str, observed_rows: Vec<str> }
+
+pub fn VerificationExpectation.valid(expected: VerificationExpectation) -> bool {
+    if expected.expected_rows.len() > 1024 { return false }
+    let fields: Set<str> = Set.new()
+    for field in [expected.candidate_field.clone(), expected.missing_field.clone(), expected.rows_field.clone()] {
+        if field.is_empty() || field.len() > 128 || !fields.insert(field.clone()) { return false }
+    }
+    let rows: Set<str> = Set.new()
+    for row in expected.expected_rows {
+        if row.is_empty() || row.len() > 128 || !rows.insert(row.clone()) { return false }
+    }
+    true
+}
+
+priv fn verifier_result(expected: VerificationExpectation, status: str, reason: str, observed_rows: Vec<str> = []) -> VerificationAssessment {
+    VerificationAssessment { status: status.clone(), reason: reason.clone(), candidate_sha256: expected.candidate_sha256.clone(), observed_rows: observed_rows.clone() }
+}
+
+pub fn assess_verifier(result: str, expected: VerificationExpectation) -> VerificationAssessment {
+    if !identity.is_sha256(expected.candidate_sha256) || !expected.valid() { return verifier_result(expected, "incomplete", "invalid independent expectation") }
+    let parsed: Option<std.json.Doc> = try {
+        if result.len() > 65536 { reject("verifier result exceeds its limit")? }
+        let doc = std.json.Doc.parse_with(result, std.json.ParseOptions { max_depth: 16, surrogates: .Reject }) catch { _ => fail Rejected { message: "invalid verifier result" } }
+        check_unique_fields(doc.root())?
+        move doc
+    }
+    let .Some(document) = parsed else { return verifier_result(expected, "incomplete", "malformed verifier result") }
+    let root = document.root()
+    if root.get("resultType") is .Some(kind) && kind.as_str() != .Some("complete") { return verifier_result(expected, "incomplete", "unsupported verifier result type") }
+    if root.get("isError") is .Some(flag) && flag.as_bool() != .Some(false) { return verifier_result(expected, "failed", "verifier execution failed") }
+    let .Some(value) = root.get("structuredContent") else { return verifier_result(expected, "incomplete", "structured observations are missing") }
+    let .Some(candidate) = value.get(expected.candidate_field) else { return verifier_result(expected, "incomplete", "candidate identity is missing") }
+    if candidate.as_str() != .Some(expected.candidate_sha256.clone()) { return verifier_result(expected, "incomplete", "candidate identity differs") }
+    let .Some(missing) = value.get(expected.missing_field) else { return verifier_result(expected, "incomplete", "missing input report is absent") }
+    if !missing.is_array() || missing.len() != 0 { return verifier_result(expected, "incomplete", "required input is missing") }
+    let .Some(rows) = value.get(expected.rows_field) else { return verifier_result(expected, "incomplete", "row observations are missing") }
+    if !rows.is_array() || rows.len() > 1024 { return verifier_result(expected, "incomplete", "row count exceeds its limit") }
+    let observed: Vec<str> = []
+    let unique: Set<str> = Set.new()
+    let elems = rows.elems()
+    loop {
+        let .Some(item) = elems.next(rows) else { break }
+        let .Some(name) = item.as_str() else { return verifier_result(expected, "incomplete", "row identity must be text") }
+        if name.is_empty() || name.len() > 128 || !unique.insert(name.clone()) { return verifier_result(expected, "incomplete", "row identities must be unique and bounded") }
+        observed.push(name.clone())
+    }
+    if observed.len() != expected.expected_rows.len() { return verifier_result(expected, "failed", "observed rows differ", observed) }
+    for name in expected.expected_rows { if !unique.contains(name) { return verifier_result(expected, "failed", "observed rows differ", observed) } }
+    verifier_result(expected, "passed", "independent expectation matched", observed)
+}

@@ -1,0 +1,87 @@
+namespace acp
+
+priv fn history_adapter() -> Adapter {
+    let .Some(adapter) = Adapter.with_history(.None) else { assert false; return Adapter.new() }
+    let .Reply(json) = adapter.accept(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#) else { assert false; return move adapter }
+    assert json.contains("\"loadSession\":true") && json.contains("\"list\":{}") && json.contains("\"resume\":{}")
+    move adapter
+}
+
+test "history capabilities are explicit and stateless sessions retain their contract" {
+    let adapter = Adapter.new()
+    let .Reply(json) = adapter.accept(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#) else { assert false; return }
+    assert json.contains("\"loadSession\":false") && !json.contains("\"list\":{}")
+    let .Reply(unsupported) = adapter.accept(r#"{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"old","cwd":"/work","mcpServers":[]}}"#) else { assert false; return }
+    assert unsupported.contains("-32601")
+}
+
+test "history list validates pagination values without opening or prompting" {
+    let adapter = history_adapter()
+    let .ListSessions { id, cwd, cursor } = adapter.accept(r#"{"jsonrpc":"2.0","id":1,"method":"session/list","params":{"cwd":"/work","cursor":"next-page"}}"#) else { assert false; return }
+    assert id == .Number("1") && cwd == .Some("/work") && cursor == .Some("next-page") && adapter.phase == .Ready
+    for params in [r#"{"cwd":"relative"}"#, r#"{"cursor":7}"#, r#"{"cursor":"a","cursor":"b"}"#] {
+        let .Reply(json) = adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/list\",\"params\":$params}") else { assert false; return }
+        assert json.contains("-32602") && adapter.phase == .Ready
+    }
+}
+
+test "load and resume keep restored sessions idle and cannot restore approval replies" {
+    let adapter = history_adapter()
+    for method in ["session/load", "session/resume"] {
+        let .LoadSession { session_id, cwd, replay, .. } = adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":${std.json.encode(method)},\"params\":{\"sessionId\":\"saved\",\"cwd\":\"/work\",\"mcpServers\":[]}}") else { assert false; return }
+        assert session_id == "saved" && cwd == "/work" && replay == (method == "session/load")
+        assert adapter.phase == .Opening && adapter.pending_permission.is_none() && adapter.pending_read.is_none()
+        assert adapter.loaded_session("saved") == .Some("{}") && adapter.phase == .Idle
+        assert adapter.accept(r#"{"jsonrpc":"2.0","id":"dyot-permission-1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}"#) is .Ignore
+        assert adapter.phase == .Idle
+    }
+}
+
+test "loading rejects additional authority and cannot interrupt an active prompt" {
+    let adapter = history_adapter()
+    for params in [r#"{"sessionId":"old","cwd":"/work","mcpServers":[{}]}"#, r#"{"sessionId":"old","cwd":"/work","mcpServers":[],"additionalDirectories":["/other"]}"#, r#"{"sessionId":"old","cwd":"/work","mcpServers":[],"systemPrompt":{}}"#] {
+        let .Reply(json) = adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":$params}") else { assert false; return }
+        assert json.contains("-32602") && adapter.phase == .Ready
+    }
+    adapter.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}"#)
+    adapter.open_session("saved")
+    adapter.accept(r#"{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"saved","prompt":[{"type":"text","text":"work"}]}}"#)
+    let .Reply(json) = adapter.accept(r#"{"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":"saved","cwd":"/work","mcpServers":[]}}"#) else { assert false; return }
+    assert json.contains("-32600") && adapter.phase == .Prompting
+}
+
+test "restoring a model selection validates its original protocol menu" {
+    let adapter = configured_opened()
+    let chosen = ModelChoice { model: "vendor/b@v2", thinking: "low" }
+    assert adapter.restore_model(.Some(chosen.clone())) && adapter.model_choice() == .Some(chosen.clone())
+    assert !adapter.restore_model(.Some(ModelChoice { model: "missing", thinking: "low" }))
+    assert !adapter.restore_model(.Some(ModelChoice { model: "vendor/b@v2", thinking: "high" }))
+    assert adapter.model_choice() == .Some(chosen.clone())
+    assert adapter.restore_model(.None) && adapter.model_choice() == .Some(model_menu().current)
+    let plain = opened()
+    assert plain.restore_model(.None) && plain.restore_model(.Some(chosen.clone()))
+    assert plain.model_choice().is_none()
+}
+
+
+test "new editor sessions reset the previous model to the launch selection" {
+    let .Some(adapter) = Adapter.with_history(.Some(model_menu())) else { assert false; return }
+    let _ = adapter.accept(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#)
+    let start = r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}"#
+    assert adapter.accept(start) is .NewSession { .. }
+    assert adapter.open_session("first").is_some()
+    assert adapter.restore_model(.Some(ModelChoice { model: "vendor/b@v2", thinking: "low" }))
+    assert adapter.accept(start) is .NewSession { .. }
+    assert adapter.model_choice() == .Some(model_menu().current)
+}
+
+test "resume accepts the schema default empty server list while load requires it" {
+    let adapter = history_adapter()
+    let .LoadSession { replay, .. } = adapter.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"saved","cwd":"/work"}}"#) else { assert false; return }
+    assert !replay
+    adapter.reject_session("unavailable")
+    assert adapter.accept(r#"{"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":"saved","cwd":"/work","mcpServers":null,"additionalDirectories":null,"configOptions":[]}}"#) is .LoadSession { .. }
+    adapter.reject_session("unavailable")
+    let .Reply(json) = adapter.accept(r#"{"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"saved","cwd":"/work"}}"#) else { assert false; return }
+    assert json.contains("-32602")
+}

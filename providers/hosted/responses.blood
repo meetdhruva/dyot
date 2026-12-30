@@ -1,6 +1,7 @@
 namespace hosted
 
-fn encode_responses(selection: Selection, system_prompt: str, request: str, schema: str) -> str fails { Error } {
+fn encode_responses(selection: Selection, system_prompt: str, request: str, schema: str, streaming: bool) -> str fails { Error } {
+    let stream_value = std.json.encode(streaming)
     let thinking = selection.thinking_mode()
     if thinking is .Default | .Off { fail Error.InvalidRequest }
     let effort = inference.effort_name(thinking)
@@ -8,7 +9,7 @@ fn encode_responses(selection: Selection, system_prompt: str, request: str, sche
     let system = std.json.encode(system_prompt)
     let user = std.json.encode(request)
     let limit = selection.output_limit()
-    let wire = "{\"model\":$model,\"instructions\":$system,\"input\":$user,\"max_output_tokens\":$limit,\"store\":false,\"stream\":false,\"reasoning\":{\"effort\":${std.json.encode(effort)}},\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"dyot_proposal\",\"strict\":true,\"schema\":$schema}}}"
+    let wire = "{\"model\":$model,\"instructions\":$system,\"input\":$user,\"max_output_tokens\":$limit,\"store\":false,\"stream\":$stream_value,\"reasoning\":{\"effort\":${std.json.encode(effort)}},\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"dyot_proposal\",\"strict\":true,\"schema\":$schema}}}"
     if wire.len() > inference.MAX_REQUEST_BYTES { fail Error.Limit }
     wire
 }

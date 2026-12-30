@@ -1,5 +1,5 @@
 Package {
- name: "terminal"
+ name: "reviewterminal"
  caps: [.Stdio]
  test_caps: []
  deps: [Dep { name: "runtime", caps: [] }]

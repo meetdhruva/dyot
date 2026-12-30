@@ -1,0 +1,19 @@
+namespace verifier
+
+test "verifier observes boundary positive and negative controls independently" {
+    let source = r#"{"today_day":20,"rows":[{"id":"overdue","due_day":19,"paid":false},{"id":"today","due_day":20,"paid":false},{"id":"future","due_day":21,"paid":false},{"id":"paid","due_day":18,"paid":true}]}"#
+    let result = observe(source, identity.sha256(source), "overdue_unpaid")?
+    assert result.observed_ids == ["overdue"] && result.missing_input.is_empty()
+    assert observe(source, identity.sha256("other"), "overdue_unpaid")?.missing_input == ["candidate_identity"]
+    assert observe(source, identity.sha256(source), "everything")?.missing_input == ["supported_criterion"]
+}
+
+test "duplicate row identities leave observation incomplete" {
+    let source = r#"{"today_day":20,"rows":[{"id":"x","due_day":19,"paid":false},{"id":"x","due_day":20,"paid":false}]}"#
+    assert observe(source, identity.sha256(source), "overdue_unpaid")?.missing_input == ["unique_row_identity"]
+}
+
+test "duplicate JSON field claims remain incomplete" {
+    let source = r#"{"today_day":20,"rows":[{"id":"x","due_day":19,"paid":true,"paid":false}]}"#
+    assert observe(source, identity.sha256(source), "overdue_unpaid")?.missing_input == ["unique_json_fields"]
+}

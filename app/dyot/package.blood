@@ -6,15 +6,19 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "identity", caps: [] }
+        Dep { name: "mcptools", caps: [.Fs, .Process, .Clock, .Scheduler], allow_ffi: true }
         Dep { name: "inference", caps: [] }
         Dep { name: "cli", caps: [] }
-        Dep { name: "terminal", caps: [.Stdio] }
+        Dep { name: "interactive", caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "reviewterminal", caps: [.Stdio] }
         Dep { name: "domain", caps: [] }
         Dep { name: "runtime", caps: [] }
+        Dep { name: "sessionstore", caps: [.Fs, .Random, .Stdio, .Clock], allow_ffi: true }
         Dep { name: "acp", caps: [] }
-        Dep { name: "acpstdio", caps: [] }
+        Dep { name: "acpstdio", caps: [.Stdio] }
         Dep { name: "localfiles", caps: [.Fs], allow_ffi: true }
-        Dep { name: "bloodchecks", caps: [.Process] }
+        Dep { name: "bloodchecks", caps: [.Process, .Clock] }
         Dep { name: "localmodel", caps: [.Net, .Clock, .Scheduler] }
         Dep { name: "hosted", caps: [] }
         Dep { name: "inferencehttp", caps: [.Process, .Scheduler, .Clock, .Fs, .Random], allow_ffi: true }

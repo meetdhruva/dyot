@@ -1,0 +1,67 @@
+namespace sessionstore
+
+priv const MAX_OWNER_HISTORY_EVENTS: u64 = 4096
+priv const MAX_OWNER_HISTORY_BYTES: u64 = 2097152
+
+priv struct OwnerHistory { instructions: Vec<runtime.OwnerInstruction>, bytes: u64 }
+
+priv fn read_owner_history(mut db: bsqlite.Database, current: runtime.SessionState) -> OwnerHistory
+    needs { std.sys.Fs } fails { runtime.Rejected }
+{
+    if current.sequence == 0 || current.sequence > MAX_OWNER_HISTORY_EVENTS { error("the complete owner history exceeds its event limit. Start a new objective with an explicit restatement")? }
+    let bounds = query(mut db, "SELECT COUNT(*), COALESCE(SUM(OCTET_LENGTH(entry)),0) FROM events WHERE objective=? AND sequence<=?", [string(current.objective_id), .Int(current.sequence.to_i64())])?
+    let count = number(bounds, 0)?
+    let bytes = number(bounds, 1)?
+    if count <= 0 || count.to_u64() > MAX_OWNER_HISTORY_EVENTS || bytes < 0 || bytes.to_u64() > MAX_OWNER_HISTORY_BYTES || count.to_u64() != current.sequence {
+        error("the complete owner history exceeds its read limit or has a missing event. Start a new objective with an explicit restatement")?
+    }
+    let rows = query(mut db, "SELECT entry, sequence, request FROM events WHERE objective=? AND sequence<=? ORDER BY sequence LIMIT ?", [string(current.objective_id), .Int(current.sequence.to_i64()), .Int(MAX_OWNER_HISTORY_EVENTS.to_i64())])?
+    if rows.len() != count.to_u64() { error("the owner history changed during inspection")? }
+    let result: Vec<runtime.OwnerInstruction> = []
+    let revision = 0u64
+    let text_bytes = 0u64
+    for index in 0..rows.len() {
+        let raw = text(rows, index, 0)?
+        if raw.len() > MAX_OWNER_HISTORY_BYTES { error("owner history event exceeds its byte limit")? }
+        let entry = std.json.decode<runtime.SessionEntry>(raw) catch { _ => fail runtime.Rejected { message: "owner history event is unreadable" } }
+        if entry.sequence != index + 1 || entry.revision == 0 || entry.revision < revision || entry.revision > revision + 1 || entry.request_id != text(rows, index, 2)? {
+            error("owner history identity or order is invalid")?
+        }
+        if entry.activity == "admitted" {
+            if entry.revision == revision || entry.instruction.trim().is_empty() || entry.disclosure != current.goal_disclosure { error("owner instruction attribution is incomplete")? }
+            text_bytes += entry.instruction.len()
+            if result.len() >= runtime.MAX_OWNER_INSTRUCTIONS || text_bytes > runtime.MAX_TASK_BYTES { error("the complete owner instructions exceed their read limit. Start a new objective with an explicit restatement")? }
+            result.push(runtime.OwnerInstruction { revision: entry.revision, request_id: entry.request_id.clone(), text: entry.instruction.clone() })
+        } else if !entry.instruction.is_empty() { error("an operational event cannot supply owner instructions")? }
+        revision = entry.revision
+    }
+    if current.parent_id.is_empty() && (result.is_empty() || result[0].revision != 1 || result[0].text != current.task) { error("the original owner admission is missing")? }
+    OwnerHistory { instructions: move result, bytes: bytes.to_u64() }
+}
+
+pub fn read_owner_instructions(store: Store, expected: runtime.SessionState) -> Vec<runtime.OwnerInstruction>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    let current = load(mut db, expected.objective_id)?
+    if current.attempt_id != expected.attempt_id || current.revision != expected.revision || current.sequence != expected.sequence || current.status != "running" || current.stopped || !current.pending.is_empty() {
+        error("the owner instruction admission changed. Inspect the current revision")?
+    }
+    if current.disclosure != current.goal_disclosure { error("owner history is unavailable to this disclosure route")? }
+    let history = read_owner_history(mut db, current)?
+    let result = history.instructions.clone()
+    if result.is_empty() || result[result.len() - 1].revision != current.revision || result[result.len() - 1].request_id != current.request_id || result[result.len() - 1].text != current.instruction { error("the active owner instruction is missing")? }
+    move result
+}
+
+priv fn validate_owner_admission(mut db: bsqlite.Database, previous: Option<runtime.SessionState>, state: runtime.SessionState)
+    needs { std.sys.Fs } fails { runtime.Rejected }
+{
+    if state.sequence == 0 || state.sequence > MAX_OWNER_HISTORY_EVENTS { error("the complete owner history exceeds its event limit. Start a new objective with an explicit restatement")? }
+    let history = if previous is .Some(prior) { read_owner_history(mut db, prior)? } else { OwnerHistory { instructions: [], bytes: 0 } }
+    if history.instructions.len() >= runtime.MAX_OWNER_INSTRUCTIONS || std.json.encode(runtime.session_entry(state, true)).len() > MAX_OWNER_HISTORY_BYTES - history.bytes { error("the complete owner history exceeds its admission limit. Start a new objective with an explicit restatement")? }
+    let messages = history.instructions.clone()
+    messages.push(runtime.OwnerInstruction { revision: state.revision, request_id: state.request_id.clone(), text: state.instruction.clone() })
+    let _ = runtime.assemble_owner_prompt(state, messages)?
+}

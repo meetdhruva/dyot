@@ -1,12 +1,16 @@
 namespace runtime
 
-priv fn create_verified(move attempt: domain.Attempt, baseline: str) -> domain.AttemptState needs { Output } fails { Rejected } {
-    let .Ok(dispatch) = attempt.dispatch(baseline) else {
-        fail Rejected { message: "source changed during verification" }
+priv fn create_publication(move permit: domain.PublicationPermit, current: domain.PublicationBinding, target: str, candidate: str)
+    -> domain.PublicationOutcome needs { Output } fails { Rejected }
+{
+    let .Ok(effect) = permit.consume(current) else { fail Rejected { message: "publication permit is stale" } }
+    if target != current.target || identity.sha256(candidate) != current.candidate {
+        let _ = effect.finish()
+        fail Rejected { message: "publication target or replacement differs from the permit" }
     }
     let confirmed = try {
-        Output.create(dispatch.target().to_owned(), dispatch.replacement().to_owned())? == dispatch.replacement()
+        Output.create(target, candidate)? == candidate
     } catch { Rejected { .. } => false }
-    let _ = dispatch.observe(if confirmed { .Applied } else { .Lost })
-    dispatch.finish()
+    if confirmed { let _ = effect.observe(.Verified) }
+    effect.finish()
 }

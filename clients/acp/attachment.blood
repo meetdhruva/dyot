@@ -1,0 +1,73 @@
+namespace acp
+
+@derive(std.Json, Eq)
+pub struct AttachmentEnvironment { name: str, value: str }
+
+@derive(std.Json, Eq)
+pub struct AttachmentDescriptor { name: str, command: str, args: Vec<str>, env: Vec<AttachmentEnvironment> }
+
+@derive(std.Json, Eq)
+pub struct AttachmentBinding {
+    selection_sha256: str = ""
+    descriptor_sha256: str = ""
+}
+
+@derive(Eq)
+pub struct AttachmentSelection {
+    descriptor: AttachmentDescriptor
+    binding: AttachmentBinding
+}
+
+@derive(Eq)
+pub struct AttachmentError { message: str }
+
+pub fn AttachmentBinding.empty() -> AttachmentBinding { AttachmentBinding {} }
+
+pub fn select_attachment(descriptor: AttachmentDescriptor, selection_sha256: str) -> AttachmentSelection fails { AttachmentError } {
+    if !identity.is_sha256(selection_sha256) || descriptor.name.is_empty() || descriptor.name.len() > 256 || !descriptor.command.starts_with("/") || descriptor.command.len() > 4096 || descriptor.args.len() > 16 || !descriptor.env.is_empty() {
+        fail AttachmentError { message: "Invalid preselected attachment" }
+    }
+    for argument in descriptor.args { if argument.len() > 4096 || argument.contains("\u{0}") { fail AttachmentError { message: "Invalid preselected attachment arguments" } } }
+    let digest = identity.sha256(std.json.encode(descriptor))
+    AttachmentSelection { descriptor: descriptor.clone(), binding: AttachmentBinding { selection_sha256: selection_sha256.clone(), descriptor_sha256: digest } }
+}
+
+pub fn attachment_binding(selection: Option<AttachmentSelection>) -> AttachmentBinding {
+    match selection { .Some(value) => value.binding.clone(), .None => AttachmentBinding.empty() }
+}
+
+pub fn validate_attachment_binding(stored: AttachmentBinding, selected: Option<AttachmentSelection>) fails { AttachmentError } {
+    if stored != attachment_binding(selected) { fail AttachmentError { message: "The session requires its original explicitly authorized verifier selection" } }
+}
+
+pub fn validate_attachments(servers: std.json.DocNode, selection: Option<AttachmentSelection>) fails { AttachmentError } {
+    if !servers.is_array() { fail AttachmentError { message: "mcpServers must be an array" } }
+    let .Some(selected) = selection else {
+        if servers.len() != 0 { fail AttachmentError { message: "No external verifier was explicitly authorized for this launch" } }
+        return
+    }
+    if servers.len() != 1 { fail AttachmentError { message: "Provide exactly the one preselected verifier descriptor" } }
+    let .Some(descriptor) = servers.at(0) else { fail AttachmentError { message: "Missing verifier descriptor" } }
+    if !descriptor.is_object() || !unique_fields(descriptor) { fail AttachmentError { message: "Invalid verifier descriptor" } }
+    let fields = descriptor.fields()
+    loop {
+        let .Some(field) = fields.next(descriptor) else { break }
+        let key = field.key_str()
+        if key != "name" && key != "command" && key != "args" && key != "env" && key != "_meta" { fail AttachmentError { message: "Unsupported verifier descriptor field or transport" } }
+        if key == "_meta" && !field.value.is_object() && !field.value.is_null() { fail AttachmentError { message: "Invalid verifier metadata" } }
+    }
+    if get_string(descriptor, "name") != .Some(selected.descriptor.name.clone()) || get_string(descriptor, "command") != .Some(selected.descriptor.command.clone()) { fail AttachmentError { message: "Verifier descriptor differs from the private selection" } }
+    let .Some(args) = descriptor.get("args") else { fail AttachmentError { message: "Verifier arguments are missing" } }
+    let .Some(env) = descriptor.get("env") else { fail AttachmentError { message: "Verifier environment is missing" } }
+    if !args.is_array() || args.len() != selected.descriptor.args.len() || !env.is_array() || env.len() != 0 { fail AttachmentError { message: "Verifier arguments or environment differ from the private selection" } }
+    for index in 0..args.len() {
+        let .Some(value) = args.at(index) else { fail AttachmentError { message: "Invalid verifier argument" } }
+        if value.as_str() != .Some(selected.descriptor.args[index].clone()) { fail AttachmentError { message: "Verifier arguments differ from the private selection" } }
+    }
+}
+
+pub fn Adapter.select_attachment(mut adapter: Adapter, selected: Option<AttachmentSelection>) -> bool {
+    if adapter.phase != .Uninitialized { return false }
+    adapter.attachment = selected.clone()
+    true
+}

@@ -1,0 +1,150 @@
+namespace dyot
+
+priv struct RecordedAttempt {
+    store: sessionstore.Store
+    state: runtime.SessionState
+}
+
+pub shareable service SessionProgress {
+    fn update(state: runtime.SessionState) fails { runtime.Rejected }
+}
+
+layer QuietProgress: SessionProgress {
+    fn update(state: runtime.SessionState) fails { runtime.Rejected } {}
+}
+
+layer StreamProgress: SessionProgress needs { std.sys.Stdio } {
+    fn update(state: runtime.SessionState) fails { runtime.Rejected } {
+        let entry = runtime.session_entry(state, false)
+        let kind = if state.activity == "admitted" { "start" } else { "progress" }
+        print_result("{\"format_version\":1,\"kind\":\"$kind\",\"objective_id\":${std.json.encode(state.objective_id)},\"session_id\":${std.json.encode(state.session_id)},\"event\":${std.json.encode(entry)}}") catch {
+            std.sys.IoError { .. } => fail runtime.Rejected { message: "progress stream closed. Inspect this request before retrying" }
+        }
+    }
+}
+
+layer RecordedActivity(attempt: RecordedAttempt): runtime.AgentEvents
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, SessionProgress }
+{
+    fn before(action: str) fails { runtime.Rejected } {
+        check_cancellation()?
+        if action != "model" {
+            let state = sessionstore.record(attempt.store, attempt.state, .Activity(action.clone()))?
+            SessionProgress.update(state)?
+        }
+    }
+}
+
+pub struct SessionReply {
+    usage: inference.TokenUsage
+    completion: Result<runtime.Completion, runtime.Rejected>
+}
+
+pub shareable service SessionInference {
+    fn validate(instruction: str) fails { runtime.Rejected }
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected }
+}
+
+layer UseHostedSession(session: inferencehttp.Session): SessionInference
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, inferencehttp.StreamEvents }
+{
+    fn validate(instruction: str) fails { runtime.Rejected } { validate_private_task(session, instruction)? }
+
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
+        let result = session.stream(runtime.agent_system_prompt(), request, runtime.ACTION_SCHEMA) catch {
+            hosted.Error.InvalidRequest | inferencehttp.Error.InvalidInput | inferencehttp.Error.SpawnFailed => {
+                return undelivered("Cannot start the selected request. Check the input, credential descriptor and HTTPS client.")
+            },
+            hosted.Error.MalformedReply => fail runtime.Rejected { message: "The provider stream is incomplete or inconsistent." },
+            hosted.Error.Limit => fail runtime.Rejected { message: "The provider stream exceeded a size or event limit." },
+            hosted.Error.Upstream => fail runtime.Rejected { message: "The provider ended the stream with an error." },
+            hosted.Error.UsageOverflow => fail runtime.Rejected { message: "The reported token counts exceed the supported range." },
+            hosted.Error.OutputLimitExceeded { prompt_tokens, output_tokens, .. } => {
+                return refused_reply(inference.TokenUsage { input_tokens: prompt_tokens, output_tokens }, "The provider exceeded the output allowance.")
+            },
+            reason => fail runtime.Rejected { message: transport_error(reason) }
+        }
+        match result.answer {
+            .Received(reply) => SessionReply { usage: result.usage, completion: .Ok(model_completion(session.selection(), reply)) },
+            .Withheld => refused_reply(result.usage, "The reply included private account material."),
+            .Refused(reason) => {
+                if reason is .OutputLimitExceeded { limit, .. } {
+                    return refused_reply(result.usage, "The provider exceeded the $limit token output allowance.")
+                }
+                refused_reply(result.usage, "The provider did not return one usable answer. Reported usage was retained.")
+            }
+        }
+    }
+}
+
+priv fn refused_reply(usage: inference.TokenUsage, message: str) -> SessionReply {
+    SessionReply { usage, completion: .Err(runtime.Rejected { message: message.clone() }) }
+}
+
+priv fn undelivered(message: str) -> SessionReply {
+    refused_reply(inference.TokenUsage { input_tokens: 0, output_tokens: 0 }, message)
+}
+
+layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.Model
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, SessionInference, SessionProgress }
+{
+    fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
+        check_cancellation()?
+        let bytes = runtime.agent_system_prompt().len() + request.len() + runtime.ACTION_SCHEMA.len()
+        let reserved = bytes.checked_add(max_output_tokens) catch {
+            std.Overflow { .. } => fail runtime.Rejected { message: "token reservation exceeds supported limits" }
+        }
+        let hold = sessionstore.record(attempt.store, attempt.state, .Reserve(reserved))?
+        let result = SessionInference.exchange(request)?
+        let settled = sessionstore.record(attempt.store, hold, .Settle(result.usage))?
+        if settled.stopped { fail runtime.Rejected { message: "received the outstanding response after stop" } }
+        SessionProgress.update(settled)?
+        match move result.completion {
+            .Ok(reply) => {
+                if reply.prompt_tokens != result.usage.input_tokens || reply.output_tokens != result.usage.output_tokens {
+                    fail runtime.Rejected { message: "reply usage differs from the recorded provider observation" }
+                }
+                move reply
+            },
+            .Err(reason) => fail reason
+        }
+    }
+}
+
+priv fn session_instruction(attempt: RecordedAttempt) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    runtime.assemble_owner_prompt(attempt.state, sessionstore.read_owner_instructions(attempt.store, attempt.state)?)?
+}
+
+priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output_tokens: u64) -> runtime.SessionState
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SessionInference, SessionProgress }
+    fails { runtime.Rejected }
+{
+    let instruction = session_instruction(attempt)?
+    SessionInference.validate(instruction)?
+    check_cancellation()?
+    SessionProgress.update(attempt.state)?
+    let project = input.files.manifest()
+    let result = provide { FrozenSources(input.files), ProjectTrials(input), RecordedModel(attempt, max_output_tokens), RecordedActivity(attempt) } {
+        provide { ProjectChecks(project) } {
+            runtime.investigate(instruction, project)?
+        }
+    }
+    confirm_inputs(input)?
+    let proposed = runtime.project_offer(input.paths.root, project, input.compiler_sha256, result)?
+    let offer = attach_required_verifier(input.paths, move proposed)?
+    let body = std.json.encode(offer)
+    let digest = identity.sha256(body)
+    sessionstore.record(attempt.store, attempt.state, .Offer { review: move offer, digest }, body)?
+}
+
+priv fn failed_attempt(attempt: RecordedAttempt, message: str) -> runtime.SessionState
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    let state = sessionstore.show(attempt.store, attempt.state.objective_id)?
+    if state.attempt_id != attempt.state.attempt_id { fail runtime.Rejected { message: "the current attempt has changed" } }
+    if state.stopped && state.pending.is_empty() || state.status == "saved_unverified" { return move state }
+    if std.tasks.scope_cancelled() && state.pending.is_empty() { return sessionstore.record(attempt.store, state, .Stop)? }
+    sessionstore.record(attempt.store, state, .Failure(message.clone()))?
+}

@@ -1,0 +1,32 @@
+namespace runtime
+
+test "independent verifier separates mismatch missing input and success" {
+    let expected = VerificationExpectation { candidate_sha256: identity.sha256("candidate"), candidate_field: "candidate_sha256", rows_field: "observed_ids", missing_field: "missing_input", expected_rows: ["late"] }
+    let result = "{\"structuredContent\":{\"candidate_sha256\":\"${expected.candidate_sha256}\",\"observed_ids\":[\"late\"],\"missing_input\":[]}}"
+    assert assess_verifier(result, expected).status == "passed"
+    expected.expected_rows = ["other"]
+    assert assess_verifier(result, expected).status == "failed"
+    expected.candidate_sha256 = identity.sha256("changed")
+    assert assess_verifier(result, expected).status == "incomplete"
+    assert assess_verifier("{}", expected).status == "incomplete"
+    assert assess_verifier("{\"isError\":true}", expected).status == "failed"
+}
+
+test "duplicate result fields and row identities prevent acceptance" {
+    let expected = VerificationExpectation { candidate_sha256: identity.sha256("candidate"), candidate_field: "source", rows_field: "rows", missing_field: "missing", expected_rows: ["late"] }
+    let result = "{\"structuredContent\":{\"source\":\"${expected.candidate_sha256}\",\"rows\":[\"late\",\"late\"],\"missing\":[]}}"
+    assert assess_verifier(result, expected).status == "incomplete"
+    assert assess_verifier("{\"structuredContent\":{},\"structuredContent\":{}}", expected).status == "incomplete"
+}
+
+test "a missing-input list cannot also satisfy an empty row expectation" {
+    let expected = VerificationExpectation { candidate_sha256: identity.sha256("candidate"), candidate_field: "source", rows_field: "rows", missing_field: "rows", expected_rows: [] }
+    let result = "{\"structuredContent\":{\"source\":\"${expected.candidate_sha256}\",\"rows\":[]}}"
+    assert !expected.valid()
+    assert assess_verifier(result, expected).status == "incomplete"
+    expected.missing_field = "missing"
+    assert expected.valid()
+    assert assess_verifier(result, expected).status == "incomplete"
+    expected.expected_rows = ["late", "late"]
+    assert !expected.valid()
+}

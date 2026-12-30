@@ -1,0 +1,185 @@
+namespace runtime
+
+priv fn retrieval_query(text: str) -> Queries fails { Rejected } {
+    prepare_queries([ReadQuery { id: "locate", operation: .Locate { text: text.clone() } }], .None)?
+}
+
+priv fn retrieval_paths(reply: str) -> Vec<str> fails { Rejected, std.json.Bad } {
+    let doc = std.json.Doc.parse(reply)?
+    let .Some(results) = doc.root().get("results") else { fail Rejected { message: "missing results" } }
+    let .Some(result) = results.at(0) else { fail Rejected { message: "missing result" } }
+    let .Some(entries) = result.get("entries") else { fail Rejected { message: "missing entries" } }
+    let paths: Vec<str> = []
+    for index in 0..entries.len() {
+        let .Some(entry) = entries.at(index) else { fail Rejected { message: "missing entry" } }
+        paths.push(field(entry, "path")?)
+    }
+    move paths
+}
+
+test "locate ranks distinct words and filenames without rewarding repeated distractors" {
+    let repeated = ""
+    for _ in 0..500 { repeated.push("invoice invoice invoice\n") }
+    let paths: Vec<str> = ["a_old.blood", "invoice_due.blood", "invoice_due_tests.blood", "package.blood"]
+    let sources: Vec<str> = [repeated, "namespace sample\npub fn due(invoice: u64) -> bool { invoice > 1 }\n", "namespace sample\ntest \"invoice due\" { assert due(2) }\n", "manifest"]
+    let project = inspection_fixture(paths, sources)
+    provide { InspectionSource(project, sources) } {
+        let reply = inspect(retrieval_query("invoice due")?, project)?
+        assert retrieval_paths(reply)? == ["invoice_due.blood", "invoice_due_tests.blood", "a_old.blood"]
+        assert reply.contains("\"matched_files\":3,\"omitted_files\":0,\"unmatched_files\":1")
+        assert reply.contains("\"matched_terms\":[\"invoice\",\"due\"]")
+        assert reply.contains("\"fallback\":\"search\"")
+    }
+}
+
+test "locate records exact omissions and keeps literal search as a broader fallback" {
+    let paths: Vec<str> = []
+    let sources: Vec<str> = []
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+        paths.push("$name.blood")
+        sources.push("namespace sample\npub fn overdue_$name() -> bool { true }\n")
+    }
+    paths.push("package.blood")
+    sources.push("manifest")
+    let project = inspection_fixture(paths, sources)
+    provide { InspectionSource(project, sources) } {
+        let reply = inspect(retrieval_query("overdue")?, project)?
+        assert retrieval_paths(reply)? == ["a.blood", "b.blood", "c.blood", "d.blood", "e.blood", "f.blood", "g.blood", "h.blood"]
+        assert reply.contains("\"truncated\":true")
+        assert reply.contains("\"scanned_files\":11")
+        assert reply.contains("\"matched_files\":10,\"omitted_files\":2,\"unmatched_files\":1")
+        let direct = inspect(prepare_queries([ReadQuery { id: "all", operation: .Search { text: "overdue" } }], .None)?, project)?
+        assert direct.contains("\"path\":\"j.blood\"") && direct.contains("\"truncated\":false")
+    }
+}
+
+test "locate cannot expand the declared scope or use changed and stale source" {
+    let sources: Vec<str> = ["namespace sample\npub fn count() -> u64 { 1 }\n", "manifest"]
+    let project = inspection_fixture(["count.blood", "package.blood"], sources)
+    provide { InspectionSource(project, sources) } {
+        let reply = inspect(retrieval_query("outside secret")?, project)?
+        assert retrieval_paths(reply)?.is_empty()
+        assert reply.contains("\"matched_files\":0,\"omitted_files\":0,\"unmatched_files\":2")
+    }
+    provide { InspectionSource(project, [sources[0].clone(), "changed"]) } {
+        assert (try inspect(retrieval_query("count")?, project)).is_err()
+    }
+    provide { InspectionNeverRead } {
+        let queries = prepare_queries([ReadQuery { id: "stale", operation: .Locate { text: "count" } }], .Some(identity.sha256("other snapshot")))?
+        assert (try inspect(queries, project)).is_err()
+        let invalid = project.clone()
+        invalid.files[0].path = "../outside.blood"
+        assert (try inspect(retrieval_query("count")?, invalid)).is_err()
+    }
+}
+
+test "locate reranks a new question and retains tied archived alternatives" {
+    let paths: Vec<str> = ["archive/due.blood", "export.blood", "live/due.blood", "package.blood"]
+    let sources: Vec<str> = ["namespace sample\npub fn invoice_due() -> bool { true }", "namespace sample\npub fn export_page() -> u64 { 1 }", "namespace sample\npub fn invoice_due() -> bool { false }", "manifest"]
+    let project = inspection_fixture(paths, sources)
+    provide { InspectionSource(project, sources) } {
+        let due = inspect(retrieval_query("invoice due")?, project)?
+        assert retrieval_paths(due)? == ["archive/due.blood", "live/due.blood"]
+        assert due.contains("\"omitted_files\":0")
+        let exports = inspect(retrieval_query("export page")?, project)?
+        assert retrieval_paths(exports)? == ["export.blood"]
+    }
+}
+
+test "locate uses whole case folded words and explicit fallback for short Unicode queries" {
+    assert retrieval_terms("Invoice_due invoice DUE")? == ["invoice", "due"]
+    assert retrieval_has_term("pub fn due_invoice()", "invoice")
+    assert !retrieval_has_term("account discount", "count")
+    assert !retrieval_has_term("invoiceλ", "invoice")
+    assert !retrieval_has_term("café λinvoice", "invoice")
+    assert (try retrieval_query("λ invoice")).is_err()
+    assert (try retrieval_query("λ")).is_err()
+    assert (try retrieval_query("x")).is_err()
+    assert (try retrieval_query("one\ntwo")).is_err()
+    let excess = "aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq"
+    assert (try retrieval_query(excess)).is_err()
+    let reply = inspect_fixture(r#"{"queries":[{"id":"literal","op":"search","text":"λ"}]}"#, ["package.blood", "unicode.blood"], ["manifest", "namespace sample\nλ\n"])?
+    assert reply.contains("\"text\":\"λ\"")
+}
+
+test "locate omits long excerpts whole and binds every reference to its content" {
+    let line = "overdue "
+    for _ in 0..500 { line.push("λ") }
+    let source = "namespace sample\n$line\ninvoice due\n"
+    let file = identity.FileDigest { path: "due.blood", sha256: identity.sha256(source) }
+    let .Some(entry) = retrieval_entry(file, source, retrieval_terms("overdue")?) else { fail Rejected { message: "expected entry" } }
+    assert entry.line == .Some(2) && entry.text.is_empty() && entry.excerpt_omitted
+    assert entry.sha256 == identity.sha256(source)
+    let .Some(best) = retrieval_entry(file, source, retrieval_terms("invoice due overdue")?) else { fail Rejected { message: "expected entry" } }
+    assert best.line == .Some(3) && best.text == "invoice due" && !best.excerpt_omitted
+}
+
+test "locate action shares the exact typed JSON shape and never grants patch admission" {
+    let text = r#"{"op":"locate","path":"","text":"invoice due","before":"","after":"","tests":"","summary":"Locate condition","start_line":0,"line_count":0}"#
+    let prepared = prepare_agent_action(text)?
+    assert prepared.operation == .Inspect { query: .Locate { text: "invoice due" } }
+    assert agent_operation_name(prepared.operation) == "locate"
+    assert agent_operation_action(prepared.operation).text == "invoice due"
+    let patch = AgentOperation.Patch { patch: PatchOperation { path: "invoice.blood", before: "old", after: "new" } }
+    assert !agent_operation_admitted(patch, [])
+    assert agent_operation_admitted(patch, ["invoice.blood"])
+    assert (try prepare_agent_action(text.replace("\"path\":\"\"", "\"path\":\"invoice.blood\""))).is_err()
+    assert (try prepare_agent_action(text.replace("\"line_count\":0", "\"line_count\":1"))).is_err()
+    let query = read_queries(r#"{"queries":[{"id":"l","op":"locate","text":"invoice due"}]}"#)?
+    assert query.operations[0].operation == .Locate { text: "invoice due" }
+}
+
+layer LocateAgent: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let count = calls.fetch_add(1, .Relaxed)
+        let action = match count {
+            0 => {
+                let locate = agent_action("locate")
+                locate.text = "allowed"
+                locate
+            },
+            1 => {
+                assert request.contains("matched_files")
+                assert request.contains("\"read_files\":[]")
+                agent_edit("rules.blood", "v <= 1", "v < 1")
+            },
+            2 => {
+                assert request.contains("read the file before proposing a patch")
+                assert request.contains("\"read_files\":[]")
+                agent_read("rules.blood")
+            },
+            _ => {
+                assert count == 3
+                assert request.contains("\"read_files\":[\"rules.blood\"]")
+                agent_action("finish")
+            }
+        }
+        Completion { model: "offline", content: std.json.encode(action), prompt_tokens: 31, output_tokens: 17 }
+    }
+}
+
+test "agent receives locate evidence but still requires a separate read before patching" {
+    provide { AgentFixtureSource, LocateAgent, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.model_calls == 4 && result.changes.is_empty()
+        assert result.status == "explanation" && result.evidence.is_empty()
+    }
+}
+
+test "locate counts candidates omitted by encoded size and keeps later bounded references" {
+    let component = ""
+    for _ in 0..190 { component.push("a") }
+    let path = "$component/$component/$component/$component/$component/invoice.blood"
+    let source = "invoice"
+    for _ in 0..500 { source.push("\u{0000}") }
+    let paths: Vec<str> = [path, "package.blood", "short.blood"]
+    let sources: Vec<str> = [source, "manifest", "invoice"]
+    let project = inspection_fixture(paths, sources)
+    provide { InspectionSource(project, sources) } {
+        let reply = inspect(retrieval_query("invoice")?, project)?
+        assert retrieval_paths(reply)? == ["short.blood"]
+        assert reply.contains("\"truncated\":true")
+        assert reply.contains("\"matched_files\":2,\"omitted_files\":1,\"unmatched_files\":1")
+    }
+}

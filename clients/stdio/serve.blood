@@ -75,11 +75,12 @@ pub struct Review { changes: Vec<Change>, payload: str }
 pub struct SavedChange { record: str, notice: str = "" }
 
 pub service Approval {
-    fn apply(payload: str) -> SavedChange fails { PromptError }
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange fails { PromptError }
 }
 
 layer NoApproval: Approval {
-    fn apply(payload: str) -> SavedChange fails { PromptError } {
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange fails { PromptError } {
+        permit.discard()
         fail PromptError { message: "This connection cannot apply a review." }
     }
 }

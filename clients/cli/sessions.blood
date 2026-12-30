@@ -1,0 +1,135 @@
+namespace dyotcli
+
+priv fn has_session_directory(args: [str]) -> bool {
+    let index = 1u64
+    while index < args.len() {
+        let flag = args[index]
+        if flag == "--session-dir" { return true }
+        if flag.starts_with("--") && !(flag == "--json" || flag == "--read-only" || flag == "--pick" || flag == "--review" || flag == "--agent" || flag == "--allow-model-switch") { index += 2 }
+        else { index += 1 }
+    }
+    false
+}
+
+priv fn session_command(mode: Mode) -> bool { mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor }
+
+priv fn session_flag(mode: Mode, flag: str) -> bool {
+    match flag {
+        "--session-dir" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover | .Acp | .Tui,
+        "--offset" => mode is .Show | .Sessions,
+        "--request-id" => mode is .Run | .Solve | .Apply | .Show | .Fork,
+        "--scope" => mode is .Run | .Solve | .Apply | .Recover | .Acp | .Stop | .Fork | .Tui,
+        "--revision" => mode is .Run | .Solve | .Apply | .Recover | .Stop | .Fork,
+        "--resume" => mode is .Run | .Solve | .Apply | .Recover | .Tui,
+        "--json" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover,
+        "--read-only" => mode is .Run | .Solve | .Acp,
+        _ => false
+    }
+}
+
+priv fn is_session_uuid(value: str) -> bool {
+    if value.len() != 36 || value.byte(14) != 52 { return false }
+    let variant = value.byte(19)
+    if variant != 56 && variant != 57 && variant != 97 && variant != 98 { return false }
+    for index in 0..36 {
+        let byte = value.byte(index)
+        if index == 8 || index == 13 || index == 18 || index == 23 {
+            if byte != 45 { return false }
+        } else if !std.text.is_ascii_digit(byte) && (byte < 97 || byte > 102) { return false }
+    }
+    true
+}
+
+priv fn session_revision(value: str) -> u64 fails { Invalid } {
+    let invalid = Invalid { message: "--revision must be a decimal integer from 1 through ${runtime.MAX_SESSION_REVISION}." }
+    if value.is_empty() { fail invalid }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(byte) { fail invalid.clone() }
+    }
+    if value.len() > 1 && value.byte(0) == 48 { fail invalid.clone() }
+    let revision = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail invalid.clone() } }
+    if revision == 0 || revision > runtime.MAX_SESSION_REVISION { fail invalid }
+    revision
+}
+
+priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Invalid } {
+    let persistent = !options.session_dir.is_empty()
+    if persistent && (!is_absolute(options.session_dir) || options.session_dir == "/" || options.session_dir.len() > 4096) {
+        fail Invalid { message: "--session-dir must name an absolute physical directory without aliases." }
+    }
+    for value in [options.scope.clone(), options.objective.clone()] {
+        if !value.is_empty() && !is_session_uuid(value) {
+            fail Invalid { message: "Session scope and objective identifiers must be lowercase version 4 UUIDs." }
+        }
+    }
+    if !options.request_id.is_empty() && !runtime.valid_request_key(options.request_id) {
+        fail Invalid { message: "--request-id must use 1 through ${runtime.MAX_REQUEST_ID_BYTES} ASCII letters, digits, dots, underscores or hyphens." }
+    }
+    if !persistent {
+        if options.json && options.mode != .Doctor {
+            fail Invalid { message: "This command uses --json only with a session directory." }
+        }
+        if options.mode == .Recover && (!options.compiler.is_empty() || !options.scratch.is_empty()) {
+            fail Invalid { message: "Recovery uses --compiler and --scratch only with a session directory." }
+        }
+        for flag in ["--request-id", "--scope", "--revision", "--resume", "--read-only"] {
+            if seen.contains(flag) { fail Invalid { message: "Session options require --session-dir." } }
+        }
+        if options.stdin_prompt { fail Invalid { message: "Stdin task input requires --session-dir." } }
+        if session_command(options.mode) && options.mode != .Doctor {
+            fail Invalid { message: "This session command requires --session-dir." }
+        }
+        if options.mode == .Tui { fail Invalid { message: "The terminal client requires --session-dir." } }
+        return
+    }
+    if options.mode == .Init {
+        if options.root.is_empty() || !is_absolute(options.root) || options.root == "/" {
+            fail Invalid { message: "init requires an absolute physical project directory in --root." }
+        }
+    }
+    if options.mode is .Show | .Resume | .Fork | .Stop {
+        if options.mode == .Show {
+            if options.objective.is_empty() == options.request_id.is_empty() {
+                fail Invalid { message: "show requires one objective or --request-id." }
+            }
+        } else if options.objective.is_empty() {
+            fail Invalid { message: "This command requires an objective identifier." }
+        }
+    }
+    if options.mode is .Stop | .Fork {
+        if options.scope.is_empty() || options.revision == 0 {
+            fail Invalid { message: "Session mutation requires --scope and --revision." }
+        }
+        if options.mode == .Fork && options.request_id.is_empty() {
+            fail Invalid { message: "fork requires --request-id." }
+        }
+    }
+    if options.mode == .Tui && options.scope.is_empty() { fail Invalid { message: "The terminal client requires --scope." } }
+    if options.mode == .Tui && options.live_catalog { fail Invalid { message: "The terminal client requires the bundled model catalog." } }
+    if options.mode == .Acp {
+        if options.live_catalog { fail Invalid { message: "Persistent ACP requires the bundled model catalog." } }
+        if !options.agent || options.scope.is_empty() {
+            fail Invalid { message: "Persistent ACP requires --agent and --scope." }
+        }
+    }
+    if options.mode == .Recover && (options.scope.is_empty() || options.objective.is_empty() || options.revision == 0) {
+        fail Invalid { message: "Retained recovery requires --scope, --resume and --revision." }
+    }
+    if options.mode is .Solve | .Apply {
+        if options.request_id.is_empty() || options.scope.is_empty() {
+            fail Invalid { message: "Persistent work requires --request-id and --scope." }
+        }
+        if options.objective.is_empty() != (options.revision == 0) {
+            fail Invalid { message: "Continuation requires both --resume and --revision." }
+        }
+        if options.mode == .Apply && options.objective.is_empty() {
+            fail Invalid { message: "Persistent apply requires --resume and --revision." }
+        }
+        if options.pick || options.review || options.live_catalog {
+            fail Invalid { message: "Persistent work excludes --pick, --review and --catalog live." }
+        }
+        if options.mode == .Solve && options.stdin_prompt == !options.prompt.is_empty() {
+            fail Invalid { message: "Persistent solve requires exactly one --prompt or stdin operand -." }
+        }
+    }
+}

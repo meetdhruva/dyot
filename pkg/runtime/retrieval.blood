@@ -1,0 +1,114 @@
+namespace runtime
+
+priv const MAX_RETRIEVAL_TERMS: u64 = 16
+priv const MAX_RETRIEVAL_FILES: u64 = 8
+priv const MAX_RETRIEVAL_LINE_BYTES: u64 = 512
+
+@derive(std.Json)
+priv struct RetrievalEntry {
+    path: str
+    sha256: str
+    line: Option<u64>
+    text: str
+    matched_terms: Vec<str>
+    path_terms: Vec<str>
+    excerpt_omitted: bool
+}
+
+priv fn retrieval_word(byte: u8) -> bool {
+    (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte >= 128
+}
+
+priv fn retrieval_terms(text: str) -> Vec<str> fails { Rejected } {
+    for index in 0..text.len() {
+        if text.byte(index) >= 128 { reject("locate requires ASCII words. Use literal search for Unicode symbols")? }
+    }
+    let lower = std.text.ascii_lower_str(text)
+    let terms: Vec<str> = []
+    let start: u64 = 0
+    let offset: u64 = 0
+    while offset <= lower.len() {
+        if offset < lower.len() && retrieval_word(lower.byte(offset)) { offset += 1; continue }
+        if offset - start >= 2 {
+            let term = lower[start..offset].clone()
+            if !terms.contains(term) {
+                if terms.len() == MAX_RETRIEVAL_TERMS { reject("locate accepts at most $MAX_RETRIEVAL_TERMS distinct ASCII words. Shorten the query or use literal search")? }
+                terms.push(move term)
+            }
+        }
+        offset += 1
+        start = offset
+    }
+    if terms.is_empty() { reject("locate requires an ASCII word of at least two bytes. Use literal search for short or Unicode symbols")? }
+    move terms
+}
+
+priv fn retrieval_has_term(text: str, term: str) -> bool {
+    let offset: u64 = 0
+    while offset < text.len() {
+        let found = text.find_from(term, offset) catch { std.NotFound { .. } => return false }
+        let end = found + term.len()
+        if (found == 0 || !retrieval_word(text.byte(found - 1))) && (end == text.len() || !retrieval_word(text.byte(end))) { return true }
+        offset = found + 1
+    }
+    false
+}
+
+priv fn retrieval_matches(text: str, terms: Vec<str>) -> Vec<str> {
+    let matched: Vec<str> = []
+    for term in terms { if retrieval_has_term(text, term) { matched.push(term.clone()) } }
+    move matched
+}
+
+priv fn retrieval_entry(file: identity.FileDigest, source: str, terms: Vec<str>) -> Option<RetrievalEntry> {
+    let lower = std.text.ascii_lower_str(source)
+    let path_terms = retrieval_matches(std.text.ascii_lower_str(file.path), terms)
+    let matched = retrieval_matches(lower, terms)
+    for term in path_terms { if !matched.contains(term) { matched.push(term.clone()) } }
+    if matched.is_empty() { return .None }
+    let entry = RetrievalEntry { path: file.path.clone(), sha256: file.sha256.clone(), line: .None, text: "", matched_terms: move matched, path_terms: move path_terms, excerpt_omitted: false }
+    let offset: u64 = 0
+    let number: u64 = 0
+    let best: u64 = 0
+    while offset < source.len() {
+        let start = offset
+        let end = source.find_from("\n", offset) catch { std.NotFound { .. } => source.len() }
+        offset = if end < source.len() { end + 1 } else { end }
+        number += 1
+        let line_end = if end > start && source.byte(end - 1) == 13 { end - 1 } else { end }
+        let matches = retrieval_matches(lower[start..line_end], terms).len()
+        if matches > best {
+            best = matches
+            entry.line = .Some(number)
+            entry.excerpt_omitted = line_end - start > MAX_RETRIEVAL_LINE_BYTES
+            entry.text = if entry.excerpt_omitted { "" } else { source[start..line_end].clone() }
+        }
+    }
+    .Some(move entry)
+}
+
+priv fn inspection_locate(text: str, project: identity.ProjectInputs, sources: Vec<str>) -> InspectionEntries fails { Rejected } {
+    let terms = retrieval_terms(text)?
+    let candidates: Vec<RetrievalEntry> = []
+    let scanned_bytes: u64 = 0
+    for index in 0..project.files.len() {
+        scanned_bytes += sources[index].len()
+        if retrieval_entry(project.files[index], sources[index], terms) is .Some(entry) { candidates.push(move entry) }
+    }
+    candidates.sort_by { a, b =>
+        if a.matched_terms.len() > b.matched_terms.len() { .Less }
+        else if a.matched_terms.len() < b.matched_terms.len() { .Greater }
+        else if a.path_terms.len() > b.path_terms.len() { .Less }
+        else if a.path_terms.len() < b.path_terms.len() { .Greater }
+        else { std.text.cmp(a.path, b.path) }
+    }
+    let entries = InspectionEntries { encoded: "", count: 0, truncated: false }
+    for index in 0..candidates.len() {
+        if entries.count == MAX_RETRIEVAL_FILES { break }
+        entries = append_inspection_entry(move entries, std.json.encode(candidates[index]))
+    }
+    let omitted = candidates.len() - entries.count
+    entries.truncated = omitted > 0
+    entries.metadata = ",\"terms\":${std.json.encode(terms)},\"scanned_files\":${project.files.len()},\"scanned_bytes\":$scanned_bytes,\"matched_files\":${candidates.len()},\"omitted_files\":$omitted,\"unmatched_files\":${project.files.len() - candidates.len()},\"fallback\":\"search\""
+    move entries
+}

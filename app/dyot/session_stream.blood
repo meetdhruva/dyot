@@ -1,0 +1,34 @@
+namespace dyot
+
+priv const TRANSFER_INTERVAL_NS: u64 = 250000000
+
+layer QuietTransfers: inferencehttp.StreamEvents {
+    fn observe(progress: hosted.StreamProgress) {}
+}
+
+priv fn announce_transfer(last: std.sync.Atomic<u64>, now: u64) -> bool {
+    let previous = last.load(.Relaxed)
+    if previous > 0 && now >= previous && now - previous < TRANSFER_INTERVAL_NS { return false }
+    last.store(now, .Relaxed)
+    true
+}
+
+layer PrintTransfers: inferencehttp.StreamEvents needs { std.sys.Stdio, std.sys.Clock } {
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn observe(progress: hosted.StreamProgress) {
+        if !announce_transfer(last, std.sys.Clock.now()) { return }
+        print_result("{\"format_version\":1,\"kind\":\"transfer\",\"received_bytes\":${progress.received_bytes},\"events\":${progress.events}}") catch {
+            std.sys.IoError { .. } => { return }
+        }
+    }
+}
+
+layer TerminalTransfers(progress: InteractiveProgress): inferencehttp.StreamEvents needs { terminal.TermWakeSys, std.sys.Clock } {
+    let last: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn observe(measurement: hosted.StreamProgress) {
+        if !announce_transfer(last, std.sys.Clock.now()) { return }
+        let _ = progress.emit(.Usage("Receiving reply   ${measurement.received_bytes} bytes   ${measurement.events} events"))
+    }
+}

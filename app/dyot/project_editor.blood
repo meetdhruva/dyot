@@ -8,8 +8,10 @@ priv fn project_answer(offer: runtime.ProjectOffer) -> acpstdio.Answer {
     }
     message.push("\n\nModel summary ${preview_value(offer.summary, 0)}")
     message.push("\n\nModel ${preview_value(offer.model, 0)}. Requests made ${offer.model_calls}.")
+    message.push("\n\nContext ${offer.context.requests} requests, ${offer.context.request_bytes} request bytes, ${offer.context.compacted_requests} compacted requests, ${offer.context.omitted_observations} omitted observations, ${offer.context.repeated_observations} repeated observations. Bytes exclude provider framing.")
     let review: Option<acpstdio.Review> = .None
     if offer.review is .Some(plan) {
+        if !plan.required_verifier_sha256.is_empty() { message.push("\n\nVerifier proof SHA-256 ${plan.required_verifier_sha256}") }
         let changes: Vec<acpstdio.Change> = []
         for change in plan.changes {
             changes.push(acpstdio.Change {
@@ -60,13 +62,13 @@ layer ProjectEditor(paths: ProjectPaths, session: inferencehttp.Session, selecta
 }
 
 layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
-    needs { std.os.Libc, std.sys.Process }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 {
-    fn apply(payload: str) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
         let offer = std.json.decode<runtime.ProjectOffer>(payload) catch {
-            std.json.Bad { .. } => fail acpstdio.PromptError { message: "Incomplete editor review." }
+            std.json.Bad { .. } => { permit.discard(); fail acpstdio.PromptError { message: "Incomplete editor review." } }
         }
-        let saved = write_reviewed(paths, payload, offer.approval_sha256, .InProcess) catch {
+        let saved = write_reviewed(paths, payload, offer.approval_sha256, .InProcess, move permit) catch {
             runtime.Rejected { message } => fail acpstdio.PromptError { message }
         }
         let location = escape_markdown_json(std.json.encode(std.path.join(saved.recovery, "review.json")))
@@ -75,7 +77,7 @@ layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
 }
 
 layer VerifyEditorChanges(paths: ProjectPaths): acpstdio.Confirmation
-    needs { std.os.Libc, std.sys.Process }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 {
     fn confirm(record: str) -> str fails { acpstdio.PromptError } {
         let pending = std.json.decode<SaveResult>(record) catch {
@@ -85,19 +87,5 @@ layer VerifyEditorChanges(paths: ProjectPaths): acpstdio.Confirmation
             runtime.Rejected { message } => fail acpstdio.PromptError { message }
         }
         "Verified ${saved.changed_files.len()} saved files. All ${saved.evidence.tests.len()} tests passed on saved inputs. Recovery copies are in ${preview_value(saved.recovery, 0)}.\n\n```json\n${escape_markdown_json(std.json.encode(saved))}\n```"
-    }
-}
-
-priv fn serve_project(options: dyotcli.Options, session: inferencehttp.Session)
-    needs { std.sys.Stdio, std.sys.Poll, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
-    fails { hosted.InvalidSelection, std.sys.IoError, acpstdio.InvalidRoot }
-{
-    let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(session.selection())?) } else { .None }
-    let paths = project_paths(options)
-    provide { ProjectEditor(paths, session, options.allow_model_switch), SaveEditorChanges(paths), VerifyEditorChanges(paths) } {
-        acpstdio.serve_project_agent(options.root, menu) catch {
-            acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot build valid model options for this session." },
-            _ => ?
-        }
     }
 }

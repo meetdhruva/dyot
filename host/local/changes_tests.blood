@@ -164,11 +164,13 @@ test "restart recovery validates the approved digest copies and active writer lo
         let dir = open_root(root)?
         defer std.os.DirFd.close_quiet(move dir)
         {
+        let writer = acquire_checkout(root)?
+        defer release_checkout(move writer)
         let lock = begin_application(dir, project, journal, changes, "{\"approved\":true}")?
         defer std.os.close_quiet(move lock)
         let inactive: Option<()> = try require_idle_project(root)
         assert inactive.is_none()
-        apply_project_changes(project, root, recovery, changes)?
+        apply_project_changes(project, root, recovery, changes, writer)?
         let blocked: Option<()> = try project.rollback_reviewed(root, changes)
         assert blocked.is_none()
         assert read_source(root, "rule.blood", 1024)? == changes[0].after

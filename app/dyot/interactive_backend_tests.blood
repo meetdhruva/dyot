@@ -1,0 +1,128 @@
+namespace dyot
+
+test "persistent terminal previews the shared session without credentials or new inference" {
+    provide { std.os.Libc, std.sys.Host, QuietProgress, ReadThenExplain, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "bridge-project")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "bridge-records")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "bridge-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let options = dyotcli.parse(["--help"])?
+        options.mode = .Tui
+        options.root = project.clone()
+        options.scratch = scratch.clone()
+        options.compiler = std.os.physical_path("/usr/bin/true")?
+        options.provider = "opencode-go"
+        let paths = project_paths(options)
+        let result = investigate_session(store, paths, runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "seed", input_sha256: identity.sha256("seed"), task: "Explain", route: "offline", read_only: true }, 4096) catch { runtime.Rejected { message } => { assert message == "no error expected"; return } }
+        let before_events = sessionstore.history(store, result.state.objective_id, 0)?.len()
+        let initial = hosted.resolve(preferences(options))?
+        let request_cache = std.sync.Mutex.new<InteractiveDispatch>(InteractiveDispatch {})
+        provide { PersistentInteractive(options, store, initial, .None, move request_cache) } {
+            let empty = InteractiveWork.initial()?
+            assert empty.context.objective_id.is_empty()
+            let preview = InteractiveWork.inspect(empty.context, result.state.objective_id) catch { InteractiveFailure { message } => { assert message == "no inspect error expected"; return } }
+            assert preview.context.revision == result.state.revision
+            let accepted = InteractiveWork.accept(preview.context, preview.context.session_id) catch { InteractiveFailure { message } => { assert message == "no accept error expected"; return } }
+            assert accepted.review_id.is_empty()
+            assert sessionstore.show(store, result.state.objective_id)?.model_calls == 2
+            assert sessionstore.history(store, result.state.objective_id, 0)?.len() == before_events
+        }
+    }
+}
+
+
+test "persistent terminal exact review escapes every whitespace and control" {
+    let text = "  before\t\r\n\\\"\u{1b}\u{202e} after  "
+    let encoded = backend_exact(text)
+    assert encoded.starts_with("\"  before")
+    assert encoded.ends_with(" after  \"")
+    assert encoded.contains("\\t\\r\\n")
+    assert encoded.contains("\\u001b") && encoded.contains("\\u202e")
+    assert !encoded.contains("\u{1b}") && !encoded.contains("\u{202e}")
+    assert std.json.decode<str>(encoded)? == text
+}
+
+
+test "terminal reconciliation requires the exact admitted request and settled effect" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "steer-project")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "steer-records")?
+        defer std.os.remove_all(records)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let digest = identity.sha256("first input")
+        let command = runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "first-input", input_sha256: digest.clone(), task: "Repair", route: "offline", project_sha256: localfiles.capture_declared(project)?.manifest().digest() }
+        let request = InteractiveRequest { context: InteractiveContext { route_id: "offline" }, action: .Run("Repair"), dispatch_id: 7 }
+        let dispatched = InteractiveDispatch { dispatch_id: 7, request_id: command.request_id.clone(), input_sha256: digest.clone() }
+        assert (try backend_reconcile(store, request, dispatched)).is_err()
+        let admitted = seed_terminal_dispatch(store, command)?
+        scope {
+            let writer = sessionstore.acquire(store)?
+            defer sessionstore.Writer.release(move writer)
+            assert backend_reconcile(store, request, dispatched)?.reconciled_dispatch_id == 0
+        }
+        let ready = backend_reconcile(store, request, dispatched)?
+        assert ready.reconciled_dispatch_id == 7
+        assert ready.context.objective_id == admitted.objective_id && ready.context.session_id == admitted.session_id
+        assert ready.context.revision == 1 && ready.context.binding_id.is_empty()
+        let options = dyotcli.parse(["--help"])?
+        options.provider = "opencode-go"
+        let selection = hosted.resolve(preferences(options))?
+        let cache = std.sync.Mutex.new<InteractiveDispatch>(dispatched.clone())
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        defer { output.close(); std.sync.Channel.release(move output) }
+        provide { PersistentInteractive(options, store, selection, .None, move cache) } {
+            let controller = InteractiveController { snapshot: InteractiveWork.initial()? }
+            controller.snapshot.task_text = "Repair"
+            assert controller.snapshot.context.objective_id.is_empty()
+            assert interactive_command(mut controller, .Steer("Preserve the public interface"), true, output, wake.waker())
+            interactive_reconcile(mut controller, request, output, wake.waker())
+            let .Some(correction) = controller.next_request else { assert false; return }
+            assert correction.context == controller.snapshot.context
+            assert correction.context.objective_id == admitted.objective_id
+            assert correction.context.session_id == admitted.session_id
+            assert correction.action == .Run("Original task:\nRepair\n\nCorrection:\nPreserve the public interface")
+        }
+        let stale = dispatched.clone()
+        stale.dispatch_id = 6
+        assert (try backend_reconcile(store, request, stale)).is_err()
+        stale.dispatch_id = 7
+        stale.input_sha256 = identity.sha256("other input")
+        assert (try backend_reconcile(store, request, stale)).is_err()
+        let switched = request.clone()
+        switched.context.session_id = "other-session"
+        switched.context.objective_id = "other-objective"
+        assert (try backend_reconcile(store, switched, dispatched)).is_err()
+        let held = sessionstore.record(store, admitted, .Reserve(80))?
+        let unresolved = backend_reconcile(store, request, dispatched)?
+        assert unresolved.reconciled_dispatch_id == 0
+        let settled = sessionstore.record(store, held, .Settle(inference.TokenUsage { input_tokens: 10, output_tokens: 5 }))?
+        assert backend_reconcile(store, request, dispatched)?.reconciled_dispatch_id == 7
+        let next = command.clone()
+        next.request_id = "later-input"
+        next.input_sha256 = identity.sha256("later input")
+        next.objective_id = settled.objective_id.clone()
+        next.expected_revision = settled.revision
+        scope {
+            let writer = sessionstore.acquire(store)?
+            defer sessionstore.Writer.release(move writer)
+            let _ = sessionstore.admit(store, writer, next)?
+        }
+        assert (try backend_reconcile(store, request, dispatched)).is_err()
+    }
+}
+
+
+priv fn seed_terminal_dispatch(store: sessionstore.Store, command: runtime.SessionRequest) -> runtime.SessionState
+needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected } {
+    let writer = sessionstore.acquire(store)?
+    defer sessionstore.Writer.release(move writer)
+    sessionstore.admit(store, writer, command)?.state
+}

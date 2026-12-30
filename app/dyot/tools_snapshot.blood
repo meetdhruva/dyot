@@ -1,0 +1,43 @@
+namespace dyot
+
+priv fn tool_snapshot_directory(move directory: std.os.DirFd, parts: Vec<str>, index: u64) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    if index + 1 == parts.len() { return move directory }
+    let next = directory.open_dir_at_nofollow(parts[index]) catch {
+        std.os.Errno { code } => {
+            std.os.DirFd.close_quiet(move directory)
+            fail std.os.Errno { code }
+        }
+    }
+    std.os.DirFd.close_quiet(move directory)
+    tool_snapshot_directory(move next, parts, index + 1)?
+}
+
+priv fn read_tool_snapshot(path: str) -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
+    if !path.starts_with("/") || path.contains("\u{0}") || path.len() > 4096 { fail std.os.Errno { code: std.os.EINVAL } }
+    let parts = path.split("/")
+    if parts.len() < 2 || parts.len() > 128 { fail std.os.Errno { code: std.os.EINVAL } }
+    for i in 1..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." || parts[i].contains("\\") { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+    let dir = std.os.DirFd.open_dir_nofollow("/")?
+    let root = tool_snapshot_directory(move dir, parts, 1)?
+    defer std.os.DirFd.close_quiet(move root)
+    let fd = root.open_at_bytes(std.bytes.of_str(parts[parts.len() - 1]), std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move fd)
+    let before = fd.fstat()?
+    if (std.sys.stat_mode(before).to_u32() & 61440) != 32768 || std.sys.stat_size(before) < 0 || std.sys.stat_size(before) > 65536 { fail std.os.Errno { code: std.os.EINVAL } }
+    let bytes = Vec.filled<u8>(65537, 0)
+    let used = 0u64
+    loop {
+        let count = fd.read(mut bytes.items.slice_mut(used, bytes.len()))?
+        used += count
+        if used > 65536 { fail std.os.Errno { code: std.os.EINVAL } }
+        if count == 0 { break }
+    }
+    if std.sys.stat_meta(before) != std.sys.stat_meta(fd.fstat()?) { fail std.os.Errno { code: std.os.EINVAL } }
+    std.text.from_utf8(bytes.slice(0, used))?
+}
+
+priv fn tool_snapshot(path: str) -> str needs { std.os.Libc } fails { runtime.Rejected } {
+    read_tool_snapshot(path) catch { _ => fail runtime.Rejected { message: "cannot read a bounded unchanged snapshot through real directories" } }
+}

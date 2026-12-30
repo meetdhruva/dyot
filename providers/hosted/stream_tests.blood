@@ -1,0 +1,256 @@
+namespace hosted
+
+priv fn chat_stream(content: str = "proposal") -> str {
+    let chosen = default_selection(.OpenCodeGo) catch { InvalidSelection { .. } => { assert false; return "" } }
+    let model = std.json.encode(chosen.model_id())
+    let prefix = "{\"id\":\"turn-1\",\"object\":\"chat.completion.chunk\",\"model\":$model,"
+    "data: ${prefix}\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":${std.json.encode(content)},\"reasoning_content\":\"hidden thought\"},\"finish_reason\":null}],\"usage\":null}\n\ndata: ${prefix}\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":null}\n\ndata: ${prefix}\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9,\"prompt_cache_hit_tokens\":3,\"prompt_cache_miss_tokens\":4,\"completion_tokens_details\":{\"reasoning_tokens\":1}}}\n\ndata: [DONE]\n\n"
+}
+
+priv fn stream_event(kind: str, body: str) -> str { "event: $kind\ndata: $body\n\n" }
+
+priv fn messages_stream(content: str = "proposal", include_answer: bool = true) -> str {
+    let model = "claude-haiku-5-5"
+    let data = stream_event("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"$model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":7,\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":5,\"output_tokens\":1}}}")
+    data.push(stream_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#))
+    data.push(stream_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden thought"}}"#))
+    data.push(stream_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"private signature"}}"#))
+    data.push(stream_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#))
+    if include_answer {
+        data.push(stream_event("content_block_start", r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#))
+        data.push(stream_event("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":${std.json.encode(content)}}}"))
+        data.push(stream_event("content_block_stop", r#"{"type":"content_block_stop","index":1}"#))
+    }
+    data.push(stream_event("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2,"output_tokens_details":{"thinking_tokens":1}}}"#))
+    data.push(stream_event("message_stop", r#"{"type":"message_stop"}"#))
+    move data
+}
+
+priv fn responses_stream(content: str = "proposal") -> str {
+    let final = responses_body().replace("\"type\":\"message\"", "\"id\":\"text-1\",\"type\":\"message\"").replace("\"object\":\"response\"", "\"id\":\"resp-1\",\"object\":\"response\"").replace("proposal", content)
+    let data = stream_event("response.created", r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp-1","object":"response","status":"in_progress","model":"gpt-6.2-sol"}}"#)
+    data.push(stream_event("response.output_item.added", r#"{"type":"response.output_item.added","sequence_number":1,"output_index":1,"item":{"id":"text-1","type":"message","role":"assistant","content":[],"status":"in_progress"}}"#))
+    data.push(stream_event("response.output_text.delta", "{\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"text-1\",\"output_index\":1,\"content_index\":0,\"delta\":${std.json.encode(content)}}"))
+    data.push(stream_event("response.output_text.done", "{\"type\":\"response.output_text.done\",\"sequence_number\":3,\"item_id\":\"text-1\",\"output_index\":1,\"content_index\":0,\"text\":${std.json.encode(content)}}"))
+    data.push(stream_event("response.completed", "{\"type\":\"response.completed\",\"sequence_number\":4,\"response\":$final}"))
+    move data
+}
+
+priv fn decode_fragmented(selection: Selection, wire: str, size: u64) -> StreamDecoder fails { Error } {
+    let decoder = StreamDecoder.new(selection)
+    let bytes = std.bytes.of_str(wire)
+    let at = 0u64
+    while at < bytes.len() {
+        let end = if size > bytes.len() - at { bytes.len() } else { at + size }
+        decoder.feed(bytes[at..end])?
+        at = end
+    }
+    move decoder
+}
+
+test "all supported routes select streaming without altering task or schema bytes" {
+    let schema = r#"{"type":"object","properties":{"stream":{"const":false}},"additionalProperties":false}"#
+    for selection in [
+        default_selection(.OpenCodeGo)?,
+        default_selection(.Anthropic)?,
+        resolve(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" })?,
+        responses_selection("medium", "768")?
+    ] {
+        let body = encode_stream_request(selection, "policy", "task", schema)?
+        let root = std.json.Cursor.new(std.bytes.of_str(body))
+        assert root.field("stream")?.as_bool()?
+        assert root.field("model")?.as_str()? == selection.model_id()
+        if selection.protocol() != .Responses { assert root.field("max_tokens")?.as_u64()? == 768 }
+        if selection.protocol() == .ChatCompletions {
+            assert root.field("stream_options")?.field("include_usage")?.as_bool()?
+        }
+        if selection.protocol() == .Messages {
+            assert root.field("output_config")?.field("format")?.field("schema")?.field("properties")?.field("stream")?.field("const")?.as_bool()? == false
+        }
+    }
+}
+
+test "every byte split preserves UTF8 content and normalized cached reasoning usage" {
+    for protocol in 0u64..3 {
+        let selection = if protocol == 0 { default_selection(.OpenCodeGo)? } else if protocol == 1 { default_selection(.Anthropic)? } else { responses_selection("medium", "768")? }
+        let wire = if protocol == 0 { chat_stream("λ🙂") } else if protocol == 1 { messages_stream("λ🙂") } else { responses_stream("λ🙂") }
+        let bytes = std.bytes.of_str(wire)
+        for split in 0..bytes.len() {
+            let decoder = StreamDecoder.new(selection)
+            decoder.feed(bytes[0..split])?
+            decoder.feed(bytes[split..bytes.len()])?
+            let reply = decoder.finish()?
+            assert reply.content == "λ🙂" && reply.output_tokens == 2
+            assert reply.prompt_tokens == if protocol == 1 { 15 } else { 7 }
+            let progress = decoder.progress()
+            assert progress.received_bytes == bytes.len() && progress.usage_final && progress.terminal_seen
+            let .Some(usage) = progress.usage else { assert false; return }
+            assert usage.cached_input_tokens == .Some(if protocol == 1 { 5 } else { 3 })
+            assert usage.reasoning_tokens == .Some(1)
+        }
+    }
+}
+
+test "stream transport chunk sizes and SSE line endings preserve the result" {
+    for size in [1u64, 2, 7, 31, 4096] {
+        assert decode_fragmented(default_selection(.OpenCodeGo)?, chat_stream().replace("\n", "\r\n"), size)?.finish()?.content == "proposal"
+        assert decode_fragmented(default_selection(.Anthropic)?, messages_stream().replace("\n", "\r"), size)?.finish()?.content == "proposal"
+        assert decode_fragmented(responses_selection("medium", "768")?, responses_stream(), size)?.finish()?.content == "proposal"
+    }
+    let wire = ": keep alive\nid: turn\nretry: 10\n${chat_stream()}"
+    assert decode_fragmented(default_selection(.OpenCodeGo)?, wire, 1)?.finish()?.content == "proposal"
+}
+
+test "partial output cannot become a completed reply and final usage remains observable" {
+    let selection = default_selection(.OpenCodeGo)?
+    let incomplete = chat_stream().replace("data: [DONE]\n\n", "")
+    let decoder = decode_fragmented(selection, incomplete, 5)?
+    assert decoder.progress().usage_final && !decoder.progress().terminal_seen
+    assert (try decoder.finish()).is_err()
+    for wire in [
+        chat_stream().replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\""),
+        messages_stream().replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"max_tokens\""),
+        responses_stream().replace("response.completed", "response.incomplete")
+    ] {
+        let selected = if wire.starts_with("data:") { default_selection(.OpenCodeGo)? } else if wire.contains("message_start") { default_selection(.Anthropic)? } else { responses_selection("medium", "768")? }
+        let partial = decode_fragmented(selected, wire, 17)?
+        assert partial.progress().usage_final && partial.progress().usage.is_some()
+        assert (try partial.finish()).is_err()
+    }
+}
+
+test "thinking can exhaust the output budget with final usage and no answer" {
+    let wire = messages_stream("", false).replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"max_tokens\"")
+    let selection = default_selection(.Anthropic)?
+    let decoder = decode_fragmented(selection, wire, 1)?
+    let usage = decoder.final_usage()?
+    assert usage.input_tokens == 15 && usage.cached_input_tokens == .Some(5)
+    assert usage.output_tokens == 2 && usage.reasoning_tokens == .Some(1)
+    assert decoder.progress().terminal_seen && (try decoder.finish()).is_err()
+    let partial = decode_fragmented(selection, wire.replace(stream_event("message_stop", r#"{"type":"message_stop"}"#), ""), 4)?
+    assert (try partial.final_usage()).is_err()
+}
+
+test "streams reject changed identities duplicate data refusals tools and missing usage" {
+    let selection = default_selection(.OpenCodeGo)?
+    for wire in [
+        chat_stream().replace("turn-1", ""),
+        chat_stream().replace("deepseek-v4.1-flash", "other"),
+        chat_stream().replace("\"index\":0", "\"index\":1"),
+        chat_stream().replace("\"role\":\"assistant\"", "\"role\":\"user\""),
+        chat_stream().replace("\"content\":\"proposal\"", "\"content\":\"proposal\",\"tool_calls\":[]"),
+        chat_stream().replace("\"content\":\"proposal\"", "\"content\":\"proposal\",\"refusal\":\"declined\""),
+        chat_stream().replace("\"total_tokens\":9", "\"total_tokens\":10"),
+        chat_stream().replace("\"prompt_cache_hit_tokens\":3", "\"prompt_cache_hit_tokens\":8"),
+        chat_stream().replace("\"reasoning_tokens\":1", "\"reasoning_tokens\":8"),
+        chat_stream().replace("data: [DONE]", "data: {}"),
+        "${chat_stream()}data: {}\n\n",
+        chat_stream().replace("\"prompt_tokens\":7", "\"prompt_tokens\":7,\"prompt_tokens\":7")
+    ] {
+        let result: Option<Reply> = try { decode_fragmented(selection, wire, 3)?.finish()? }
+        assert result.is_none()
+    }
+    for wire in [
+        messages_stream().replace("\"index\":1", "\"index\":2"),
+        messages_stream().replace("text_delta", "input_json_delta"),
+        messages_stream().replace("message_stop", "message_delta"),
+        messages_stream().replace("\"output_tokens\":2", "\"output_tokens\":0"),
+        responses_stream().replace("\"sequence_number\":2", "\"sequence_number\":5"),
+        responses_stream().replace("\"item_id\":\"text-1\"", "\"item_id\":\"text-2\""),
+        responses_stream().replace("response.output_text.delta", "response.refusal.delta")
+    ] {
+        let selected = if wire.contains("message_start") { default_selection(.Anthropic)? } else { responses_selection("medium", "768")? }
+        let result: Option<Reply> = try { decode_fragmented(selected, wire, 7)?.finish()? }
+        assert result.is_none()
+    }
+}
+
+test "final output limit retains known usage while rejecting the response" {
+    let selection = default_selection(.OpenCodeGo)?
+    let wire = chat_stream().replace("\"completion_tokens\":2", "\"completion_tokens\":900").replace("\"total_tokens\":9", "\"total_tokens\":907")
+    let decoder = decode_fragmented(selection, wire, 7)?
+    let .Some(usage) = decoder.progress().usage else { assert false; return }
+    assert usage.input_tokens == 7 && usage.output_tokens == 900
+    let .Err(Error.OutputLimitExceeded { limit, prompt_tokens, output_tokens }) = try decoder.finish() else { assert false; return }
+    assert limit == 768 && prompt_tokens == 7 && output_tokens == 900
+}
+
+test "bounded framing refuses oversized lines and malformed UTF8 without releasing text" {
+    let decoder = StreamDecoder.new(default_selection(.OpenCodeGo)?)
+    let oversized = Vec.filled<u8>(MAX_STREAM_LINE_BYTES + 1, 97)
+    assert (try decoder.feed(oversized.view_of())) is .Err(Error.Limit)
+    let invalid = StreamDecoder.new(default_selection(.OpenCodeGo)?)
+    assert (try invalid.feed([100u8, 97, 116, 97, 58, 32, 255, 10])) is .Err(Error.MalformedReply)
+    assert invalid.progress().text_bytes == 0
+}
+
+test "a decoder cannot recover a successful answer after rejecting a frame" {
+    let decoder = StreamDecoder.new(default_selection(.OpenCodeGo)?)
+    assert (try decoder.feed(std.bytes.of_str("data: invalid\n\n"))).is_err()
+    assert (try decoder.feed(std.bytes.of_str(chat_stream()))).is_err()
+    assert (try decoder.finish()).is_err()
+}
+
+test "repeated cumulative final usage is counted once for Chat and Messages" {
+    let chat = chat_stream()
+    let start = chat.find("data: {\"id\":\"turn-1\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[]")?
+    let end = chat.find("data: [DONE]")?
+    let replay = "${chat[0..end]}${chat[start..end]}${chat[end..chat.len()]}"
+    let decoder = decode_fragmented(default_selection(.OpenCodeGo)?, replay, 7)?
+    assert decoder.finish()?.prompt_tokens == 7 && decoder.finish()?.output_tokens == 2
+    let messages = messages_stream()
+    let delta = messages.find("event: message_delta")?
+    let stop = messages.find("event: message_stop")?
+    let repeated = "${messages[0..stop]}${messages[delta..stop]}${messages[stop..messages.len()]}"
+    let message = decode_fragmented(default_selection(.Anthropic)?, repeated, 7)?
+    assert message.finish()?.prompt_tokens == 15 && message.finish()?.output_tokens == 2
+}
+
+test "recognized refusal and unsupported tools retain final accounting but cannot yield an action" {
+    let chat = chat_stream().replace("\"content\":\"proposal\"", "\"content\":\"proposal\",\"refusal\":\"declined\"")
+    let decoder = decode_fragmented(default_selection(.OpenCodeGo)?, chat, 7)?
+    assert decoder.progress().usage_final && !decoder.progress().content_eligible
+    assert (try decoder.finish()).is_err()
+    let messages = messages_stream().replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"refusal\"")
+    let refused = decode_fragmented(default_selection(.Anthropic)?, messages, 7)?
+    assert refused.progress().usage_final && refused.progress().usage.is_some()
+    assert (try refused.finish()).is_err()
+    let chat_tool = chat_stream().replace("\"content\":\"proposal\"", "\"content\":\"proposal\",\"tool_calls\":[{\"id\":\"call-1\"}]")
+    let tool = decode_fragmented(default_selection(.OpenCodeGo)?, chat_tool, 7)?
+    assert tool.progress().usage_final && !tool.progress().content_eligible
+    assert (try tool.finish()).is_err()
+}
+
+test "UTF8 BOM and multiline SSE data preserve event framing" {
+    let original = chat_stream()
+    let decoder = decode_fragmented(default_selection(.OpenCodeGo)?, "\u{feff}${original}", 1)?
+    assert decoder.finish()?.content == "proposal"
+    let multiline = original.replace(",\"model\":", ",\ndata: \"model\":")
+    assert decode_fragmented(default_selection(.OpenCodeGo)?, multiline, 3)?.finish()?.content == "proposal"
+}
+
+test "overflowing usage is rejected without an arithmetic trap" {
+    let wire = chat_stream().replace("\"prompt_tokens\":7", "\"prompt_tokens\":18446744073709551615")
+    let result: Option<Reply> = try { decode_fragmented(default_selection(.OpenCodeGo)?, wire, 3)?.finish()? }
+    assert result.is_none()
+}
+
+test "Messages tool blocks and Responses refusal streams retain terminal usage" {
+    let wire = messages_stream()
+    let tool_wire = wire.replace(r#"{"type":"thinking","thinking":""}"#, r#"{"type":"tool_use","id":"call-1","name":"unsupported","input":{}}"#)
+        .replace(r#"{"type":"thinking_delta","thinking":"hidden thought"}"#, r#"{"type":"input_json_delta","partial_json":"{}"}"#)
+        .replace(stream_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"private signature"}}"#), "")
+        .replace("\"stop_reason\":\"end_turn\"", "\"stop_reason\":\"tool_use\"")
+    let message = decode_fragmented(default_selection(.Anthropic)?, tool_wire, 3)?
+    assert message.progress().usage_final && !message.progress().content_eligible
+    let .Some(usage) = message.progress().usage else { assert false; return }
+    assert usage.input_tokens == 15 && usage.output_tokens == 2
+    assert (try message.finish()).is_err()
+    let refusal = responses_stream().replace("response.output_text.delta", "response.refusal.delta")
+        .replace("response.output_text.done", "response.refusal.done")
+        .replace("\"text\":\"proposal\"}", "\"refusal\":\"proposal\"}")
+        .replace("\"type\":\"output_text\",\"text\":\"proposal\"", "\"type\":\"refusal\",\"refusal\":\"proposal\"")
+    let response = decode_fragmented(responses_selection("medium", "768")?, refusal, 3)?
+    assert response.progress().usage_final && !response.progress().content_eligible
+    assert (try response.finish()).is_err()
+}

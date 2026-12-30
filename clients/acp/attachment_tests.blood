@@ -1,0 +1,90 @@
+namespace acp
+
+priv fn test_attachment() -> AttachmentSelection fails { AttachmentError } {
+    select_attachment(AttachmentDescriptor { name: "example.verifier", command: "/private/verifier", args: ["--stdio"], env: [] }, identity.sha256("configuration"))?
+}
+
+priv fn encode_attachments(values: Vec<AttachmentDescriptor>) -> str { std.json.encode(values) }
+
+priv fn check_attachment_json(text: str, selection: Option<AttachmentSelection>) -> bool {
+    let parsed: Option<()> = try { let doc = std.json.Doc.parse(text)?; validate_attachments(doc.root(), selection)? }
+    parsed.is_some()
+}
+
+test "an attachment must match one explicitly selected stdio descriptor" {
+    let selected = test_attachment()?
+    let exact = encode_attachments([selected.descriptor.clone()])
+    assert check_attachment_json(exact, .Some(selected.clone()))
+    assert check_attachment_json("[]", .None)
+    assert !check_attachment_json("[]", .Some(selected.clone()))
+    assert !check_attachment_json(exact, .None)
+    assert !check_attachment_json(encode_attachments([selected.descriptor.clone(), selected.descriptor.clone()]), .Some(selected.clone()))
+    let changed = selected.descriptor.clone()
+    changed.command = "/other/verifier"
+    assert !check_attachment_json(encode_attachments([changed.clone()]), .Some(selected.clone()))
+    changed = selected.descriptor.clone()
+    changed.args.push("extra")
+    assert !check_attachment_json(encode_attachments([changed.clone()]), .Some(selected.clone()))
+    changed = selected.descriptor.clone()
+    changed.env = [AttachmentEnvironment { name: "KEY", value: "offline-fixture" }]
+    assert !check_attachment_json(encode_attachments([changed.clone()]), .Some(selected.clone()))
+}
+
+test "remote descriptors unknown launch fields and metadata authority are rejected" {
+    let selected = test_attachment()?
+    for text in [
+        r#"[{"type":"http","name":"example.verifier","url":"https://example.invalid","headers":[]}]"#,
+        r#"[{"name":"example.verifier","command":"/private/verifier","args":["--stdio"],"env":[],"cwd":"/other"}]"#,
+        r#"[{"name":"example.verifier","command":"/private/verifier","args":["--stdio"],"env":[],"command":"/other"}]"#,
+        r#"[{"name":"example.verifier","command":"/private/verifier","args":["--stdio"],"env":[],"_meta":"invalid"}]"#
+    ] { assert !check_attachment_json(text, .Some(selected.clone())) }
+    assert check_attachment_json(r#"[{"name":"example.verifier","command":"/private/verifier","args":["--stdio"],"env":[],"_meta":{"untrusted":"ignored"}}]"#, .Some(selected.clone()))
+}
+
+test "persisted requirement hashes reject replacement withdrawal and cold omission" {
+    let selected = test_attachment()?
+    validate_attachment_binding(selected.binding, .Some(selected.clone()))?
+    validate_attachment_binding(AttachmentBinding.empty(), .None)?
+    assert (try validate_attachment_binding(selected.binding, .None)).is_err()
+    assert (try validate_attachment_binding(AttachmentBinding.empty(), .Some(selected.clone()))).is_err()
+    let replacement = select_attachment(selected.descriptor, identity.sha256("replacement"))?
+    assert (try validate_attachment_binding(selected.binding, .Some(replacement))).is_err()
+    let stored = std.json.encode(selected.binding)
+    assert !stored.contains("private/verifier") && !stored.contains("stdio")
+}
+
+priv fn attached_history_adapter(selected: Option<AttachmentSelection>) -> Adapter {
+    let .Some(adapter) = Adapter.with_history(.None) else { return Adapter.new() }
+    assert adapter.select_attachment(selected)
+    let _ = adapter.accept(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#)
+    move adapter
+}
+
+test "new and load admit only the exact launch-selected descriptor" {
+    let selected = test_attachment()?
+    let servers = encode_attachments([selected.descriptor.clone()])
+    let adapter = attached_history_adapter(.Some(selected.clone()))
+    assert adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/project\",\"mcpServers\":$servers}}") is .NewSession { .. }
+    assert !adapter.select_attachment(.None)
+    let load = attached_history_adapter(.Some(selected.clone()))
+    assert load.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"stored\",\"cwd\":\"/project\",\"mcpServers\":$servers}}") is .LoadSession { replay: true, .. }
+    let denied = attached_history_adapter(.Some(selected.clone()))
+    let event = denied.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/project","mcpServers":[]}}"#)
+    let .Reply(text) = event else { assert false; return }
+    assert text.contains("-32602")
+}
+
+test "a required verifier cannot disappear through optional resume parameters" {
+    let selected = test_attachment()?
+    for params in [
+        r#"{"sessionId":"stored","cwd":"/project"}"#,
+        r#"{"sessionId":"stored","cwd":"/project","mcpServers":null}"#,
+        r#"{"sessionId":"stored","cwd":"/project","mcpServers":[]}"#
+    ] {
+        let adapter = attached_history_adapter(.Some(selected.clone()))
+        let .Reply(text) = adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":$params}") else { assert false; return }
+        assert text.contains("-32602")
+    }
+    let no_requirement = attached_history_adapter(.None)
+    assert no_requirement.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"stored","cwd":"/project"}}"#) is .LoadSession { replay: false, .. }
+}

@@ -1,0 +1,224 @@
+namespace acpstdio
+
+priv fn fixture_context() -> HistoryContext {
+    HistoryContext { session_id: "saved", objective_id: "objective", attempt_id: "attempt", revision: 2, cwd: "/tmp/project" }
+}
+
+layer FixtureHistory(mode: str): History needs { std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    fn create(cwd: str) -> HistoryContext { assert cwd == "/tmp/project"; fixture_context() }
+    fn list(cwd: Option<str>, cursor: Option<str>) -> HistoryPage fails { PromptError } {
+        assert cwd == .Some("/tmp/project")
+        std.sys.Stdio.eprintln("listed")
+        if cursor.is_some() && cursor != .Some("next") { fail PromptError { message: "Invalid cursor" } }
+        HistoryPage { sessions: [HistorySession { session_id: "saved", cwd: "/tmp/project", title: "Resume the task" }], next_cursor: if cursor.is_none() { "next" } else { "" } }
+    }
+    fn restore(session_id: str, cwd: str) -> HistoryRecord fails { PromptError } {
+        if session_id != "saved" || cwd != "/tmp/project" { fail PromptError { message: "Unknown session" } }
+        let updates = user_history([.Text("original task"), .ResourceLink { uri: "file:///tmp/project/rules.blood", name: "rules.blood", source_json: r#"{"type":"resource_link","uri":"file:///tmp/project/rules.blood","name":"rules.blood"}"# }])
+        updates.push(HistoryItem { session_update: r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"visible prior result"}}"# })
+        if mode == "malformed" { updates.push(HistoryItem { session_update: r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"never replay"}}"# }) }
+        HistoryRecord { context: fixture_context(), complete: mode != "incomplete", updates: move updates }
+    }
+    fn authorize(context: HistoryContext) fails { PromptError } {
+        assert context.cwd == "/tmp/project" && context.session_id == "saved"
+        std.sys.Stdio.eprintln("authorized")
+        let recorded = std.sys.Stdio.Capture.stderr_text() catch { std.Malformed => fail PromptError { message: "Bad test state" } }
+        if mode == "revoked" || (mode == "revoke_after_first" && recorded.split("authorized").len() > 3) { fail PromptError { message: "History access withdrawn" } }
+    }
+    fn admit(context: HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> HistoryContext {
+        assert context == fixture_context()
+        std.sys.Stdio.eprintln("admitted")
+        context.clone()
+    }
+    fn record(context: HistoryContext, update: HistoryItem) fails { PromptError } {
+        if mode == "record_failure" { fail PromptError { message: "The history store could not confirm the append" } }
+        assert context == fixture_context() && valid_replay(update)
+        std.sys.Stdio.eprintln("recorded ${update.session_update}")
+    }
+}
+
+layer ContextEcho: HistoryPrompt {
+    fn select(context: HistoryContext, blocks: Vec<acp.Block>) -> SelectedFile { assert false; SelectedFile { path: "", saved: "" } }
+    fn run(context: HistoryContext, blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer {
+        assert context == fixture_context()
+        Answer { text: "new response" }
+    }
+}
+
+priv fn initialize_record() -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n" }
+priv fn load_record(method: str, session: str = "saved", root: str = "/tmp/project") -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":${std.json.encode(method)},\"params\":{\"sessionId\":${std.json.encode(session)},\"cwd\":${std.json.encode(root)},\"mcpServers\":[]}}\n"
+}
+
+priv fn run_history_input(input: str) needs { std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, HistoryPrompt, HistoryApproval, HistoryConfirmation, History }
+    fails { std.sys.IoError, InvalidRoot, InvalidMenu }
+{
+    std.sys.Stdio.Capture.feed_text("${initialize_record()}$input")
+    provide { NoApproval, NoConfirmation } { serve_history("/tmp/project", .None, false)? }
+}
+
+test "load replays the entire authorized conversation including resource links before replying" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("complete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        let prompt = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"saved\",\"prompt\":[{\"type\":\"text\",\"text\":\"continue explicitly\"}]}}\n"
+        run_history_input("${load_record("session/load")}$prompt")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("\"loadSession\":true") && output.contains("file:///tmp/project/rules.blood")
+        let parts = output.split("\"id\":2,\"result\":{}")
+        assert parts.len() == 2 && parts[0].contains("visible prior result") && !parts[0].contains("new response")
+        assert parts[1].contains("new response") && parts[1].contains("end_turn")
+        let committed = std.sys.Stdio.Capture.stderr_text()?
+        assert committed.contains("admitted") && committed.contains("recorded") && !committed.contains("recorded {\"sessionUpdate\":\"user_message_chunk\"")
+    }
+}
+
+test "resume restores context without replay or executing a prompt" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("complete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        run_history_input(load_record("session/resume"))?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("\"id\":2,\"result\":{}") && !output.contains("session/update")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
+    }
+}
+
+test "incomplete withdrawn malformed and unknown histories fail before any replay" {
+    for mode in ["incomplete", "revoked", "malformed"] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory(mode), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+            run_history_input(load_record("session/load"))?
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains("\"error\":") && !output.contains("visible prior result") && !output.contains("original task") && !output.contains("never replay")
+        }
+    }
+    for input in [load_record("session/load", "missing"), load_record("session/load", "saved", "/other")] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("complete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+            run_history_input(input)?
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains("\"error\":") && !output.contains("session/update")
+        }
+    }
+}
+
+test "session list filters a foreign checkout and validates each pagination cursor" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("complete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        let records = r#"{"jsonrpc":"2.0","id":2,"method":"session/list","params":{}}
+{"jsonrpc":"2.0","id":3,"method":"session/list","params":{"cursor":"next"}}
+{"jsonrpc":"2.0","id":4,"method":"session/list","params":{"cwd":"/other"}}
+{"jsonrpc":"2.0","id":5,"method":"session/list","params":{"cursor":"invalid"}}
+"#
+        run_history_input(records)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("\"nextCursor\":\"next\"") && output.contains("\"id\":4,\"result\":{\"sessions\":[]}")
+        assert output.contains("Invalid cursor")
+        let checks = std.sys.Stdio.Capture.stderr_text()?.split("listed")
+        assert checks.len() == 4
+    }
+}
+
+
+test "history revocation during replay stops remaining updates and withholds load success" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("revoke_after_first"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        run_history_input(load_record("session/load"))?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("original task") && output.contains("History access withdrawn")
+        assert !output.contains("visible prior result") && !output.contains("\"id\":2,\"result\":{}")
+    }
+}
+
+layer HistorySaved: HistoryApproval, HistoryConfirmation needs { std.sys.Stdio } {
+    fn apply(context: HistoryContext, payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        assert context == fixture_context() && payload == review_payload()
+        permit.discard()
+        std.sys.Stdio.eprintln("saved effect")
+        SavedChange { record: "saved fixture" }
+    }
+    fn confirm(context: HistoryContext, saved: str) -> str {
+        assert context == fixture_context() && saved == "saved fixture"
+        "Verified saved fixture"
+    }
+}
+
+test "history binds approval and verification to the admitted context without replaying grants" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, FixtureHistory("complete"), HistorySaved } {
+        let context = fixture_context()
+        provide { BoundApproval(context.clone()), BoundConfirmation(context.clone()), RecordedDelivery(context.clone()) } {
+            let adapter = review_adapter()
+            adapter.session_id = "saved"
+            let reader = Reader.new()
+            reader.chunk.push_str("${all_reads()}${permission_reply("allow_once")}")
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller)?
+            assert !approve_project_answer("/tmp/project", mut adapter, "saved", review_answer(), mut reader, mut poller)?
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains("Verified saved fixture") && output.contains("\"sessionUpdate\":\"tool_call\"")
+            let stored = std.sys.Stdio.Capture.stderr_text()?
+            assert stored.split("saved effect").len() == 2 && !stored.contains("recorded {\"options\"")
+            assert stored.contains("recorded {\"sessionUpdate\":\"tool_call\"") && !stored.contains("opaque-private-payload")
+        }
+    }
+}
+
+test "history cancellation after approval preserves the decision without another save" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, FixtureHistory("complete"), HistorySaved } {
+        let context = fixture_context()
+        provide { BoundApproval(context.clone()), BoundConfirmation(context.clone()), RecordedDelivery(context.clone()) } {
+            let adapter = review_adapter()
+            adapter.session_id = "saved"
+            let reader = Reader.new()
+            reader.chunk.push_str("${all_reads()}{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"saved\"}}\n")
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller)?
+            assert !approve_project_answer("/tmp/project", mut adapter, "saved", review_answer(), mut reader, mut poller)?
+            let stored = std.sys.Stdio.Capture.stderr_text()?
+            assert !stored.contains("saved effect") && stored.contains("Cancelled")
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("cancelled")
+        }
+    }
+}
+
+
+test "a failed history append prevents delivery of an uncommitted response" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("record_failure"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        let prompt = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"saved\",\"prompt\":[{\"type\":\"text\",\"text\":\"new task\"}]}}\n"
+        let failed: Option<()> = try run_history_input("${load_record("session/resume")}$prompt")
+        assert failed.is_none()
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert !output.contains("new response") && !output.contains("end_turn")
+    }
+}
+
+test "withdrawn history authority invalidates an approved publication before the save" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, FixtureHistory("revoked"), HistorySaved, DirectDelivery } {
+        let context = fixture_context()
+        provide { BoundApproval(context.clone()), BoundConfirmation(context.clone()) } {
+            let adapter = review_adapter()
+            adapter.session_id = "saved"
+            let reader = Reader.new()
+            reader.chunk.push_str(all_reads())
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller)?
+            assert !approve_project_answer("/tmp/project", mut adapter, "saved", review_answer(), mut reader, mut poller)?
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("saved effect")
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("History access withdrawn")
+        }
+    }
+}
+
+
+test "resume accepts a declared incomplete transcript without replaying its visible fragments" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("incomplete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        run_history_input(load_record("session/resume"))?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("\"id\":2,\"result\":{}") && !output.contains("session/update")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
+    }
+}
+
+
+test "resume still refuses malformed or withdrawn editor history" {
+    for mode in ["malformed", "revoked"] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory(mode), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+            run_history_input(load_record("session/resume"))?
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains("\"error\":") && !output.contains("session/update")
+        }
+    }
+}

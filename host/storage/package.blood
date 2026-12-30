@@ -1,0 +1,12 @@
+Package {
+    name: "sessionstore"
+    ffi: Ffi {}
+    caps: [.Fs, .Clock, .Random, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "runtime", caps: [] }
+        Dep { name: "inference", caps: [] }
+        Dep { name: "identity", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Fs, .Clock, .Random, .Stdio] }
+    ]
+}

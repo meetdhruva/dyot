@@ -1,0 +1,145 @@
+namespace mcptools
+
+priv fn client() -> mcp.client.Client fails { Failure } {
+    mcp.client.Client.new(mcp.client.Client.Config {
+        client: mcp.Implementation { name: "dyot", version: identity.VERSION }
+        mode: .Modern
+        max_message_bytes: MAX_FRAME_BYTES
+        max_in_flight: 1
+        max_outbound_messages: 2
+        send_client_info: false
+    }) catch { _ => fail Failure { kind: .InvalidProtocol, execution: .NotStarted, message: "cannot prepare the selected MCP profile" } }
+}
+
+priv fn request_failed() -> Failure { Failure { kind: .InvalidProtocol, execution: .NotStarted, message: "cannot prepare the MCP request" } }
+
+priv fn command(installation: Installation) -> std.sys.Command {
+    let cmd = std.sys.command(installation.executable)
+    cmd.args = installation.args.clone()
+    cmd.cwd = installation.directory.clone()
+    cmd.env = .Some([])
+    cmd.timeout_ns = 0
+    move cmd
+}
+
+priv fn discover(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut pump: Pump, installation: Installation, start_ns: u64, limit_ns: u64)
+    -> Catalog needs { std.sys.Clock, std.tasks.Tasks } fails { Failure }
+{
+    let id = client.discover() catch { _ => fail request_failed() }
+    let reply = exchange(mut child, mut client, mut pump, id, start_ns, limit_ns)?
+    let .Discover { result } = reply else { fail Failure { kind: .InvalidProtocol, execution: .NotStarted, message: "expected server discovery" } }
+    if !result.supported_versions.contains(PROTOCOL_VERSION) { refuse(.InvalidProtocol, "tool server does not support the selected protocol")? }
+    let capabilities = checked_document(result.capabilities.as_str(), .InvalidProtocol, MAX_RESULT_BYTES)?
+    if !capabilities.root().get("tools").is_some() { refuse(.InvalidCatalog, "server discovery has no tools capability")? }
+    let tracker = mcp.client.PageCursorTracker.new(mcp.client.PageLimits { max_pages: MAX_CATALOG_PAGES, max_items: MAX_CATALOG_TOOLS, max_cursor_bytes: 4096 }) catch { _ => fail request_failed() }
+    let cursor: Option<str> = .None
+    let names: Set<str> = Set.new()
+    let tools: Vec<ToolDescription> = []
+    let used = 0u64
+    let catalog_start_bytes = pump.received_bytes
+    loop {
+        let page_id = client.list_tools_page(cursor) catch { _ => fail request_failed() }
+        let response = exchange(mut child, mut client, mut pump, page_id, start_ns, limit_ns)?
+        if pump.received_bytes - catalog_start_bytes > MAX_CATALOG_BYTES { refuse(.InvalidCatalog, "tool catalog pages exceed their total byte limit")? }
+        let .Tools { page } = response else { fail Failure { kind: .InvalidCatalog, execution: .NotStarted, message: "expected a tool catalog page" } }
+        if !page.skipped.is_empty() { refuse(.InvalidCatalog, "tool catalog contains malformed entries")? }
+        for tool in page.tools {
+            if !token(tool.name, 128) || !names.insert(tool.name.clone()) { refuse(.InvalidCatalog, "tool names must be unique portable identifiers")? }
+            used += tool.raw.as_str().len()
+            if used > MAX_CATALOG_BYTES { refuse(.InvalidCatalog, "tool catalog exceeds its byte limit")? }
+            let input_schema: str = tool.input_schema.as_str().to_owned()
+            validate_schema(input_schema)?
+            let output_schema: str = if tool.output_schema is .Some(schema) { schema.as_str().to_owned() } else { "" }
+            if !output_schema.is_empty() { validate_schema(output_schema)? }
+            let description = tool.description ?? ""
+            if description.len() > 4096 { refuse(.InvalidCatalog, "tool description exceeds its byte limit")? }
+            tools.push(ToolDescription {
+                description: description.clone()
+                identity: ToolIdentity { installation_sha256: installation.digest(), publisher: installation.publisher.clone(), executable_sha256: installation.executable_sha256.clone(), generation: installation.generation.clone(), name: tool.name.clone(), input_schema_sha256: identity.sha256(input_schema), output_schema_sha256: if output_schema.is_empty() { "" } else { identity.sha256(output_schema) } }
+                input_schema: input_schema.clone()
+                output_schema
+            })
+        }
+        cursor = tracker.record(page.tools.len(), page.next_cursor) catch { _ => fail Failure { kind: .InvalidCatalog, execution: .NotStarted, message: "tool catalog pagination exceeds its limits or repeats a cursor" } }
+        if cursor.is_none() { break }
+    }
+    Catalog { tools }
+}
+
+priv fn invoke_connected(mut child: std.sys.IoChild, mut client: mcp.client.Client, mut pump: Pump, installation: Installation, invocation: Invocation, started: u64)
+    -> Observation needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { Failure }
+{
+    let catalog = discover(mut child, mut client, mut pump, installation, started, invocation.deadline_ns)?
+    let selected: Option<ToolDescription> = .None
+    for tool in catalog.tools { if tool.identity == invocation.tool { selected = .Some(tool.clone()) } }
+    let .Some(tool) = selected else { fail Failure { kind: .IdentityChanged, execution: .NotStarted, message: "approved tool or schema differs from the fresh catalog" } }
+    validate_arguments(tool.input_schema, invocation.arguments)?
+    check_installation(installation)?
+    let arguments = mcp.JsonObject.parse(invocation.arguments) catch { _ => fail Failure { kind: .InvalidArguments, execution: .NotStarted, message: "tool arguments must be a JSON object" } }
+    let id = client.call_tool(tool.identity.name, .Some(arguments)) catch { _ => fail request_failed() }
+    let response = exchange(mut child, mut client, mut pump, id, started, invocation.deadline_ns)?
+    let .CallTool { outcome } = response else { fail Failure { kind: .InvalidResult, execution: .NotStarted, message: "expected a tool call result" } }
+    let .Complete { result } = outcome else { fail Failure { kind: .Incomplete, execution: .NotStarted, message: "tool requires an unsupported continuation or result type" } }
+    if result.is_error { refuse(.ToolError, "tool reported an execution error")? }
+    if result.raw.as_str().len() > MAX_RESULT_BYTES { refuse(.ResultLimit, "tool result exceeds its byte limit")? }
+    for content in result.content { if !(content is .Text { .. }) { refuse(.InvalidResult, "this profile accepts only text and structured tool results")? } }
+    if !tool.output_schema.is_empty() {
+        let .Some(structured) = result.structured else { fail Failure { kind: .InvalidResult, execution: .NotStarted, message: "tool omitted its declared structured result" } }
+        let schema = checked_document(tool.output_schema, .UnsupportedSchema, MAX_RESULT_BYTES)?
+        let value = checked_document(structured.as_str(), .InvalidResult, MAX_RESULT_BYTES)?
+        let visited = 0u64
+        match_schema(schema.root(), value.root(), 0, mut visited, .InvalidResult)?
+    }
+    check_installation(installation)?
+    drain_diagnostics(mut child, mut pump)
+    let (stderr, omitted_stderr_bytes) = diagnostics(pump)
+    Observation {
+        request_id: invocation.request_id.clone()
+        candidate_sha256: invocation.candidate_sha256.clone()
+        tool: tool.identity.clone()
+        result: result.raw.as_str().to_owned()
+        stderr
+        omitted_stderr_bytes
+    }
+}
+
+pub fn inspect(installation: Installation) -> CatalogOutcome
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+{
+    let inspected = try {
+        check_installation(installation)?
+        let child = std.sys.spawn_io(command(installation), std.sys.SpawnOptions.piped()) catch { _ => fail Failure { kind: .SpawnFailed, execution: .NotStarted, message: "cannot start the approved tool server" } }
+        defer std.sys.IoChild.abort(move child)
+        let client = client()?
+        let pump = new_pump()?
+        let result = try discover(mut child, mut client, mut pump, installation, std.sys.Clock.now(), MAX_DEADLINE_NS)
+        cancel_pending(mut child, mut client, pump)
+        stop_child(mut child)
+        check_installation(installation)?
+        result?
+    }
+    match move inspected { .Ok(catalog) => .Discovered { catalog }, .Err(failure) => .Blocked { failure } }
+}
+
+pub fn invoke(installation: Installation, invocation: Invocation) -> Outcome
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+{
+    let dispatched = false
+    let invoked = try {
+        if !token(invocation.request_id, 128) || !digest(invocation.candidate_sha256) || invocation.deadline_ns == 0 || invocation.deadline_ns > MAX_DEADLINE_NS { refuse(.InvalidInvocation, "provide the request, candidate and a deadline of at most five seconds")? }
+        check_installation(installation)?
+        let child = std.sys.spawn_io(command(installation), std.sys.SpawnOptions.piped()) catch { _ => fail Failure { kind: .SpawnFailed, execution: .NotStarted, message: "cannot start the approved tool server" } }
+        defer std.sys.IoChild.abort(move child)
+        let client = client()?
+        let pump = new_pump()?
+        let result = try invoke_connected(mut child, mut client, mut pump, installation, invocation, std.sys.Clock.now())
+        dispatched = pump.tool_dispatched
+        cancel_pending(mut child, mut client, pump)
+        stop_child(mut child)
+        result?
+    }
+    match move invoked {
+        .Ok(observation) => .Observed { observation },
+        .Err(failure) => { if dispatched { failure.execution = .MayHaveRun }; .Blocked { failure } }
+    }
+}

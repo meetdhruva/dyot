@@ -36,38 +36,38 @@ fn cancel_pending(move pending: Option<std.tasks.Task<Answer, PromptError>>) nee
 priv enum Activity { Waiting, Cancel { eof: bool }, Closed, EditorRead(Option<str>), Permission(bool) }
 
 priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: std.sys.Poller, timeout_ns: u64) -> Activity
-    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll } fails { std.sys.IoError }
 {
     match reader.next(mut poller, .Some(timeout_ns))? {
         .Waiting => (),
         .Eof => {
             if reader.framer.has_partial() {
-                write_line(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))?
+                Delivery.write(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))?
             }
             return .Cancel { eof: true }
         },
         .Record(.TooLarge) => {
-            write_line(acp.encode_error(.None, -32600, "Message exceeds ${acp.MAX_FRAME_BYTES / 1048576} MiB. Connection closed."))?
+            Delivery.write(acp.encode_error(.None, -32600, "Message exceeds ${acp.MAX_FRAME_BYTES / 1048576} MiB. Connection closed."))?
             return .Closed
         },
-        .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
+        .Record(.InvalidUtf8) => Delivery.write(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
         .Record(.Line(line)) => {
             match adapter.accept(line) {
                 .Cancel { .. } => { return .Cancel { eof: false } },
                 .EditorRead(content) => { return .EditorRead(content) },
                 .Permission(allowed) => { return .Permission(allowed) },
-                .Reply(json) => write_line(json)?,
+                .Reply(json) => Delivery.write(json)?,
                 .Ignore => (),
-                .NewSession { id, .. } | .Prompt { id, .. } => write_line(acp.encode_error(.Some(id), -32600, "Prompt already active"))?
+                .NewSession { id, .. } | .Prompt { id, .. } | .ListSessions { id, .. } | .LoadSession { id, .. } => Delivery.write(acp.encode_error(.Some(id), -32600, "Prompt already active"))?
             }
         }
     }
     .Waiting
 }
 
-priv fn finish_prompt(mut adapter: acp.Adapter, session_id: str, answer: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    write_line(acp.encode_text_update(session_id, answer))?
-    if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { write_line(json)? }
+priv fn finish_prompt(mut adapter: acp.Adapter, session_id: str, answer: str) needs { Delivery } fails { std.sys.IoError } {
+    Delivery.write(acp.encode_text_update(session_id, answer))?
+    if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { Delivery.write(json)? }
 }
 
 @derive(Copy)
@@ -81,19 +81,19 @@ priv fn with_usage(message: str, usage: Option<Usage>) -> str {
 }
 
 priv fn compare_editor(mut adapter: acp.Adapter, session_id: str, selected: SelectedFile, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     compare_editor_with_cancellation(mut adapter, session_id, selected, usage, false, mut reader, mut poller)?
 }
 
 priv fn compare_editor_with_cancellation(mut adapter: acp.Adapter, session_id: str, selected: SelectedFile, usage: Option<Usage>, report_saved_changes: bool, mut reader: Reader, mut poller: std.sys.Poller) -> Check
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     let .Some(request) = adapter.request_read(selected.path) else {
-        if adapter.fail_prompt(session_id, with_usage("Could not request the file.", usage)) is .Some(json) { write_line(json)? }
+        if adapter.fail_prompt(session_id, with_usage("Could not request the file.", usage)) is .Some(json) { Delivery.write(json)? }
         return .Stopped
     }
-    write_line(request)?
+    Delivery.write(request)?
     let started = std.sys.Clock.now()
     let limit: u64 = 10000000000
     loop {
@@ -106,8 +106,8 @@ priv fn compare_editor_with_cancellation(mut adapter: acp.Adapter, session_id: s
             .Waiting | .Permission(_) => (),
             .Closed => { return .Closed },
             .Cancel { eof } => {
-                if report_saved_changes { write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))? }
-                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                if report_saved_changes { Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))? }
+                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
                 if eof { return .Closed }
                 return .Stopped
             },
@@ -125,7 +125,7 @@ priv fn compare_editor_with_cancellation(mut adapter: acp.Adapter, session_id: s
 }
 
 pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Block>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt } fails { std.sys.IoError }
 {
     let choice = adapter.model_choice()
     let selected: Option<SelectedFile> = .None
@@ -133,7 +133,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
     if adapter.reads_enabled {
         let file = Prompt.select(blocks) catch {
             PromptError { message } => {
-                if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
                 return false
             }
         }
@@ -158,7 +158,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                 let answer = match std.tasks.Task.join(move task) {
                     .Ok(result) => result,
                     .Err(PromptError { message }) => {
-                        if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                        if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
                         return false
                     }
                 }
@@ -188,7 +188,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                     let abandoned = move pending
                     pending = .None
                     cancel_pending(move abandoned)
-                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
                     return eof
                 }
             }
@@ -199,7 +199,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
 pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot } {
     let adapter = acp.Adapter.new()
-    provide { NoApproval, NoConfirmation } { serve_adapter(root, mut adapter, false)? }
+    provide { NoApproval, NoConfirmation, NoHistory, NoHistoryWork, DirectDelivery } { serve_adapter(root, mut adapter, false)? }
 }
 
 @derive(Copy)
@@ -208,43 +208,116 @@ pub struct InvalidMenu {}
 pub fn serve_configured(root: str, menu: Option<acp.ModelMenu>) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot, InvalidMenu } {
     let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
-    provide { NoApproval, NoConfirmation } { serve_adapter(root, mut adapter, false)? }
+    provide { NoApproval, NoConfirmation, NoHistory, NoHistoryWork, DirectDelivery } { serve_adapter(root, mut adapter, false)? }
 }
 
-priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation }
+priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation, History, HistoryPrompt, HistoryApproval, HistoryConfirmation }
     fails { std.sys.IoError, InvalidRoot } {
     if !root.starts_with("/") || root.contains("\u{0}") { fail InvalidRoot {} }
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller)?
     std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let reader = Reader.new()
+    let context: Option<HistoryContext> = .None
     loop {
         match reader.next(mut poller, .None)? {
             .Waiting => (),
             .Eof => {
-                if reader.framer.has_partial() { write_line(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))? }
+                if reader.framer.has_partial() { Delivery.write(acp.encode_error(.None, -32700, "Incomplete NDJSON record at EOF"))? }
                 return
             },
-            .Record(.InvalidUtf8) => write_line(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
+            .Record(.InvalidUtf8) => Delivery.write(acp.encode_error(.None, -32700, "Invalid UTF-8 record"))?,
             .Record(.TooLarge) => {
-                write_line(acp.encode_error(.None, -32600, "Message exceeds ${acp.MAX_FRAME_BYTES / 1048576} MiB. Connection closed."))?
+                Delivery.write(acp.encode_error(.None, -32600, "Message exceeds ${acp.MAX_FRAME_BYTES / 1048576} MiB. Connection closed."))?
                 return
             },
             .Record(.Line(line)) => {
                 match adapter.accept(line) {
                     .Prompt { id, session_id, blocks } => {
-                        let closed = if agent { run_agent_active(root, mut adapter, session_id, blocks, mut reader, mut poller)? }
+                        let active: Option<HistoryContext> = .None
+                        if adapter.history_enabled {
+                            let .Some(current) = context else {
+                                if adapter.fail_prompt(session_id, "Session context is unavailable.") is .Some(json) { Delivery.write(json)? }
+                                continue
+                            }
+                            History.authorize(current) catch {
+                                PromptError { message } => {
+                                    if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                    continue
+                                }
+                            }
+                            let admitted = History.admit(current, blocks, adapter.model_choice()) catch {
+                                PromptError { message } => {
+                                    if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                    continue
+                                }
+                            }
+                            if admitted.session_id != session_id || admitted.cwd != root || admitted.objective_id.is_empty() || admitted.attempt_id.is_empty() || admitted.revision == 0 {
+                                if adapter.fail_prompt(session_id, "The admitted prompt belongs to another session.") is .Some(json) { Delivery.write(json)? }
+                                continue
+                            }
+                            active = .Some(admitted.clone())
+                            context = .Some(admitted)
+                        }
+                        let closed = if active is .Some(current) {
+                            provide { BoundPrompt(current.clone()), BoundApproval(current.clone()), BoundConfirmation(current.clone()), RecordedDelivery(current.clone()) } {
+                                if agent { run_agent_active(root, mut adapter, session_id, blocks, mut reader, mut poller)? }
+                                else { run_active(mut adapter, session_id, blocks, mut reader, mut poller)? }
+                            }
+                        } else {
+                            if agent { run_agent_active(root, mut adapter, session_id, blocks, mut reader, mut poller)? }
                             else { run_active(mut adapter, session_id, blocks, mut reader, mut poller)? }
+                        }
                         if closed { return }
                     },
-                    .Reply(json) => write_line(json)?,
+                    .Reply(json) => Delivery.write(json)?,
                     .NewSession { id, cwd } => {
-                        let response = if cwd == root { adapter.open_session("session-1") }
-                            else { adapter.reject_session("cwd does not match the preauthorized root") }
-                        if response is .Some(json) { write_line(json)? }
+                        if cwd != root {
+                            if adapter.reject_session("cwd does not match the preauthorized root") is .Some(json) { Delivery.write(json)? }
+                            continue
+                        }
+                        let session = if adapter.history_enabled {
+                            let created = open_history(root) catch {
+                                PromptError { message } => {
+                                    if adapter.reject_session(message) is .Some(json) { Delivery.write(json)? }
+                                    continue
+                                }
+                            }
+                            context = .Some(created.clone())
+                            created.session_id.clone()
+                        } else { "session-1" }
+                        if adapter.open_session(session) is .Some(json) { Delivery.write(json)? }
+                    },
+                    .ListSessions { id, cwd, cursor } => {
+                        if cwd is .Some(path) && path != root {
+                            Delivery.write(acp.encode_result(id, "{\"sessions\":[]}"))?
+                            continue
+                        }
+                        let encoded = try { encode_page(History.list(.Some(root.clone()), cursor)?, root)? } catch {
+                            PromptError { message } => {
+                                Delivery.write(acp.encode_error(.Some(id), -32602, message))?
+                                continue
+                            }
+                        }
+                        Delivery.write(acp.encode_result(id, encoded))?
+                    },
+                    .LoadSession { id, session_id, cwd, replay } => {
+                        if cwd != root {
+                            if adapter.reject_session("cwd does not match the preauthorized root") is .Some(json) { Delivery.write(json)? }
+                            continue
+                        }
+                        let restored = restore_history(root, session_id, replay, mut adapter) catch {
+                            PromptError { message } => {
+                                if adapter.reject_session(message) is .Some(json) { Delivery.write(json)? }
+                                continue
+                            },
+                            _ => ?
+                        }
+                        context = .Some(restored)
+                        if adapter.loaded_session(session_id) is .Some(result) { Delivery.write(acp.encode_result(id, result))? }
                     },
                     .Cancel { session_id } => {
-                        if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                        if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
                     },
                     .EditorRead(_) | .Permission(_) | .Ignore => ()
                 }

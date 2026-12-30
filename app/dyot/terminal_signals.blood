@@ -1,0 +1,40 @@
+namespace dyot
+
+priv const DARWIN_TERMINAL_SIGINFO: i32 = 64
+priv const LINUX_TERMINAL_SIGINFO: i32 = 4
+
+priv fn terminal_default_flags(handler: u64, flags: i32, siginfo: i32) -> i32 {
+    if handler == std.os.SIG_DFL { flags & ~siginfo } else { flags }
+}
+
+priv fn prepare_terminal_signals() needs { std.sys.ProcSys } fails { runtime.Rejected } {
+    for number in [std.os.SIGHUP, std.os.SIGINT, std.os.SIGQUIT, std.os.SIGTERM, std.os.SIGTSTP] {
+        if std.os.target_os() == 1 {
+            let action = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+            let _ = std.sys.ProcSys.darwin_sigaction(number, .None, mut action) catch {
+                std.os.Errno { .. } => fail runtime.Rejected { message: "cannot inspect terminal signal ownership" }
+            }
+            let flags = terminal_default_flags(action.handler, action.flags, DARWIN_TERMINAL_SIGINFO)
+            if flags != action.flags {
+                action.flags = flags
+                let previous = std.os.DarwinSigaction { handler: 0, mask: 0, flags: 0 }
+                let _ = std.sys.ProcSys.darwin_sigaction(number, .Some(action), mut previous) catch {
+                    std.os.Errno { .. } => fail runtime.Rejected { message: "cannot prepare terminal signal ownership" }
+                }
+            }
+        } else if std.os.target_os() == 0 {
+            let action = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+            let _ = std.sys.ProcSys.linux_sigaction(number, .None, mut action) catch {
+                std.os.Errno { .. } => fail runtime.Rejected { message: "cannot inspect terminal signal ownership" }
+            }
+            let flags = terminal_default_flags(action.handler, action.flags, LINUX_TERMINAL_SIGINFO)
+            if flags != action.flags {
+                action.flags = flags
+                let previous = std.os.LinuxSigaction { handler: 0, mask: [0u64; 16], flags: 0, pad: 0, restorer: 0 }
+                let _ = std.sys.ProcSys.linux_sigaction(number, .Some(action), mut previous) catch {
+                    std.os.Errno { .. } => fail runtime.Rejected { message: "cannot prepare terminal signal ownership" }
+                }
+            }
+        }
+    }
+}

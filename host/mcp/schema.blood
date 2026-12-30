@@ -1,0 +1,123 @@
+namespace mcptools
+
+priv fn schema_type(schema: std.json.DocNode) -> str fails { Failure } {
+    let .Some(value) = schema.get("type") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "schema requires one explicit supported type" } }
+    let .Some(name) = value.as_str() else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "schema type unions are unsupported" } }
+    if !(name == "object" || name == "array" || name == "string" || name == "integer" || name == "number" || name == "boolean" || name == "null") { refuse(.UnsupportedSchema, "unsupported schema type")? }
+    name
+}
+
+priv fn integer_order(left: std.json.DocNode, right: std.json.DocNode) -> std.Ordering fails { Failure } {
+    if left.as_i64() is .Some(a) {
+        if right.as_i64() is .Some(b) { return a.cmp(b) }
+        if right.as_u64().is_some() { return .Less }
+    } else if left.as_u64() is .Some(a) {
+        if right.as_i64().is_some() { return .Greater }
+        if right.as_u64() is .Some(b) { return a.cmp(b) }
+    }
+    fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "numeric limits require exact 64-bit integer values" }
+}
+
+priv fn check_schema(schema: std.json.DocNode, depth: u64, mut visited: u64) fails { Failure } {
+    visited += 1
+    if !schema.is_object() || depth > 12 || visited > 1024 { refuse(.UnsupportedSchema, "schema exceeds the supported structure limits")? }
+    let kind = schema_type(schema)?
+    let fields = schema.fields()
+    loop {
+        let .Some(field) = fields.next(schema) else { break }
+        let key = field.key_str()
+        let supported = key == "type" || key == "title" || key == "description" || key == "\u{24}schema"
+            || (kind == "object" && (key == "properties" || key == "required" || key == "additionalProperties"))
+            || (kind == "array" && (key == "items" || key == "minItems" || key == "maxItems"))
+            || (kind == "integer" && (key == "minimum" || key == "maximum"))
+        if !supported { refuse(.UnsupportedSchema, "schema keyword is unsupported in this profile")? }
+        if (key == "title" || key == "description") && !field.value.is_str() { refuse(.UnsupportedSchema, "schema annotation must be text")? }
+        if key == "\u{24}schema" && field.value.as_str() != .Some("https://json-schema.org/draft/2020-12/schema") { refuse(.UnsupportedSchema, "unsupported JSON Schema dialect")? }
+    }
+    if kind == "integer" {
+        for key in ["minimum", "maximum"] {
+            if schema.get(key) is .Some(bound) { let _ = integer_order(bound, bound)? }
+        }
+        if schema.get("minimum") is .Some(minimum) && schema.get("maximum") is .Some(maximum) && integer_order(minimum, maximum)? == .Greater {
+            refuse(.UnsupportedSchema, "integer minimum exceeds maximum")?
+        }
+    }
+    if kind == "object" {
+        let .Some(properties) = schema.get("properties") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "object schema requires properties" } }
+        if !properties.is_object() || properties.len() > 128 { refuse(.UnsupportedSchema, "unsupported object properties")? }
+        let .Some(additional) = schema.get("additionalProperties") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "object schema requires an explicit additionalProperties rule" } }
+        if additional.as_bool() != .Some(false) { refuse(.UnsupportedSchema, "this profile requires additionalProperties false")? }
+        let props = properties.fields()
+        loop { let .Some(prop) = props.next(properties) else { break }; check_schema(prop.value, depth + 1, mut visited)? }
+        if schema.get("required") is .Some(required) {
+            if !required.is_array() || required.len() > properties.len() { refuse(.UnsupportedSchema, "invalid required property list")? }
+            let names: Set<str> = Set.new()
+            let elems = required.elems()
+            loop {
+                let .Some(item) = elems.next(required) else { break }
+                let .Some(name) = item.as_str() else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "required property name must be text" } }
+                if !names.insert(name.clone()) || !properties.get(name).is_some() { refuse(.UnsupportedSchema, "invalid required property name")? }
+            }
+        }
+    } else if kind == "array" {
+        let .Some(items) = schema.get("items") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "array schema requires items" } }
+        check_schema(items, depth + 1, mut visited)?
+        for key in ["minItems", "maxItems"] {
+            if schema.get(key) is .Some(value) && (!value.as_u64().is_some() || (value.as_u64() ?? 0) > 4096) { refuse(.UnsupportedSchema, "unsupported array length limit")? }
+        }
+        if schema.get("minItems") is .Some(minimum) && schema.get("maxItems") is .Some(maximum) && (minimum.as_u64() ?? 0) > (maximum.as_u64() ?? 0) { refuse(.UnsupportedSchema, "invalid array length interval")? }
+    }
+}
+
+priv fn match_schema(schema: std.json.DocNode, value: std.json.DocNode, depth: u64, mut visited: u64, failure_kind: FailureKind) fails { Failure } {
+    visited += 1
+    if depth > 12 || visited > 8192 { refuse(failure_kind, "schema validation exceeds its effort limit")? }
+    let kind = schema_type(schema)?
+    let matches = match kind {
+        "object" => value.is_object(), "array" => value.is_array(), "string" => value.is_str(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(), "number" => value.as_f64().is_some(),
+        "boolean" => value.is_bool(), "null" => value.is_null(), _ => false
+    }
+    if !matches { refuse(failure_kind, "JSON value has a different type from its schema")? }
+    if kind == "integer" {
+        if schema.get("minimum") is .Some(minimum) && integer_order(value, minimum)? == .Less { refuse(failure_kind, "integer is below its minimum")? }
+        if schema.get("maximum") is .Some(maximum) && integer_order(value, maximum)? == .Greater { refuse(failure_kind, "integer exceeds its maximum")? }
+    }
+    if kind == "object" {
+        let .Some(properties) = schema.get("properties") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "object schema requires properties" } }
+        let fields = value.fields()
+        loop {
+            let .Some(field) = fields.next(value) else { break }
+            let .Some(property) = properties.get(field.key_str()) else { fail Failure { kind: failure_kind, execution: .NotStarted, message: "object contains an unlisted property" } }
+            match_schema(property, field.value, depth + 1, mut visited, failure_kind)?
+        }
+        if schema.get("required") is .Some(required) {
+            let names = required.elems()
+            loop {
+                let .Some(item) = names.next(required) else { break }
+                if item.as_str() is .Some(name) && !value.get(name).is_some() { refuse(failure_kind, "object omits a required property")? }
+            }
+        }
+    } else if kind == "array" {
+        if value.len() > 4096 { refuse(failure_kind, "array exceeds its element limit")? }
+        if schema.get("minItems") is .Some(minimum) && value.len() < (minimum.as_u64() ?? 0) { refuse(failure_kind, "array has too few elements")? }
+        if schema.get("maxItems") is .Some(maximum) && value.len() > (maximum.as_u64() ?? 0) { refuse(failure_kind, "array has too many elements")? }
+        let .Some(items) = schema.get("items") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "array schema requires items" } }
+        let elems = value.elems()
+        loop { let .Some(item) = elems.next(value) else { break }; match_schema(items, item, depth + 1, mut visited, failure_kind)? }
+    }
+}
+
+pub fn validate_schema(schema: str) fails { Failure } {
+    let document = checked_document(schema, .UnsupportedSchema, MAX_RESULT_BYTES)?
+    let visited = 0u64
+    check_schema(document.root(), 0, mut visited)?
+}
+
+pub fn validate_arguments(schema: str, arguments: str) fails { Failure } {
+    validate_schema(schema)?
+    let schema_doc = checked_document(schema, .UnsupportedSchema, MAX_RESULT_BYTES)?
+    let arguments_doc = checked_document(arguments, .InvalidArguments, MAX_RESULT_BYTES)?
+    let visited = 0u64
+    match_schema(schema_doc.root(), arguments_doc.root(), 0, mut visited, .InvalidArguments)?
+}

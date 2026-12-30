@@ -1,0 +1,186 @@
+namespace hosted
+
+pub const MAX_STREAM_LINE_BYTES: u64 = 262144
+pub const MAX_STREAM_EVENTS: u64 = 65536
+
+@derive(std.Json, Eq)
+pub struct StreamProgress {
+    received_bytes: u64
+    text_bytes: u64
+    events: u64
+    usage: Option<inference.TokenUsage>
+    usage_final: bool
+    terminal_seen: bool
+    content_eligible: bool
+}
+
+pub struct StreamDecoder {
+    priv selection: Selection
+    priv line: Vec<u8> = []
+    priv previous_cr: bool = false
+    priv first_line: bool = true
+    priv event: str = ""
+    priv data: str = ""
+    priv received: u64 = 0
+    priv events: u64 = 0
+    priv rejected: bool = false
+    priv invalid_content: bool = false
+    priv text: str = ""
+    priv request_id: str = ""
+    priv started: bool = false
+    priv stopped: bool = false
+    priv stop_reason: str = ""
+    priv terminal: bool = false
+    priv usage: Option<inference.TokenUsage> = .None
+    priv usage_final: bool = false
+    priv block_kind: str = ""
+    priv block_index: u64 = 0
+    priv next_block: u64 = 0
+    priv text_blocks: u64 = 0
+    priv messages_input: u64 = 0
+    priv messages_creation: u64 = 0
+    priv messages_cached: u64 = 0
+    priv output_tokens: u64 = 0
+    priv sequence: u64 = 0
+    priv response_text_id: str = ""
+    priv response_output_index: u64 = 0
+    priv response_text_done: bool = false
+    priv response_body: str = ""
+}
+
+pub fn StreamDecoder.new(selection: Selection) -> StreamDecoder { StreamDecoder { selection: selection.clone() } }
+
+pub fn StreamDecoder.progress(stream: StreamDecoder) -> StreamProgress {
+    StreamProgress {
+        received_bytes: stream.received, text_bytes: stream.text.len(), events: stream.events
+        usage: stream.usage, usage_final: stream.usage_final, terminal_seen: stream.terminal, content_eligible: !stream.rejected && !stream.invalid_content
+    }
+}
+
+pub fn encode_stream_request(selection: Selection, system_prompt: str, request: str, schema: str) -> str fails { Error } {
+    encode_selected(selection, system_prompt, request, schema, true)?
+}
+
+priv fn append_text(mut stream: StreamDecoder, text: str) fails { Error } {
+    if text.len() > inference.MAX_RESPONSE_BYTES - stream.text.len() { fail Error.Limit }
+    stream.text.push(text)
+}
+
+priv fn raw_json(value: std.json.Cursor) -> str fails { Error, std.json.Bad } {
+    let bytes: Vec<u8> = []
+    for byte in value.raw()? { bytes.push(byte) }
+    std.text.from_utf8(bytes) catch { std.Malformed => fail Error.MalformedReply }
+}
+
+priv fn optional_number(node: std.json.Cursor, field: str) -> Option<u64> fails { std.json.Bad } {
+    let .Some(value) = node.get_field(field)? else { return .None }
+    if value.kind()? == .Null { return .None }
+    .Some(value.as_u64()?)
+}
+
+priv fn subset(value: Option<u64>, total: u64) fails { Error } {
+    if value is .Some(count) && count > total { fail Error.MalformedReply }
+}
+
+priv fn bind_request(mut stream: StreamDecoder, id: str) fails { Error } {
+    if id.is_empty() || id.len() > 256 { fail Error.MalformedReply }
+    if stream.request_id.is_empty() { stream.request_id = id.clone() }
+    else if stream.request_id != id { fail Error.MalformedReply }
+}
+
+priv fn dispatch_event(mut stream: StreamDecoder) fails { Error } {
+    if stream.data.is_empty() { stream.event = ""; return }
+    if stream.terminal || stream.events == MAX_STREAM_EVENTS { fail Error.MalformedReply }
+    stream.events += 1
+    let data = stream.data.clone()
+    let event = stream.event.clone()
+    stream.data = ""
+    stream.event = ""
+    if stream.selection.protocol == .ChatCompletions && data == "[DONE]" {
+        if !event.is_empty() && event != "message" { fail Error.MalformedReply }
+        if !stream.stopped || !stream.usage_final { fail Error.MalformedReply }
+        stream.terminal = true
+        return
+    }
+    try {
+        validate_json(data)?
+        let root = std.json.Cursor.new(std.bytes.of_str(data))
+        if root.kind()? != .Object { fail Error.MalformedReply }
+        if root.get_field("error")? is .Some(value) && value.kind()? != .Null { fail Error.Upstream }
+        match stream.selection.protocol {
+            .ChatCompletions => stream_chat(mut stream, event, root)?,
+            .Messages => stream_messages(mut stream, event, root)?,
+            .Responses => stream_responses(mut stream, event, root)?
+        }
+    } catch { std.json.Bad { .. } => fail Error.MalformedReply, _ => ? }
+}
+
+priv fn stream_line(mut stream: StreamDecoder) fails { Error } {
+    let line = std.text.from_utf8(stream.line) catch { std.Malformed => fail Error.MalformedReply }
+    stream.line.clear()
+    if stream.first_line && line.starts_with("\u{feff}") { line = line[3..line.len()].clone() }
+    stream.first_line = false
+    if line.is_empty() { dispatch_event(mut stream)?; return }
+    if line.starts_with(":") { return }
+    let colon: Option<u64> = try line.find(":")
+    let field = if colon is .Some(index) { line[0..index].clone() } else { line.clone() }
+    let content = if colon is .Some(index) {
+        let at = index + 1
+        if at < line.len() && line.byte(at) == 32 { at += 1 }
+        line[at..line.len()].clone()
+    } else { "" }
+    if field == "event" {
+        if !stream.event.is_empty() || content.len() > 128 { fail Error.MalformedReply }
+        stream.event = content.clone()
+    } else if field == "data" {
+        if stream.data.len() + content.len() + 1 > inference.MAX_RESPONSE_BYTES { fail Error.Limit }
+        if !stream.data.is_empty() { stream.data.push("\n") }
+        stream.data.push(content)
+    } else if field == "id" || field == "retry" {
+        if content.len() > 256 || content.contains("\u{0}") { fail Error.MalformedReply }
+    } else { fail Error.MalformedReply }
+}
+
+pub fn StreamDecoder.feed(mut stream: StreamDecoder, bytes: [u8]) fails { Error } {
+    if stream.rejected { fail Error.MalformedReply }
+    feed_stream(mut stream, bytes) catch { reason => { stream.rejected = true; fail reason } }
+}
+
+priv fn feed_stream(mut stream: StreamDecoder, bytes: [u8]) fails { Error } {
+    if bytes.len() > inference.MAX_RESPONSE_BYTES - stream.received { fail Error.Limit }
+    stream.received += bytes.len()
+    for byte in bytes {
+        if byte == 10 && stream.previous_cr { stream.previous_cr = false; continue }
+        stream.previous_cr = byte == 13
+        if byte == 10 || byte == 13 { stream_line(mut stream)? }
+        else {
+            if stream.line.len() == MAX_STREAM_LINE_BYTES { fail Error.Limit }
+            stream.line.push(byte)
+        }
+    }
+}
+
+pub fn StreamDecoder.final_usage(stream: StreamDecoder) -> inference.TokenUsage fails { Error } {
+    if stream.rejected || !stream.line.is_empty() || !stream.data.is_empty() || !stream.event.is_empty() || !stream.terminal || !stream.started || !stream.usage_final {
+        fail Error.MalformedReply
+    }
+    let .Some(usage) = stream.usage else { fail Error.MalformedReply }
+    usage
+}
+
+pub fn StreamDecoder.finish(stream: StreamDecoder) -> Reply fails { Error } {
+    let usage = stream.final_usage()?
+    if stream.text.is_empty() { fail Error.MalformedReply }
+    if usage.output_tokens > stream.selection.output_limit() {
+        fail Error.OutputLimitExceeded { limit: stream.selection.output_limit(), prompt_tokens: usage.input_tokens, output_tokens: usage.output_tokens }
+    }
+    if stream.invalid_content || stream.stop_reason != "stop" { fail Error.MalformedReply }
+    if stream.selection.protocol == .Responses {
+        if !stream.response_text_done { fail Error.MalformedReply }
+        let reply = decode_reply(stream.selection, stream.response_body)?
+        if reply.content != stream.text || reply.prompt_tokens != usage.input_tokens || reply.output_tokens != usage.output_tokens { fail Error.MalformedReply }
+        return move reply
+    }
+    if !stream.stopped { fail Error.MalformedReply }
+    Reply { model: stream.selection.model_id(), content: stream.text.clone(), prompt_tokens: usage.input_tokens, output_tokens: usage.output_tokens }
+}

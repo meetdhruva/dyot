@@ -1,0 +1,68 @@
+namespace dyotcli
+
+pub fn plain(text: str) -> str {
+    let out = ""
+    for scalar in text.chars() {
+        if scalar == 10 { out.push("\\n") }
+        else if scalar == 13 { out.push("\\r") }
+        else if scalar == 9 { out.push("\\t") }
+        else if scalar == 92 { out.push("\\\\") }
+        else if scalar < 32 || (scalar >= 127 && scalar <= 159) || scalar == 1564
+            || scalar == 8206 || scalar == 8207 || (scalar >= 8232 && scalar <= 8238)
+            || (scalar >= 8294 && scalar <= 8297) {
+            let digits = "0123456789abcdef"
+            out.push("\\u")
+            for divisor in [4096u32, 256u32, 16u32, 1u32] {
+                let at = ((scalar / divisor) % 16).to_u64()
+                out.push(digits[at..at + 1])
+            }
+        } else { std.text.push_scalar(mut out, scalar) }
+    }
+    move out
+}
+
+pub fn session_row(state: runtime.SessionState) -> str {
+    let phase = if state.pending.is_empty() { state.status.clone() } else { "pending ${state.pending}" }
+    let heading = plain(state.task)
+    let end = std.num.min(heading.len(), 100)
+    while !std.text.is_char_boundary(heading, end) { end -= 1 }
+    let title = if end == heading.len() { heading.clone() } else { "${heading[0..end]}…" }
+    "${plain(state.objective_id)}   r${state.revision}   ${plain(phase)}   $title"
+}
+
+pub fn describe_usage(state: runtime.SessionState) -> str {
+    let text = "Reported usage ${state.prompt_tokens} input / ${state.output_tokens} output tokens."
+    if !state.usage_complete || state.held_tokens > 0 {
+        text.push(" ${state.held_tokens} tokens remain reserved in this scope.")
+    }
+    if !state.usage_complete { text.push(" Actual usage is incomplete.") }
+    move text
+}
+
+pub fn describe_session(state: runtime.SessionState, project_state: str, next_action: str, replay: bool, review: Option<runtime.ProjectOffer>) -> str {
+    let text = if replay { "Existing request\n" } else { "" }
+    text.push("${session_row(state)}\n")
+    text.push("Request ${plain(state.request_id)}   Project ${plain(project_state)}   ${state.changed_files.len()} paths\n")
+    if !state.summary.is_empty() { text.push("${plain(state.summary)}\n") }
+    if !state.route.is_empty() { text.push("${plain(state.route)}   ${state.model_calls} calls\n") }
+    text.push("${describe_usage(state)}\n")
+    if review is .Some(offer) { text.push("Context ${offer.context.requests} requests, ${offer.context.request_bytes} request bytes, ${offer.context.compacted_requests} compacted requests, ${offer.context.omitted_observations} omitted observations, ${offer.context.repeated_observations} repeated observations. Bytes exclude provider framing.\n") }
+    if review is .Some(offer) && offer.review is .Some(plan) {
+        for change in plan.changes {
+            text.push("\n${plain(change.path)}\n- ${plain(change.before)}\n+ ${plain(change.after)}\n")
+        }
+        text.push("\n${plan.evidence.tests.len()} checks on the candidate. ${plan.evidence.failed_before.len()} reproduced failures.\n")
+        if !plan.required_verifier_sha256.is_empty() { text.push("Verifier proof SHA-256 ${plain(plan.required_verifier_sha256)}\n") }
+        if state.status == "ready_for_review" && project_state == "baseline" {
+            text.push("Approval digest ${plain(state.approval_sha256)}\n")
+        }
+    }
+    text.push(plain(next_action))
+    move text
+}
+
+test "session output preserves unicode and isolates pasted controls" {
+    let value = plain("Δ票\n\u{1b}[0m\u{202e}ok")
+    assert value.starts_with("Δ票\\n") && !value.contains("\u{1b}") && !value.contains("\u{202e}")
+    assert value != plain(value)
+}

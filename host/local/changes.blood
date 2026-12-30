@@ -121,7 +121,7 @@ priv fn preflight_destinations(root: str, changes: Vec<domain.Change>)
     }
 }
 
-priv fn guarded_replace(root: str, change: domain.Change)
+priv fn guarded_replace(root: str, change: domain.Change, expected_root: Option<std.sys.FileId> = .None)
     needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     let path = change.path
@@ -129,6 +129,13 @@ priv fn guarded_replace(root: str, change: domain.Change)
     let after = change.after
     let parts = source_parts(path)?
     let root_dir = open_root(root)?
+    if expected_root.is_some() {
+        let actual = root_dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW) catch { reason => { std.os.DirFd.close_quiet(move root_dir); fail reason } }
+        if std.sys.stat_meta(actual).file_id() != expected_root {
+            std.os.DirFd.close_quiet(move root_dir)
+            fail Refused { message: "the selected root was replaced before publication" }
+        }
+    }
     let dir = walk(move root_dir, parts, 0, parts.len() - 1)?
     defer std.os.DirFd.close_quiet(move dir)
     let leaf = parts[parts.len() - 1]
@@ -221,14 +228,15 @@ priv fn begin_application(dir: std.os.DirFd, project: ProjectFiles, journal: App
     }
 }
 
-priv fn apply_project_changes(project: ProjectFiles, root: str, recovery: str, changes: Vec<domain.Change>)
+priv fn apply_project_changes(project: ProjectFiles, root: str, recovery: str, changes: Vec<domain.Change>, writer: CheckoutWriter)
     needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     project.confirm_changes(root, changes)?
     preflight_destinations(root, changes)?
     for change in changes {
+        confirm_checkout_project(writer, project)?
         confirm_application_marker(project, root, recovery, changes)?
-        guarded_replace(root, change)?
+        guarded_replace(root, change, .Some(identify_checkout(writer)?))?
     }
     project.confirm_applied(root, changes)?
 }
@@ -250,6 +258,9 @@ pub fn require_idle_project(root: str) needs { std.os.Libc } fails { Refused, st
 pub fn ProjectFiles.apply_reviewed_with_record(project: ProjectFiles, root: str, scratch: str, changes: Vec<domain.Change>, record: str)
     -> str needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
+    let writer = acquire_checkout(root)?
+    defer release_checkout(move writer)
+    confirm_checkout_project(writer, project)?
     require_idle_project(root)?
     let dir = open_root(root)?
     defer std.os.DirFd.close_quiet(move dir)
@@ -266,7 +277,8 @@ pub fn ProjectFiles.apply_reviewed_with_record(project: ProjectFiles, root: str,
     defer std.os.close_quiet(move lock)
     try {
         dir.sync()?
-        apply_project_changes(project, root, recovery, changes)?
+        apply_project_changes(project, root, recovery, changes, writer)?
+        confirm_checkout_project(writer, project)?
         finish_application(dir, lock, std.json.encode(journal))?
     } catch {
         Refused { message } => fail Refused { message: "$message. Save unresolved. Inspect $recovery before retrying" },
@@ -278,6 +290,15 @@ pub fn ProjectFiles.apply_reviewed_with_record(project: ProjectFiles, root: str,
 pub fn ProjectFiles.rollback_reviewed(project: ProjectFiles, root: str, changes: Vec<domain.Change>)
     needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
+    let writer = acquire_checkout(root)?
+    defer release_checkout(move writer)
+    project.rollback_with_owner(root, changes, writer)?
+}
+
+priv fn ProjectFiles.rollback_with_owner(project: ProjectFiles, root: str, changes: Vec<domain.Change>, writer: CheckoutWriter)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    confirm_checkout_project(writer, project)?
     project.validate_changes(changes)?
     let dir = open_root(root)?
     defer std.os.DirFd.close_quiet(move dir)
@@ -297,10 +318,12 @@ pub fn ProjectFiles.rollback_reviewed(project: ProjectFiles, root: str, changes:
     if live != expected { refuse("application recovery conflicts with changed project inputs")? }
     preflight_destinations(root, pending)?
     for change in pending {
+        confirm_checkout_project(writer, project)?
         confirm_application_marker(project, root, journal.recovery, changes)?
-        guarded_replace(root, domain.Change { path: change.path.clone(), before: change.after.clone(), after: change.before.clone() })?
+        guarded_replace(root, domain.Change { path: change.path.clone(), before: change.after.clone(), after: change.before.clone() }, .Some(identify_checkout(writer)?))?
     }
     project.confirm_current(root)?
+    confirm_checkout_project(writer, project)?
     finish_application(dir, lock, text)?
 }
 
@@ -374,6 +397,8 @@ priv fn lock_application_marker(dir: std.os.DirFd) -> std.os.Fd
 pub fn recover_reviewed(root: str, changes: Vec<domain.Change>, expected_project_sha256: str)
     -> str needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
+    let writer = acquire_checkout(root)?
+    defer release_checkout(move writer)
     let dir = open_root(root)?
     defer std.os.DirFd.close_quiet(move dir)
     let text = read_application_file(dir, APPLY_MARKER)?
@@ -384,7 +409,7 @@ pub fn recover_reviewed(root: str, changes: Vec<domain.Change>, expected_project
     if !has_entry(retained, "copies.json")? {
         let current = capture_declared(root)?
         if current.manifest().digest() != expected_project_sha256 { refuse("application recovery copies are incomplete and the project differs from its baseline")? }
-        current.rollback_reviewed(root, changes)?
+        current.rollback_with_owner(root, changes, writer)?
         return journal.recovery
     }
     let copies = read_project_input(retained, "", "copies.json")?
@@ -393,7 +418,7 @@ pub fn recover_reviewed(root: str, changes: Vec<domain.Change>, expected_project
     if project.manifest().digest() != expected_project_sha256 { refuse("application recovery baseline changed")? }
     project.confirm_trial(locations.before, [])?
     project.confirm_trial(locations.after, changes)?
-    project.rollback_reviewed(root, changes)?
+    project.rollback_with_owner(root, changes, writer)?
     journal.recovery
 }
 
@@ -404,4 +429,66 @@ priv fn confirm_application_marker(project: ProjectFiles, root: str, recovery: s
     let dir = open_root(root)?
     defer std.os.DirFd.close_quiet(move dir)
     if read_application_file(dir, APPLY_MARKER)? != std.json.encode(expected) { refuse("application root or marker changed")? }
+}
+
+pub struct SaveObservation { state: str, recovery: str }
+
+pub fn observe_reviewed_save(root: str, changes: Vec<domain.Change>, baseline: str, candidate: str, record: str) -> SaveObservation
+needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let live = capture_declared(root)?
+    if !has_entry(dir, APPLY_MARKER)? {
+        let digest = live.manifest().digest()
+        if digest == baseline { return SaveObservation { state: "baseline", recovery: "" } }
+        if digest == candidate { return SaveObservation { state: "candidate", recovery: "" } }
+        refuse("source differs from the complete approved baseline and candidate. Keep the save unresolved")?
+    }
+    let lock = lock_application_marker(dir)?
+    defer std.os.close_quiet(move lock)
+    let text = read_application_file(dir, APPLY_MARKER)?
+    let journal = std.json.decode<ApplyJournal>(text) catch { std.json.Bad { .. } => fail Refused { message: "the retained save marker is invalid" } }
+    let retained = open_root(journal.recovery)?
+    defer std.os.DirFd.close_quiet(move retained)
+    if read_application_file(retained, "review.json")? != record { refuse("the marker's retained review differs from the authorized session review")? }
+    let copy_text = read_application_file(retained, "copies.json")?
+    let copies = std.json.decode<CopyLocations>(copy_text) catch { std.json.Bad { .. } => fail Refused { message: "the retained copy locations are invalid" } }
+    let original = capture_declared(copies.before)?
+    if original.manifest().digest() != baseline || journal != application_journal(original, root, journal.recovery, changes)? { refuse("the marker does not match the current root and approved baseline")? }
+    original.confirm_trial(copies.before, [])?
+    original.confirm_trial(copies.after, changes)?
+    let expected = original.changed(changes)?
+    if expected.manifest().digest() != candidate { refuse("the retained candidate differs from its approved proof")? }
+    let phase = if live == original { "baseline" } else if live == expected { "candidate" } else {
+        let applied: Vec<domain.Change> = []
+        for change in changes {
+            let .Some(source) = live.source(change.path) else { fail Refused { message: "a recovery target is unavailable" } }
+            if source == change.after { applied.push(change.clone()) }
+            else if source != change.before { refuse("a recovery target contains a user edit. Source was preserved")? }
+        }
+        if live != original.changed(applied)? { refuse("other project inputs changed after the interrupted save")? }
+        "partial"
+    }
+    if read_application_file(dir, APPLY_MARKER)? != text { refuse("the save marker changed during observation")? }
+    SaveObservation { state: phase, recovery: journal.recovery.clone() }
+}
+
+pub fn finish_reviewed_observation(root: str, changes: Vec<domain.Change>, baseline: str, candidate: str, record: str)
+needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let writer = acquire_checkout(root)?
+    defer release_checkout(move writer)
+    let live = capture_declared(root)?
+    confirm_checkout_project(writer, live)?
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if !has_entry(dir, APPLY_MARKER)? { return }
+    let original_text = read_application_file(dir, APPLY_MARKER)?
+    let observed = observe_reviewed_save(root, changes, baseline, candidate, record)?
+    if observed.state == "partial" { refuse("partial source requires a separately authorized rollback")? }
+    let lock = lock_application_marker(dir)?
+    defer std.os.close_quiet(move lock)
+    let text = read_application_file(dir, APPLY_MARKER)?
+    if text != original_text { refuse("the exact save marker changed before retirement")? }
+    live.confirm_current(root)?
+    finish_application(dir, lock, text)?
 }

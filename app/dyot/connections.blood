@@ -8,6 +8,12 @@ priv fn model_label(proposal: runtime.Proposal) -> str {
 
 priv fn launch_options(args: [str]) -> dyotcli.Options needs { std.os.Libc } fails { dyotcli.Invalid } {
     let options = dyotcli.parse(args)?
+    if !options.required_verifier.is_empty() {
+        let selected = read_verifier_selection(options.required_verifier, options.root) catch {
+            runtime.Rejected { message } => fail dyotcli.Invalid { message }
+        }
+        options.verifier = selected.binding.clone()
+    }
     if options.connections_path.is_empty() { return move options }
     let text = localfiles.read_connections(options.connections_path, options.root, inference.MAX_CONNECTIONS_BYTES) catch {
         localfiles.Refused { message } => fail dyotcli.Invalid { message: "Cannot use --connections. $message" },
@@ -17,11 +23,11 @@ priv fn launch_options(args: [str]) -> dyotcli.Options needs { std.os.Libc } fai
     dyotcli.with_connections(move options, text)?
 }
 
-priv fn model_choices(bindings: [inference.Binding]) -> Vec<terminal.Choice> fails { hosted.InvalidSelection } {
-    let choices = Vec.new<terminal.Choice>()
+priv fn model_choices(bindings: [inference.Binding]) -> Vec<reviewterminal.Choice> fails { hosted.InvalidSelection } {
+    let choices = Vec.new<reviewterminal.Choice>()
     for binding in bindings {
         for offering in hosted.offerings(binding.provider)? {
-            choices.push(terminal.Choice {
+            choices.push(reviewterminal.Choice {
                 connection: binding.name.clone()
                 provider: binding.provider.clone()
                 model: offering.model.clone()
@@ -35,7 +41,7 @@ priv fn model_choices(bindings: [inference.Binding]) -> Vec<terminal.Choice> fai
     move choices
 }
 
-priv fn apply_pick(move options: dyotcli.Options, choices: [terminal.Choice], pick: terminal.Pick) -> dyotcli.Options
+priv fn apply_pick(move options: dyotcli.Options, choices: [reviewterminal.Choice], pick: reviewterminal.Pick) -> dyotcli.Options
     fails { hosted.InvalidSelection }
 {
     let invalid = hosted.InvalidSelection { message: "This selection has no matching connection." }
@@ -55,14 +61,14 @@ priv fn apply_pick(move options: dyotcli.Options, choices: [terminal.Choice], pi
 }
 
 priv fn pick_model(move options: dyotcli.Options) -> dyotcli.Options
-    needs { std.sys.Stdio } fails { hosted.InvalidSelection, std.sys.IoError, terminal.Refused }
+    needs { std.sys.Stdio } fails { hosted.InvalidSelection, std.sys.IoError, reviewterminal.Refused }
 {
     let choices = model_choices(options.bindings)?
-    if options.prompt.is_empty() { options.prompt = terminal.ask_task()? }
+    if options.prompt.is_empty() { options.prompt = reviewterminal.ask_task()? }
     let pick = if options.mode == .Solve {
-        terminal.pick_project(choices, terminal.ProjectScope { root: options.root.clone(), compiler: options.compiler.clone(), scratch: options.scratch.clone() }, options.prompt)?
+        reviewterminal.pick_project(choices, reviewterminal.ProjectScope { root: options.root.clone(), compiler: options.compiler.clone(), scratch: options.scratch.clone() }, options.prompt)?
     } else {
-        terminal.pick(choices, std.path.join(options.root, options.file), options.prompt)?
+        reviewterminal.pick(choices, std.path.join(options.root, options.file), options.prompt)?
     }
     apply_pick(move options, choices, pick)?
 }

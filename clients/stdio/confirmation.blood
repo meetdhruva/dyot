@@ -5,26 +5,26 @@ priv fn cancel_confirmation(move pending: Option<std.tasks.Task<str, PromptError
 }
 
 priv fn interrupted_confirmation(mut adapter: acp.Adapter, session_id: str, usage: Option<Usage>)
-    needs { std.sys.Stdio } fails { std.sys.IoError }
+    needs { Delivery } fails { std.sys.IoError }
 {
-    write_line(acp.encode_text_update(session_id, with_usage("The reviewed files were saved. Saved-file verification was interrupted. Do not retry the save automatically. Inspect the saved files and retained recovery review before continuing.", usage)))?
-    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+    Delivery.write(acp.encode_text_update(session_id, with_usage("The reviewed files were saved. Saved-file verification was interrupted. Do not retry the save automatically. Inspect the saved files and retained recovery review before continuing.", usage)))?
+    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
 }
 
 priv fn failed_confirmation(mut adapter: acp.Adapter, session_id: str, usage: Option<Usage>, message: str)
-    needs { std.sys.Stdio } fails { std.sys.IoError }
+    needs { Delivery } fails { std.sys.IoError }
 {
     let summary = with_usage("The reviewed files were saved, but saved-file verification failed. Inspect the saved files and retained recovery review before continuing. Do not retry the save automatically. $message", usage)
-    write_line(acp.encode_text_update(session_id, summary))?
-    if adapter.fail_prompt(session_id, summary) is .Some(json) { write_line(json)? }
+    Delivery.write(acp.encode_text_update(session_id, summary))?
+    if adapter.fail_prompt(session_id, summary) is .Some(json) { Delivery.write(json)? }
 }
 
 priv fn confirm_saved(mut adapter: acp.Adapter, session_id: str, saved: SavedChange, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Confirmation } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.tasks.Tasks, Confirmation } fails { std.sys.IoError }
 {
     let update = "The reviewed files were saved. Verifying the saved files."
     if !saved.notice.is_empty() { update.push(" "); update.push(saved.notice) }
-    write_line(acp.encode_text_update(session_id, update))?
+    Delivery.write(acp.encode_text_update(session_id, update))?
     scope(max_concurrency = 1) {
         let pending = Option.Some(fork { Confirmation.confirm(saved.record)? })
         defer cancel_confirmation(move pending)

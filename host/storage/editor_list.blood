@@ -1,0 +1,38 @@
+namespace sessionstore
+
+pub fn editor_page(store: Store, cursor: str) -> EditorPage
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
+{
+    editor_access(store)?
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    let after = ""
+    if !cursor.is_empty() {
+        let parts = cursor.split(".")
+        if parts.len() != 2 { error("invalid conversation cursor")? }
+        after = parts[0].clone()
+        if parts[1] != identity.sha256("${store.scope.scope}\n$after") { error("conversation cursor belongs to another catalog")? }
+        let _ = editor_load(mut db, store, after)?
+    }
+    let ids: Vec<str> = []
+    let local = query(mut db, "SELECT session_id FROM objectives WHERE session_id>? ORDER BY session_id LIMIT 51", [string(after)])?
+    for i in 0..local.len() { ids.push(text(local, i, 0)?) }
+    if editor_exists(mut db)? {
+        let editor = query(mut db, "SELECT id FROM editor_sessions WHERE id>? ORDER BY id LIMIT 51", [string(after)])?
+        for i in 0..editor.len() { ids.push(text(editor, i, 0)?) }
+    }
+    ids.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let page: Vec<EditorSession> = []
+    let last_id = after.clone()
+    let more = for id in ids {
+        if id == last_id { continue }
+        if page.len() == 50 { break true }
+        page.push(editor_current(mut db, editor_load(mut db, store, id)?)?)
+        last_id = id.clone()
+    } else { false }
+    let next_cursor = if more {
+        let last = page[page.len() - 1].session_id.clone()
+        "$last.${identity.sha256("${store.scope.scope}\n$last")}"
+    } else { "" }
+    EditorPage { sessions: move page, next_cursor }
+}

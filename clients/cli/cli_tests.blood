@@ -33,7 +33,7 @@ test "help version run and acp expose explicit options" {
     assert parse([])?.mode == .Help
     assert parse(["--help"])?.mode == .Help
     assert parse(["--version"])?.mode == .Version
-    assert help("catalog fixture").contains("0.0.26") && help("catalog fixture").contains("not sandboxed") && help("catalog fixture").contains("Example")
+    assert help("catalog fixture").contains(identity.BLOOD_VERSION) && help("catalog fixture").contains("not sandboxed") && help("catalog fixture").contains("Example")
     let options = parse(run_args())?
     assert options.mode == .Run
     assert options.root == "/work/demo" && options.file == "rules.blood"

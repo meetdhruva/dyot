@@ -7,6 +7,8 @@ pub enum Block { Text(str), ResourceLink { uri: str, name: str, source_json: str
 pub enum Event {
     Reply(str), NewSession { id: Id, cwd: str },
     Prompt { id: Id, session_id: str, blocks: Vec<Block> },
+    ListSessions { id: Id, cwd: Option<str>, cursor: Option<str> },
+    LoadSession { id: Id, session_id: str, cwd: str, replay: bool },
     Cancel { session_id: str }, EditorRead(Option<str>), Permission(bool), Ignore
 }
 
@@ -24,6 +26,7 @@ pub fn StopReason.wire(reason: StopReason) -> str {
 }
 
 pub struct Adapter {
+    attachment: Option<AttachmentSelection> = .None
     phase: Phase = .Uninitialized,
     session_id: str = "",
     pending_id: Option<Id> = .None
@@ -32,6 +35,8 @@ pub struct Adapter {
     pending_read: Option<Id> = .None
     pending_permission: Option<Id> = .None
     menu: Option<ModelMenu> = .None
+    launch_choice: Option<ModelChoice> = .None
+    history_enabled: bool = false
 }
 
 pub fn Adapter.new() -> Adapter { Adapter {} }
@@ -99,22 +104,28 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
         adapter.reads_enabled = can_read_files(params)
         adapter.phase = .Ready
         let .Some(request_id) = id else { return .Ignore }
-        return .Reply(encode_result(request_id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":false,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{}},\"authMethods\":[],\"agentInfo\":{\"name\":\"dyot\",\"version\":\"${identity.VERSION}\"}}"))
+        let load = if adapter.history_enabled { "true" } else { "false" }
+        let sessions = if adapter.history_enabled { "\"list\":{},\"resume\":{}" } else { "" }
+        return .Reply(encode_result(request_id, "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":$load,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false},\"mcpCapabilities\":{\"http\":false,\"sse\":false},\"sessionCapabilities\":{$sessions}},\"authMethods\":[],\"agentInfo\":{\"name\":\"dyot\",\"version\":\"${identity.VERSION}\"}}"))
     }
     if adapter.phase == .Uninitialized { return .Reply(encode_error(id, -32600, "Initialize first")) }
+    if method == "session/list" || method == "session/load" || method == "session/resume" {
+        return history_request(mut adapter, method, params, id)
+    }
     if method == "session/new" {
-        if adapter.phase != .Ready { return .Reply(encode_error(id, -32600, "Only one session is supported per connection")) }
+        if adapter.phase != .Ready && !(adapter.history_enabled && adapter.phase == .Idle) { return .Reply(encode_error(id, -32600, "A session must be idle before opening another session")) }
         let .Some(cwd) = get_string(params, "cwd") else { return .Reply(encode_error(id, -32602, "Missing cwd")) }
         if !cwd.starts_with("/") || cwd.contains("\u{0}") { return .Reply(encode_error(id, -32602, "cwd must be an absolute local path")) }
         let .Some(servers) = params.get("mcpServers") else { return .Reply(encode_error(id, -32602, "Missing mcpServers")) }
-        if !servers.is_array() || servers.len() != 0 { return .Reply(encode_error(id, -32602, "Provide an empty mcpServers array. MCP descriptors are unsupported.")) }
+        validate_attachments(servers, adapter.attachment) catch { AttachmentError { message } => return .Reply(encode_error(id, -32602, message)) }
         if has_nonempty_array(params, "additionalDirectories") || has_value(params, "systemPrompt") || has_value(params, "configOptions") {
             return .Reply(encode_error(id, -32602, "Additional roots, system prompts and configuration options are unsupported"))
         }
         let .Some(request_id) = id else { return .Ignore }
+        if !adapter.restore_model(.None) { return .Reply(encode_error(id, -32602, "The launch model is unavailable")) }
         adapter.pending_id = .Some(request_id.clone())
         adapter.phase = .Opening
-        return .NewSession { id: request_id, cwd }
+        return .NewSession { id: request_id.clone(), cwd }
     }
     if method == "session/set_config_option" { return set_config_option(mut adapter, node, params, id) }
     if method == "session/prompt" {

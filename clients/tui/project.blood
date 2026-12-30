@@ -1,4 +1,4 @@
-namespace terminal
+namespace reviewterminal
 
 pub fn approve_project(offer: runtime.ProjectOffer, compiler: str, scratch: str) -> bool
     needs { std.sys.Stdio } fails { std.sys.IoError, Refused }
@@ -15,6 +15,7 @@ pub fn approve_project(offer: runtime.ProjectOffer, compiler: str, scratch: str)
     print_line("Summary   ${safe_text(offer.summary)}")?
     print_line("Model     ${safe_text(offer.model)}")?
     print_line("Usage     ${offer.model_calls} model calls, ${offer.prompt_tokens} prompt tokens, ${offer.output_tokens} output tokens")?
+    print_line("Context   ${offer.context.requests} requests, ${offer.context.request_bytes} request bytes, ${offer.context.compacted_requests} compacted requests, ${offer.context.omitted_observations} omitted observations, ${offer.context.repeated_observations} repeated observations. Bytes exclude provider framing.")?
     if offer.route is .Some(route) {
         print_line("Account   ${safe_text(route.connection)} (${safe_text(route.provider)})")?
     }
@@ -36,6 +37,7 @@ pub fn approve_project(offer: runtime.ProjectOffer, compiler: str, scratch: str)
         print_line("- \"${safe_text(change.before)}\"")?
         print_line("+ \"${safe_text(change.after)}\"")?
     }
+    if !plan.required_verifier_sha256.is_empty() { print_line("Verifier proof SHA-256 ${safe_text(plan.required_verifier_sha256)}")? }
     print_line("\nApproval SHA-256 ${safe_text(offer.approval_sha256)}")?
     print_line("Save only these exact changes after rechecking the project and compiler.")?
     print_line("Testing runs the trusted compiler on project code without a process sandbox.")?

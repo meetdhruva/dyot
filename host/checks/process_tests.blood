@@ -1,0 +1,142 @@
+namespace bloodchecks
+
+priv fn probe_command(script: str, timeout_ns: u64 = 1000000000) -> std.sys.Command {
+    let command = std.sys.command("/bin/sh")
+    command.cwd = "/"
+    command.args = ["-c", script.clone()]
+    command.env = .Some([])
+    command.timeout_ns = timeout_ns
+    command
+}
+
+priv fn probe_child(script: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(probe_command(script, 30000000000), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+}
+
+priv fn await_probe_end(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..100 {
+        if (try std.sys.Process.kill(pid.to_u64(), 0)).is_err() { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn supervise_probe(command: std.sys.Command) -> CompilerReport needs { std.sys.Process, std.sys.Clock } fails { CheckError } {
+    supervise_trial(command) catch { std.sys.IoError { .. } => { assert false; fail CheckError.InvalidInput }, _ => ? }
+}
+
+priv fn collect_probe(move child: std.sys.IoChild, timeout_ns: u64) -> CompilerReport needs { std.sys.Process, std.sys.Clock } fails { CheckError } {
+    collect_trial(move child, timeout_ns) catch { std.sys.IoError { .. } => { assert false; fail CheckError.InvalidInput }, _ => ? }
+}
+
+test "trial launch grants only its measured compiler environment and empty stdin" {
+    let command = trial_command("/tools/blood", "/work/trial", "pkg/rules_tests.blood")?
+    assert command.program == "/tools/blood" && command.cwd == "/work/trial"
+    assert command.timeout_ns == TRIAL_TIMEOUT_NS
+    assert command.args == ["test", "--json", "--engine", "vm", "--offline", "--frozen", "--timeout", "5", "pkg/rules_tests.blood"]
+    assert command.env == .Some(["BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_OFFLINE=1"])
+    provide { std.sys.Host } {
+        let observed = supervise_probe(probe_command("if read ignored; then exit 9; fi; printf 'complete'; printf 'diagnostic' >&2; exit 7"))?
+        assert observed.status == 7 && observed.text == "complete"
+    }
+}
+
+test "large compiler pipes remain distinct and cannot override a failing exit" {
+    provide { std.sys.Host } {
+        let observed = supervise_probe(probe_command("i=0; while [ \"$$i\" -lt 16 ]; do printf '%32768s' ''; printf '%32768s' '' >&2; i=$$((i+1)); done; printf 'complete'; exit 7"))?
+        assert observed.text.len() == 524296 && observed.text.ends_with("complete") && observed.status == 7
+        assert (try parse_trial(observed.text, observed.status, "rules_tests.blood")).is_err()
+        for stderr in [false, true] {
+            let script = if stderr { "printf '%1048577s' '' >&2; /bin/sleep 30" } else { "printf '%1048577s' ''; /bin/sleep 30" }
+            assert (try supervise_probe(probe_command(script))) is .Err(CheckError.OutputLimit)
+        }
+    }
+}
+
+test "a bounded timeout cannot accept early output or closed pipes as completion" {
+    provide { std.sys.Host } {
+        for script in ["printf '{\"ok\":true}'; /bin/sleep 30", "exec 1>&- 2>&-; /bin/sleep 30"] {
+            let started = std.sys.Clock.now()
+            assert (try supervise_probe(probe_command(script, 100000000))) is .Err(CheckError.TimedOut)
+            assert std.sys.Clock.now() - started < 1000000000
+        }
+        assert (try supervise_probe(probe_command("kill -TERM $$$$"))) is .Err(CheckError.UnexpectedStatus)
+        let missing = std.sys.command("/nonexistent/dyot-trial-compiler")
+        missing.timeout_ns = 100000000
+        assert (try supervise_probe(missing)) is .Err(CheckError.SpawnFailed)
+    }
+}
+
+test "cancelling a loaded or silent compiler reaps the owned process group" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for noisy in [false, true] {
+            let script = if noisy { "i=0; while [ \"$$i\" -lt 64 ]; do printf '%8192s' ''; printf '%8192s' '' >&2; i=$$((i+1)); done; /bin/sleep 30" } else { "exec 1>&- 2>&-; /bin/sleep 30" }
+            let pids = std.sync.Channel.new<u32>(1)
+            defer std.sync.Channel.release(move pids)
+            let ended = std.sync.Channel.new<CheckError>(1)
+            defer std.sync.Channel.release(move ended)
+            let pid: u32 = 0
+            let started = std.sys.Clock.now()
+            scope(max_concurrency = 1) {
+                let task = fork {
+                    let child = probe_child(script) catch { std.sys.IoError { .. } => fail CheckError.SpawnFailed }
+                    let observed: Option<()> = try {
+                        let out = std.bytes.Bytes.new()
+                        let err = std.bytes.Bytes.new()
+                        let stdout_count = child.read_stdout_within(mut out, 1000000000)?
+                        let stderr_count = child.read_stderr_within(mut err, 1000000000)?
+                        assert (stdout_count > 0 && stderr_count > 0) == noisy
+                    }
+                    if observed.is_none() { child.abort(); assert false; fail CheckError.InvalidInput }
+                    assert pids.send(child.pid()).is_ok()
+                    let result = try collect_probe(move child, 30000000000)
+                    assert result is .Err(CheckError.Cancelled)
+                    assert ended.send(CheckError.Cancelled).is_ok()
+                }
+                let .Ok(child_pid) = pids.recv_timeout(1000000000) else { std.tasks.Task.cancel(move task); assert false; return }
+                pid = child_pid
+                std.tasks.Task.cancel(move task)
+            }
+            assert ended.try_recv() == .Ok(CheckError.Cancelled)
+            assert await_probe_end(pid)
+            assert std.sys.Clock.now() - started < 1000000000
+        }
+    }
+}
+
+test "a leader exit never accepts a report held open by a descendant" {
+    provide { std.sys.Host } {
+        let child = probe_child("/bin/sleep 30 & printf '%s\\n' \"$$!\"; exit 0")?
+        let pid = child.pid()
+        let descendant: Option<u32> = try {
+            let prefix = std.bytes.Bytes.new()
+            let _ = child.read_stdout_within(mut prefix, 1000000000)?
+            std.text.parse_u64(prefix.to_str()?.trim())?.to_u32()
+        }
+        let .Some(descendant_pid) = descendant else { child.abort(); assert false; return }
+        let result = try collect_probe(move child, 1000000000)
+        assert result is .Err(CheckError.IncompleteRun)
+        assert await_probe_end(pid)
+        assert await_probe_end(descendant_pid)
+    }
+}
+
+
+test "successful trial completion also stops descendants with redirected streams" {
+    provide { std.sys.Host } {
+        let observed = supervise_probe(probe_command("/bin/sleep 30 >/dev/null 2>&1 & printf '%s\\n' \"$$!\""))?
+        assert observed.status == 0
+        let descendant_pid = std.text.parse_u64(observed.text.trim())?.to_u32()
+        assert await_probe_end(descendant_pid)
+    }
+}
+
+
+test "clean exits retain output across independently observed pipe completion" {
+    provide { std.sys.Host } {
+        for _ in 0..32 {
+            let observed = supervise_probe(probe_command("printf complete; printf diagnostic >&2"))?
+            assert observed.status == 0 && observed.text == "complete"
+        }
+    }
+}

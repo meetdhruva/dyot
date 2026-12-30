@@ -1,0 +1,65 @@
+namespace hosted
+
+priv fn chat_usage(root: std.json.Cursor) -> inference.TokenUsage fails { Error, std.json.Bad } {
+    let prompt = root.field("prompt_tokens")?.as_u64()?
+    let output = root.field("completion_tokens")?.as_u64()?
+    let total = usage_sum(prompt, output)?
+    if root.get_field("total_tokens")? is .Some(value) && value.as_u64()? != total { fail Error.MalformedReply }
+    let reasoning: Option<u64> = .None
+    if root.get_field("completion_tokens_details")? is .Some(details) {
+        reasoning = optional_number(details, "reasoning_tokens")?
+    }
+    let cached = optional_number(root, "prompt_cache_hit_tokens")?
+    if root.get_field("prompt_tokens_details")? is .Some(details) {
+        let value = optional_number(details, "cached_tokens")?
+        if cached.is_some() && value.is_some() && cached != value { fail Error.MalformedReply }
+        if value.is_some() { cached = value }
+    }
+    if optional_number(root, "prompt_cache_miss_tokens")? is .Some(miss) && cached is .Some(hit) {
+        if usage_sum(hit, miss)? != prompt { fail Error.MalformedReply }
+    }
+    subset(reasoning, output)?
+    subset(cached, prompt)?
+    inference.TokenUsage { input_tokens: prompt, output_tokens: output, cached_input_tokens: cached, reasoning_tokens: reasoning }
+}
+
+priv fn stream_chat(mut stream: StreamDecoder, event: str, root: std.json.Cursor) fails { Error, std.json.Bad } {
+    if !event.is_empty() && event != "message" { fail Error.MalformedReply }
+    if root.field("object")?.as_str()? != "chat.completion.chunk" || root.field("model")?.as_str()? != stream.selection.model_id() { fail Error.MalformedReply }
+    bind_request(mut stream, root.field("id")?.as_str()?)?
+    let choices = root.field("choices")?
+    let choice = choices.next_elem()?
+    if choices.next_elem()?.is_some() { fail Error.MalformedReply }
+    if choice is .Some(value) {
+        if stream.stopped || stream.usage_final || value.field("index")?.as_u64()? != 0 { fail Error.MalformedReply }
+        let delta = value.field("delta")?
+        if delta.kind()? != .Object { fail Error.MalformedReply }
+        if delta.get_field("tool_calls")?.is_some() || delta.get_field("function_call")?.is_some() {
+            stream.invalid_content = true
+        }
+        if delta.get_field("refusal")? is .Some(refusal) && refusal.kind()? != .Null {
+            let _ = refusal.as_str()?
+            stream.invalid_content = true
+        }
+        if delta.get_field("role")? is .Some(role) {
+            if stream.started || role.as_str()? != "assistant" { fail Error.MalformedReply }
+            stream.started = true
+        }
+        if !stream.started { fail Error.MalformedReply }
+        if delta.get_field("reasoning_content")? is .Some(reasoning) && reasoning.kind()? != .Null {
+            let _ = reasoning.as_str()?
+        }
+        if delta.get_field("content")? is .Some(text) && text.kind()? != .Null { append_text(mut stream, text.as_str()?)? }
+        if value.get_field("finish_reason")? is .Some(reason) && reason.kind()? != .Null {
+            stream.stop_reason = reason.as_str()?
+            stream.stopped = true
+        }
+    }
+    if root.get_field("usage")? is .Some(usage) && usage.kind()? != .Null {
+        if !stream.stopped { fail Error.MalformedReply }
+        let measured = chat_usage(usage)?
+        if stream.usage_final && stream.usage != .Some(measured) { fail Error.MalformedReply }
+        stream.usage = .Some(move measured)
+        stream.usage_final = true
+    } else if choice.is_none() { fail Error.MalformedReply }
+}

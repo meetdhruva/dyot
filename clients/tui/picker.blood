@@ -1,4 +1,4 @@
-namespace terminal
+namespace reviewterminal
 
 pub struct Choice {
     connection: str

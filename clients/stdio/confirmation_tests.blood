@@ -25,7 +25,7 @@ layer SlowConfirmation: Confirmation needs { std.tasks.Tasks } {
 }
 
 priv fn confirmation_with_input(input: str) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Confirmation } fails { std.sys.IoError }
+    needs { std.sys.Stdio, Delivery, std.sys.Poll, std.tasks.Tasks, Confirmation } fails { std.sys.IoError }
 {
     let adapter = review_adapter()
     let reader = Reader.new()
@@ -38,7 +38,7 @@ priv fn confirmation_with_input(input: str) -> bool
 }
 
 test "saved confirmation completes without exposing its opaque input" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, Confirmed } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, Confirmed, DirectDelivery } {
         assert !confirmation_with_input("")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("saved-file tests passed")
@@ -51,7 +51,7 @@ test "saved confirmation completes without exposing its opaque input" {
 }
 
 test "saved confirmation failure preserves saved state and recovery information" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, ConfirmationFailure } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, ConfirmationFailure, DirectDelivery } {
         assert !confirmation_with_input("")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("reviewed files were saved, but saved-file verification failed")
@@ -66,7 +66,7 @@ test "saved confirmation failure preserves saved state and recovery information"
 }
 
 test "cancellation interrupts blocked saved verification with truthful saved state" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, SlowConfirmation } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, SlowConfirmation, DirectDelivery } {
         let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}"#
         assert !confirmation_with_input("$cancel\n")?
         let output = std.sys.Stdio.Capture.stdout_text()?
@@ -81,7 +81,7 @@ test "cancellation interrupts blocked saved verification with truthful saved sta
 }
 
 test "EOF interrupts saved verification without replaying a save" {
-    provide { std.sys.Stdio.Capture, EndedInput, std.tasks.PoolTasks, SlowConfirmation } {
+    provide { std.sys.Stdio.Capture, EndedInput, std.tasks.PoolTasks, SlowConfirmation, DirectDelivery } {
         assert confirmation_with_input("")?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("verification was interrupted")
@@ -92,14 +92,15 @@ test "EOF interrupts saved verification without replaying a save" {
 }
 
 layer SavedResult: Approval {
-    fn apply(payload: str) -> SavedChange {
-        assert payload == "opaque-private-payload"
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        permit.discard()
+        assert payload == review_payload()
         SavedChange { record: "opaque-saved-result", notice: "Recovery in review.json" }
     }
 }
 
 test "review summary and usage precede permission and confirmation follows save" {
-    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, SavedResult, Confirmed } {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, SavedResult, Confirmed, DirectDelivery } {
         let adapter = review_adapter()
         let reader = Reader.new()
         reader.chunk.push_str(all_reads())
@@ -123,8 +124,9 @@ test "review summary and usage precede permission and confirmation follows save"
 }
 
 layer CancelAfterSave: Approval needs { std.sys.Stdio.CaptureControl } {
-    fn apply(payload: str) -> SavedChange {
-        assert payload == "opaque-private-payload"
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        permit.discard()
+        assert payload == review_payload()
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session-1\"}}\n")
         SavedChange { record: "opaque-saved-result", notice: "Recovery in review.json" }
     }
@@ -142,7 +144,7 @@ layer AvailableInput: std.sys.Poll needs { std.sys.Stdio.CaptureControl } {
 }
 
 test "cancellation arriving after save interrupts final verification without repeating approval" {
-    provide { std.sys.Stdio.Capture, AvailableInput, std.sys.Clock.Test, std.tasks.PoolTasks, CancelAfterSave, SlowConfirmation } {
+    provide { std.sys.Stdio.Capture, AvailableInput, std.sys.Clock.Test, std.tasks.PoolTasks, CancelAfterSave, SlowConfirmation, DirectDelivery } {
         let adapter = review_adapter()
         let reader = Reader.new()
         reader.chunk.push_str(all_reads())

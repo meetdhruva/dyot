@@ -1,0 +1,91 @@
+namespace dyot
+
+test "terminal shutdown watches only unblocked default dispositions" {
+    for signal in [std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup] {
+        let bit = 1u64 << (signal.number() - 1).to_u64()
+        assert terminal_watches_signal(std.os.SIG_DFL, 0, signal)
+        assert !terminal_watches_signal(std.os.SIG_DFL, bit, signal)
+        assert !terminal_watches_signal(std.os.SIG_IGN, 0, signal)
+        assert !terminal_watches_signal(4096, 0, signal)
+        assert terminal_watches_signal(std.os.SIG_DFL, 1u64 << 29, signal)
+    }
+}
+
+
+test "signal shutdown is delivered after a full progress queue" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let output = std.sync.Channel.new<interactive.Message>(1)
+        let waker = wake.waker()
+        assert output.send(.Activity("before")) is .Ok(_)
+        scope {
+            let sender = fork { notify_terminal_exit(output, waker, 143) }
+            let received = output.recv_timeout(2000000000)
+            let _ = std.tasks.Task.join(move sender)
+            assert received is .Ok(.Activity("before"))
+        }
+        assert output.try_recv() is .Ok(.Shutdown(143))
+        assert output.try_recv() is .Err(.Empty)
+        output.close()
+        std.sync.Channel.release(move output)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "signal monitor reports the first selected signal and holds ownership until join" {
+    provide { std.sys.Signals.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let watcher = std.sys.Signals.open([.Term, .Hup])?
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+        let output = std.sync.Channel.new<interactive.Message>(2)
+        let finished = std.sync.WaitFlag.new()
+        std.sys.Signals.Test.inject(.Hup)
+        std.sys.Signals.Test.inject(.Term)
+        let ownership = std.sync.Channel.new<std.sys.SignalWatcher>(1)
+        match move ownership.send(move watcher) { .Ok(_) => (), .Err(error) => match move error { .Full { item } | .Closed { item } => { std.sys.Signals.close(move item) ?? (); assert false } } }
+        let observed = false
+        scope {
+            let task = fork { receive_terminal_signals(ownership, finished, output, waker) }
+            let received = output.recv_timeout(2000000000)
+            observed = received is .Ok(.Shutdown(129))
+            finished.notify_all()
+            assert std.tasks.Task.join_ok(move task) == 129
+        }
+        ownership.close_drain(|move pending: std.sys.SignalWatcher| { std.sys.Signals.close(move pending) ?? () })
+        assert observed
+        assert output.try_recv() is .Err(.Empty)
+        output.close()
+        std.sync.Channel.release(move output)
+        terminal.WakeChannel.close(move wake)
+        std.sync.WaitFlag.close(move finished)
+    }
+}
+
+test "a completed terminal releases its watcher without dispatching shutdown" {
+    provide { std.sys.Signals.Test, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc } {
+        let watcher = std.sys.Signals.open([.Term])?
+        let wake = terminal.WakeChannel.open()
+        let output = std.sync.Channel.new<interactive.Message>(1)
+        let finished = std.sync.WaitFlag.new()
+        finished.notify_all()
+        std.sys.Signals.Test.inject(.Term)
+        assert monitor_terminal_signals(move watcher, finished, output, wake.waker()) == 0
+        assert output.try_recv() is .Err(.Empty)
+        output.close()
+        std.sync.Channel.release(move output)
+        terminal.WakeChannel.close(move wake)
+        std.sync.WaitFlag.close(move finished)
+    }
+}
+
+
+test "signal exit survives a closed frontend and preserves a prior failure" {
+    assert select_terminal_exit_code(0, 143) == 143
+    assert select_terminal_exit_code(143, 143) == 143
+    assert select_terminal_exit_code(0, 129) == 129
+    assert select_terminal_exit_code(0, 130) == 130
+    assert select_terminal_exit_code(4, 143) == 4
+    assert select_terminal_exit_code(1, 143) == 1
+    assert select_terminal_exit_code(143, 4) == 4
+    assert select_terminal_exit_code(0, 0) == 0
+}

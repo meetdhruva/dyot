@@ -1,0 +1,131 @@
+namespace mcptools
+
+pub const MAX_SEQUENCE_CALLS: u64 = 8
+pub const MAX_SEQUENCE_WIRE_BYTES: u64 = 8388608
+
+@derive(std.Json, Eq)
+pub struct SequenceCall { tool: ToolIdentity, arguments: str }
+
+@derive(std.Json, Eq)
+pub struct SequenceInvocation {
+    request_id: str
+    candidate_sha256: str
+    calls: Vec<SequenceCall>
+    deadline_ns: u64 = MAX_DEADLINE_NS
+    max_response_bytes: u64 = MAX_RESULT_BYTES
+    max_wire_bytes: u64 = MAX_SEQUENCE_WIRE_BYTES
+}
+
+@derive(std.Json, Eq)
+pub struct SequenceObservation { ordinal: u64, observation: Observation }
+
+@derive(std.Json, Eq)
+pub struct SequenceFailure {
+    ordinal: u64
+    tool: Option<ToolIdentity> = .None
+    failure: Failure
+    observation_sha256: str = ""
+    observation_bytes: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SequenceResult {
+    request_id: str
+    candidate_sha256: str
+    completed: Vec<SequenceObservation>
+    failure: Option<SequenceFailure> = .None
+    unattempted_steps: u64
+    response_bytes: u64 = 0
+    received_wire_bytes: u64 = 0
+}
+
+priv fn validate_sequence(input: SequenceInvocation, mut result: SequenceResult) fails { Failure } {
+    if !token(input.request_id, 96) || !digest(input.candidate_sha256) || input.calls.is_empty() || input.calls.len() > MAX_SEQUENCE_CALLS || input.deadline_ns == 0 || input.deadline_ns > MAX_DEADLINE_NS || input.max_response_bytes == 0 || input.max_response_bytes > MAX_RESULT_BYTES || input.max_wire_bytes == 0 || input.max_wire_bytes > MAX_SEQUENCE_WIRE_BYTES {
+        refuse(.InvalidInvocation, "provide one through eight exact calls with a candidate identity and bounded sequence allowances")?
+    }
+    let bytes = 0u64
+    for index in 0..input.calls.len() {
+        let call = input.calls[index]
+        result.failure = .Some(SequenceFailure { ordinal: index + 1, tool: .Some(call.tool.clone()), failure: Failure { kind: .InvalidInvocation, execution: .NotStarted, message: "invalid sequence call" } })
+        if !token(call.tool.name, 128) || !digest(call.tool.installation_sha256) || !digest(call.tool.input_schema_sha256) || (!call.tool.output_schema_sha256.is_empty() && !digest(call.tool.output_schema_sha256)) || call.arguments.len() > MAX_RESULT_BYTES - bytes {
+            refuse(.InvalidInvocation, "sequence calls exceed the argument or identity limits")?
+        }
+        bytes += call.arguments.len()
+        let _ = checked_document(call.arguments, .InvalidArguments, MAX_RESULT_BYTES)?
+    }
+    result.failure = .None
+}
+
+priv fn preflight_sequence(catalog: Catalog, input: SequenceInvocation, mut result: SequenceResult) fails { Failure } {
+    for index in 0..input.calls.len() {
+        let call = input.calls[index]
+        result.failure = .Some(SequenceFailure { ordinal: index + 1, tool: .Some(call.tool.clone()), failure: Failure { kind: .IdentityChanged, execution: .NotStarted, message: "sequence tool differs from the fresh catalog" } })
+        let found: Option<ToolDescription> = .None
+        for tool in catalog.tools { if tool.identity == call.tool { found = .Some(tool.clone()) } }
+        let .Some(tool) = found else { fail Failure { kind: .IdentityChanged, execution: .NotStarted, message: "sequence tool differs from the fresh catalog" } }
+        validate_arguments(tool.input_schema, call.arguments)?
+    }
+    result.failure = .None
+}
+
+pub fn invoke_sequence(installation: Installation, input: SequenceInvocation) -> SequenceResult
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc }
+{
+    let result = SequenceResult { request_id: input.request_id.clone(), candidate_sha256: input.candidate_sha256.clone(), completed: [], unattempted_steps: input.calls.len() }
+    let checked = try validate_sequence(input, mut result)
+    if checked is .Err(reason) {
+        let ordinal = if result.failure is .Some(previous) { previous.ordinal } else { 0 }
+        let tool: Option<ToolIdentity> = if result.failure is .Some(previous) { previous.tool.clone() } else { .None }
+        result.failure = .Some(SequenceFailure { ordinal, tool: move tool, failure: reason })
+        return move result
+    }
+    let outcome = try {
+        check_installation(installation)?
+        let started = std.sys.Clock.now()
+        let child = std.sys.spawn_io(command(installation), std.sys.SpawnOptions.piped()) catch { _ => fail Failure { kind: .SpawnFailed, execution: .NotStarted, message: "cannot start the approved tool sequence" } }
+        defer std.sys.IoChild.abort(move child)
+        let client = client()?
+        let pump = new_pump()?
+        pump.received_limit_bytes = input.max_wire_bytes
+        let work = try {
+            let catalog = discover(mut child, mut client, mut pump, installation, started, input.deadline_ns)?
+            preflight_sequence(catalog, input, mut result)?
+            for index in 0..input.calls.len() {
+                let call = input.calls[index]
+                pump.tool_dispatched = false
+                let request = Invocation { request_id: "${input.request_id}.${index + 1}", candidate_sha256: input.candidate_sha256.clone(), tool: call.tool.clone(), arguments: call.arguments.clone(), deadline_ns: input.deadline_ns }
+                let observed = try invoke_connected(mut child, mut client, mut pump, installation, request, started)
+                match move observed {
+                    .Ok(observation) => {
+                        result.unattempted_steps -= 1
+                        let encoded = std.json.encode(observation)
+                        if encoded.len() > input.max_response_bytes - result.response_bytes {
+                            result.failure = .Some(SequenceFailure { ordinal: index + 1, tool: .Some(call.tool.clone()), failure: Failure { kind: .ResultLimit, execution: .MayHaveRun, message: "sequence observations exceed the remaining response allowance" }, observation_sha256: identity.sha256(encoded), observation_bytes: encoded.len() })
+                            break
+                        }
+                        result.response_bytes += encoded.len()
+                        result.completed.push(SequenceObservation { ordinal: index + 1, observation: move observation })
+                        pump.stderr_bytes.clear()
+                        pump.omitted_stderr_bytes = 0
+                    },
+                    .Err(failure) => {
+                        if pump.tool_dispatched { failure.execution = .MayHaveRun; result.unattempted_steps -= 1 }
+                        result.failure = .Some(SequenceFailure { ordinal: index + 1, tool: .Some(call.tool.clone()), failure })
+                        break
+                    }
+                }
+            }
+        }
+        result.received_wire_bytes = pump.received_bytes
+        cancel_pending(mut child, mut client, pump)
+        stop_child(mut child)
+        work?
+        if result.failure.is_none() { check_installation(installation)? }
+    }
+    if outcome is .Err(failure) {
+        let ordinal = if result.failure is .Some(previous) { previous.ordinal } else { 0 }
+        let tool: Option<ToolIdentity> = if result.failure is .Some(previous) { previous.tool.clone() } else { .None }
+        result.failure = .Some(SequenceFailure { ordinal, tool: move tool, failure })
+    }
+    move result
+}

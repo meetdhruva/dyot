@@ -1,0 +1,177 @@
+namespace mcptools
+
+pub const PROTOCOL_VERSION: str = "2026-07-28"
+pub const MAX_FRAME_BYTES: u64 = 4194304
+pub const MAX_RESULT_BYTES: u64 = 65536
+pub const MAX_CATALOG_BYTES: u64 = 4194304
+pub const MAX_CATALOG_PAGES: u64 = 16
+pub const MAX_CATALOG_TOOLS: u64 = 256
+pub const MAX_DEADLINE_NS: u64 = 5000000000
+priv const READ_SLICE_NS: u64 = 10000000
+priv const MAX_DIAGNOSTIC_BYTES: u64 = 65536
+
+@derive(std.Json, Eq)
+pub struct Installation {
+    publisher: str
+    executable: str
+    executable_sha256: str
+    args: Vec<str>
+    directory: str
+    generation: str
+}
+
+@derive(std.Json, Eq)
+pub struct ToolIdentity {
+    installation_sha256: str
+    publisher: str
+    executable_sha256: str
+    generation: str
+    name: str
+    input_schema_sha256: str
+    output_schema_sha256: str
+}
+
+@derive(std.Json, Eq)
+pub struct ToolDescription {
+    description: str
+    identity: ToolIdentity
+    input_schema: str
+    output_schema: str
+}
+
+@derive(std.Json, Eq)
+pub struct Catalog {
+    tools: Vec<ToolDescription>
+}
+
+@derive(std.Json, Eq)
+pub struct Invocation {
+    request_id: str
+    candidate_sha256: str
+    tool: ToolIdentity
+    arguments: str
+    deadline_ns: u64 = MAX_DEADLINE_NS
+}
+
+@derive(std.Json, Eq)
+pub struct Observation {
+    request_id: str
+    candidate_sha256: str
+    tool: ToolIdentity
+    result: str
+    stderr: str
+    omitted_stderr_bytes: u64
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum Execution { NotStarted, MayHaveRun }
+
+@derive(std.Json, Eq, Copy)
+pub enum FailureKind {
+    InvalidInstallation
+    IdentityChanged
+    InvalidInvocation
+    SpawnFailed
+    Timeout
+    Cancelled
+    Transport
+    InvalidProtocol
+    RpcError
+    InvalidCatalog
+    UnsupportedSchema
+    InvalidArguments
+    ResultLimit
+    ToolError
+    Incomplete
+    InvalidResult
+}
+
+@derive(std.Json, Eq)
+pub struct Failure {
+    kind: FailureKind
+    execution: Execution
+    message: str
+}
+
+@derive(std.Json, Eq)
+pub enum Outcome { Observed { observation: Observation }, Blocked { failure: Failure } }
+
+@derive(std.Json, Eq)
+pub enum CatalogOutcome { Discovered { catalog: Catalog }, Blocked { failure: Failure } }
+
+priv fn refuse(kind: FailureKind, message: str, execution: Execution = .NotStarted) fails { Failure } {
+    fail Failure { kind, execution, message: message.clone() }
+}
+
+priv fn token(text: str, max_bytes: u64) -> bool {
+    if text.is_empty() || text.len() > max_bytes { return false }
+    for byte in std.bytes.of_str(text) {
+        if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 46 && byte != 95 { return false }
+    }
+    true
+}
+
+priv fn digest(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for byte in std.bytes.of_str(text) {
+        if !(byte >= 48 && byte <= 57) && !(byte >= 97 && byte <= 102) { return false }
+    }
+    true
+}
+
+priv fn absolute(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > 4096 || path.contains("\\") { return false }
+    if path == "/" { return true }
+    let parts = path.split("/")
+    for i in 1..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." { return false }
+        for byte in std.bytes.of_str(parts[i]) { if byte < 32 || byte == 127 { return false } }
+    }
+    true
+}
+
+pub fn check_installation(installation: Installation) needs { std.os.Libc } fails { Failure } {
+    if !token(installation.publisher, 128) || !token(installation.generation, 128) || !absolute(installation.executable) || !absolute(installation.directory) || !digest(installation.executable_sha256) || installation.args.len() > 16 {
+        refuse(.InvalidInstallation, "provide a reviewed installation identity and absolute paths")?
+    }
+    if installation.directory != "/" { localfiles.validate_root(installation.directory) catch { _ => fail Failure { kind: .InvalidInstallation, execution: .NotStarted, message: "tool directory must be a canonical real directory" } } }
+    for arg in installation.args {
+        if arg.len() > 4096 || arg.contains("\u{0}") { refuse(.InvalidInstallation, "installation arguments exceed their limit")? }
+    }
+    let actual = localfiles.compiler_sha256(installation.executable) catch {
+        _ => fail Failure { kind: .IdentityChanged, execution: .NotStarted, message: "cannot verify the approved executable" }
+    }
+    if actual != installation.executable_sha256 { refuse(.IdentityChanged, "the installed executable differs from the reviewed build")? }
+}
+
+pub fn read_settings(text: str, limit: u64) -> std.json.Doc fails { Failure } {
+    checked_document(text, .InvalidInvocation, limit)?
+}
+
+priv fn checked_document(text: str, kind: FailureKind, max_bytes: u64) -> std.json.Doc fails { Failure } {
+    if text.len() > max_bytes { refuse(kind, "JSON document exceeds its byte limit")? }
+    let document = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch {
+        _ => fail Failure { kind, execution: .NotStarted, message: "expected a bounded JSON document" }
+    }
+    check_fields(document.root())?
+    move document
+}
+
+priv fn check_fields(node: std.json.DocNode) fails { Failure } {
+    if node.is_object() {
+        let keys: Set<str> = Set.new()
+        let fields = node.fields()
+        loop {
+            let .Some(field) = fields.next(node) else { break }
+            if !keys.insert(field.key_str().clone()) { refuse(.InvalidProtocol, "duplicate JSON field")? }
+            check_fields(field.value)?
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        loop { let .Some(item) = elems.next(node) else { break }; check_fields(item)? }
+    }
+}
+
+pub fn Installation.digest(installation: Installation) -> str {
+    identity.sha256("dyot.mcp.installation.v1\n${std.json.encode(installation)}")
+}

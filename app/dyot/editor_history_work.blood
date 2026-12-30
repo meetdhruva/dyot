@@ -1,0 +1,116 @@
+namespace dyot
+
+layer StoredEditorInference(choice: Option<acp.ModelChoice>): SessionInference needs { EditorRoute } {
+    fn validate(instruction: str) fails { runtime.Rejected } { EditorRoute.validate(instruction) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } } }
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } { EditorRoute.exchange(choice, request)? }
+}
+
+priv fn editor_state(store: sessionstore.Store, context: acpstdio.HistoryContext) -> runtime.SessionState
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    let current = editor_expected(store, context)?
+    if current.objective_id.is_empty() { fail runtime.Rejected { message: "Admit a task before starting work." } }
+    sessionstore.show(store, current.objective_id)?
+}
+
+priv fn abandon_editor_attempt(store: sessionstore.Store, context: acpstdio.HistoryContext)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
+{
+    let state = editor_state(store, context) catch { runtime.Rejected { .. } => { return } }
+    if state.status == "running" || state.status == "approved" {
+        let attempt = RecordedAttempt { store: store.clone(), state: state.clone() }
+        let _settled: Option<runtime.SessionState> = try failed_attempt(attempt, "The editor attempt ended before its result was recorded.")
+    }
+}
+
+layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio.HistoryPrompt, acpstdio.HistoryApproval, acpstdio.HistoryConfirmation
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, EditorRoute }
+{
+    fn select(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>) -> acpstdio.SelectedFile fails { acpstdio.PromptError } {
+        fail acpstdio.PromptError { message: "Project investigations select files from saved inputs." }
+    }
+    fn run(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
+        if expected.is_some() { fail acpstdio.PromptError { message: "Project investigations require the complete saved project." } }
+        try {
+            let writer = sessionstore.acquire(store)?
+            defer sessionstore.Writer.release(move writer)
+            let current = editor_expected(store, context)?
+            if current.model_json != encode_editor_choice(choice) { fail runtime.Rejected { message: "The selected model differs from the admitted turn." } }
+            let state = editor_state(store, context)?
+            if state.pending == "model" { fail runtime.Rejected { message: describe_pending_model(state) } }
+            if state.status != "running" || !state.pending.is_empty() || state.stopped { fail runtime.Rejected { message: "This turn cannot dispatch another request. Inspect its recorded outcome." } }
+            defer abandon_editor_attempt(store, context)
+            let input = capture_inputs(paths)?
+            let task = editor_task(blocks, paths.root, input.files.manifest()) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
+            if input.files.manifest().digest() != state.baseline_sha256 || task != state.instruction {
+                fail runtime.Rejected { message: "The task or saved project changed after admission." }
+            }
+            let route = EditorRoute.describe(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
+            if route != state.route || (EditorRoute.disclosure(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }) != state.disclosure { fail runtime.Rejected { message: "The provider route changed after admission." } }
+            let limit = EditorRoute.output_limit(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
+            let attempt = RecordedAttempt { store: store.clone(), state: state.clone() }
+            let result = provide { StoredEditorInference(choice), QuietProgress } {
+                run_attempt(input, attempt, limit) catch { runtime.Rejected { message } => failed_attempt(attempt, message)? }
+            }
+            if result.review_sha256.is_empty() {
+                if result.pending == "model" {
+                    fail runtime.Rejected { message: "${result.summary}\n${describe_pending_model(result)}" }
+                }
+                fail runtime.Rejected { message: result.summary.clone() }
+            }
+            let record = sessionstore.artifact(store, result.review_sha256)?
+            let offer = std.json.decode<runtime.ProjectOffer>(record) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "The retained result is unavailable." } }
+            project_answer(offer)
+        } catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+    }
+    fn apply(context: acpstdio.HistoryContext, payload: str, move permit: domain.PublicationPermit) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
+        let writer = sessionstore.acquire(store) catch { runtime.Rejected { message } => { permit.discard(); fail acpstdio.PromptError { message } } }
+        defer sessionstore.Writer.release(move writer)
+        let prepared = try {
+            let state = editor_state(store, context)?
+            if identity.sha256(payload) != state.review_sha256 { fail runtime.Rejected { message: "The approved review differs from the retained candidate." } }
+            let binding = runtime.project_publication_binding(payload, paths.root, context.session_id)?
+            if permit.binding() != binding { fail runtime.Rejected { message: "The publication permit belongs to another editor turn." } }
+            let _ = current_review(store, paths, state, state.approval_sha256)?
+            let approved = sessionstore.record(store, state, .Approve(state.approval_sha256.clone()))?
+            check_cancellation()?
+            sessionstore.record(store, approved, .SaveStarted(approved.approval_sha256.clone()))?
+        } catch { runtime.Rejected { message } => { permit.discard(); fail acpstdio.PromptError { message } } }
+        let saved = write_reviewed(paths, payload, prepared.approval_sha256, .InProcess, move permit) catch {
+            runtime.Rejected { message } => {
+                let _failed: Option<runtime.SessionState> = try failed_attempt(RecordedAttempt { store: store.clone(), state: prepared.clone() }, message)
+                fail acpstdio.PromptError { message }
+            }
+        }
+        let body = std.json.encode(saved)
+        let digest = identity.sha256(body)
+        let _ = sessionstore.record(store, prepared, .Saved { receipt: digest, verified: false }, body) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message: "Files may be saved. The retained observation is incomplete. $message" } }
+        acpstdio.SavedChange { record: body.clone(), notice: "The exact saved receipt is retained in this objective." }
+    }
+    fn confirm(context: acpstdio.HistoryContext, record: str) -> str fails { acpstdio.PromptError } {
+        try {
+            let writer = sessionstore.acquire(store)?
+            defer sessionstore.Writer.release(move writer)
+            let state = editor_state(store, context)?
+            if state.status != "saved_unverified" || state.save_sha256 != identity.sha256(record) { fail runtime.Rejected { message: "This saved receipt is stale or belongs to another turn." } }
+            let saved = std.json.decode<SaveResult>(record) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "The saved receipt is incomplete." } }
+            let checked = verify_saved(paths, move saved)?
+            let body = std.json.encode(checked)
+            let _ = sessionstore.record(store, state, .Confirmed { saved: state.save_sha256.clone(), verified: identity.sha256(body) }, body)?
+            "Verified ${checked.changed_files.len()} saved files. All ${checked.evidence.tests.len()} tests passed on saved inputs.\n\n```json\n${escape_markdown_json(body)}\n```"
+        } catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+    }
+}
+
+priv fn serve_stored_project(options: dyotcli.Options, store: sessionstore.Store, selection: hosted.Selection, session: Option<inferencehttp.Session>)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { hosted.InvalidSelection, std.sys.IoError, acpstdio.InvalidRoot, runtime.Rejected }
+{
+    let paths = project_paths(options)
+    let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(selection)?) } else { .None }
+    provide { SelectedAttachments(paths), HostedEditorRoute(session, options.allow_model_switch) } {
+        provide { StoredEditorHistory(store, paths, options.read_only, options.verifier), StoredEditorWork(store, paths) } {
+            acpstdio.serve_attached_history(options.root, menu, true) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message }, acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot restore the selected model menu." }, _ => ? }
+        }
+    }
+}

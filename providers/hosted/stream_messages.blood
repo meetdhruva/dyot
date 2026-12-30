@@ -1,0 +1,111 @@
+namespace hosted
+
+priv fn message_usage(mut stream: StreamDecoder, usage: std.json.Cursor, final: bool) fails { Error, std.json.Bad } {
+    if optional_number(usage, "input_tokens")? is .Some(tokens) {
+        if stream.messages_input > tokens { fail Error.MalformedReply }
+        stream.messages_input = tokens
+    }
+    if optional_number(usage, "cache_creation_input_tokens")? is .Some(tokens) {
+        if stream.messages_creation > tokens { fail Error.MalformedReply }
+        stream.messages_creation = tokens
+    }
+    if optional_number(usage, "cache_read_input_tokens")? is .Some(tokens) {
+        if stream.messages_cached > tokens { fail Error.MalformedReply }
+        stream.messages_cached = tokens
+    }
+    if optional_number(usage, "output_tokens")? is .Some(tokens) {
+        if stream.output_tokens > tokens { fail Error.MalformedReply }
+        stream.output_tokens = tokens
+    } else if final { fail Error.MalformedReply }
+    let input = usage_sum(usage_sum(stream.messages_input, stream.messages_creation)?, stream.messages_cached)?
+    let _ = usage_sum(input, stream.output_tokens)?
+    let reasoning: Option<u64> = .None
+    if usage.get_field("output_tokens_details")? is .Some(details) { reasoning = optional_number(details, "thinking_tokens")? }
+    subset(reasoning, stream.output_tokens)?
+    stream.usage = .Some(inference.TokenUsage {
+        input_tokens: input, output_tokens: stream.output_tokens
+        cached_input_tokens: .Some(stream.messages_cached), cache_creation_input_tokens: .Some(stream.messages_creation), reasoning_tokens: reasoning
+    })
+    stream.usage_final = final
+}
+
+priv fn stream_messages(mut stream: StreamDecoder, event: str, root: std.json.Cursor) fails { Error, std.json.Bad } {
+    let kind = root.field("type")?.as_str()?
+    if event != kind { fail Error.MalformedReply }
+    if kind == "error" { fail Error.Upstream }
+    if kind == "ping" { return }
+    if kind == "message_start" {
+        if stream.started { fail Error.MalformedReply }
+        let message = root.field("message")?
+        if message.field("type")?.as_str()? != "message" || message.field("role")?.as_str()? != "assistant" || message.field("model")?.as_str()? != stream.selection.model_id() { fail Error.MalformedReply }
+        reject_tool_fields(message)?
+        let content = message.field("content")?
+        if content.next_elem()?.is_some() || message.field("stop_reason")?.kind()? != .Null { fail Error.MalformedReply }
+        bind_request(mut stream, message.field("id")?.as_str()?)?
+        let usage = message.field("usage")?
+        let _ = usage.field("input_tokens")?.as_u64()?
+        message_usage(mut stream, usage, false)?
+        stream.started = true
+        return
+    }
+    if !stream.started || stream.stopped && kind != "message_stop" && kind != "message_delta" { fail Error.MalformedReply }
+    if kind == "content_block_start" {
+        if !stream.block_kind.is_empty() || root.field("index")?.as_u64()? != stream.next_block { fail Error.MalformedReply }
+        let block = root.field("content_block")?
+        let block_kind = block.field("type")?.as_str()?
+        if block_kind == "text" {
+            if stream.text_blocks != 0 { fail Error.MalformedReply }
+            stream.text_blocks += 1
+            append_text(mut stream, block.field("text")?.as_str()?)?
+        } else if block_kind == "thinking" {
+            let _ = block.field("thinking")?.as_str()?
+        } else if block_kind == "redacted_thinking" {
+            if block.field("data")?.as_str()?.is_empty() { fail Error.MalformedReply }
+        } else if block_kind == "tool_use" || block_kind == "server_tool_use" {
+            if block.field("id")?.as_str()?.is_empty() || block.field("name")?.as_str()?.is_empty() { fail Error.MalformedReply }
+            stream.invalid_content = true
+        } else { fail Error.MalformedReply }
+        stream.block_kind = block_kind.clone()
+        stream.block_index = stream.next_block
+        return
+    }
+    if kind == "content_block_delta" {
+        if stream.block_kind.is_empty() || root.field("index")?.as_u64()? != stream.block_index { fail Error.MalformedReply }
+        let delta = root.field("delta")?
+        let delta_kind = delta.field("type")?.as_str()?
+        if stream.block_kind == "text" && delta_kind == "text_delta" { append_text(mut stream, delta.field("text")?.as_str()?)? }
+        else if stream.block_kind == "thinking" && delta_kind == "thinking_delta" { let _ = delta.field("thinking")?.as_str()? }
+        else if stream.block_kind == "thinking" && delta_kind == "signature_delta" { let _ = delta.field("signature")?.as_str()? }
+        else if (stream.block_kind == "tool_use" || stream.block_kind == "server_tool_use") && delta_kind == "input_json_delta" {
+            let _ = delta.field("partial_json")?.as_str()?
+        } else { fail Error.MalformedReply }
+        return
+    }
+    if kind == "content_block_stop" {
+        if stream.block_kind.is_empty() || root.field("index")?.as_u64()? != stream.block_index { fail Error.MalformedReply }
+        stream.block_kind = ""
+        stream.next_block += 1
+        return
+    }
+    if kind == "message_delta" {
+        if !stream.block_kind.is_empty() { fail Error.MalformedReply }
+        let delta = root.field("delta")?
+        let reason = delta.field("stop_reason")?
+        let final = reason.kind()? != .Null
+        let stop = if final { let value = reason.as_str()?; if value == "end_turn" { "stop" } else { value.clone() } } else { "" }
+        if stream.stopped && (stop != stream.stop_reason || !final) { fail Error.MalformedReply }
+        let previous = stream.usage
+        if delta.get_field("stop_sequence")? is .Some(value) && value.kind()? != .Null { fail Error.MalformedReply }
+        message_usage(mut stream, root.field("usage")?, final)?
+        if stream.stopped && stream.usage != previous { fail Error.MalformedReply }
+        stream.stop_reason = stop
+        stream.stopped = final
+        return
+    }
+    if kind == "message_stop" {
+        if !stream.stopped || !stream.usage_final { fail Error.MalformedReply }
+        stream.terminal = true
+        return
+    }
+    fail Error.MalformedReply
+}

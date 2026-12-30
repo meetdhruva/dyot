@@ -1,0 +1,140 @@
+namespace mcptools
+
+priv fn sequence_installation(mode: str, marker: str = "") -> Installation needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno } {
+    let server = "if [ -n '$marker' ]; then printf '%s' \u{22}\u{24}\u{24}\u{22} > '$marker.pid'; fi; n=0; while IFS= read -r line; do n=\u{24}((n+1)); case \u{24}n in 1|3|6) body='$FIXTURE_DISCOVERY';; 2|4|7) body='${fixture_page()}';; 5|8) body='$FIXTURE_SUCCESS';; *) exit 3;; esac; if [ \u{24}n -eq 5 ] && [ -n '$marker' ]; then printf x > '$marker'; fi; if [ \u{24}n -eq 8 ] && [ '$mode' = lost ]; then /bin/sleep 30; fi; if [ \u{24}n -eq 7 ] && [ '$mode' = changed ]; then body='${fixture_page().replace("observe", "changed")}'; fi; printf '%s\\n' \u{22}\u{24}body\u{22} | /usr/bin/sed \u{22}s/\\\u{22}id\\\u{22}:[123]/\\\u{22}id\\\u{22}:\u{24}n/\u{22}; done"
+    let executable = std.os.physical_path("/bin/sh")?
+    Installation { publisher: "fixture", executable: executable.clone(), executable_sha256: localfiles.compiler_sha256(executable)?, args: ["-c", server], directory: "/", generation: "sequence-1" }
+}
+
+priv fn sequence_fixture(installation: Installation) -> SequenceInvocation {
+    let call = SequenceCall { tool: fixture_identity(installation), arguments: "{\"value\":\"candidate\"}" }
+    SequenceInvocation { request_id: "sequence", candidate_sha256: identity.sha256("candidate"), calls: [call.clone(), call], deadline_ns: 1000000000 }
+}
+
+test "a sequence retains ordered observations on one connection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = sequence_installation("normal")?
+        let input = sequence_fixture(installation)
+        let result = invoke_sequence(installation, input)
+        assert result.failure.is_none() && result.completed.len() == 2 && result.unattempted_steps == 0
+        assert result.completed[0].ordinal == 1 && result.completed[1].ordinal == 2
+        assert result.completed[0].observation.request_id == "sequence.1" && result.completed[1].observation.request_id == "sequence.2"
+        assert result.completed[1].observation.candidate_sha256 == input.candidate_sha256
+        assert result.received_wire_bytes > 0 && result.response_bytes > 0
+    }
+}
+
+test "a later invalid sequence argument prevents every tool dispatch" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = std.os.temp_dir(std.os.physical_path("/tmp")?, "sequence")?
+        defer std.os.remove_all(folder)?
+        let marker = "$folder/dispatched"
+        let installation = sequence_installation("normal", marker)?
+        let input = sequence_fixture(installation)
+        input.calls[1].arguments = "{}"
+        let result = invoke_sequence(installation, input)
+        let .Some(failed) = result.failure else { assert false; return }
+        assert failed.ordinal == 2 && failed.failure.kind == .InvalidArguments && failed.failure.execution == .NotStarted
+        assert result.completed.is_empty() && result.unattempted_steps == 2
+        let read: Option<str> = try std.sys.Fs.read_text(marker)
+        assert read.is_none()
+        input.calls[1].arguments = "not json"
+        let invalid = invoke_sequence(installation, input)
+        let .Some(failure) = invalid.failure else { assert false; return }
+        assert failure.ordinal == 2 && failure.failure.execution == .NotStarted && invalid.unattempted_steps == 2
+        let again: Option<str> = try std.sys.Fs.read_text(marker)
+        assert again.is_none()
+    }
+}
+
+test "a sequence stops on changed catalog and preserves completed observations" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = sequence_installation("changed")?
+        let result = invoke_sequence(installation, sequence_fixture(installation))
+        let .Some(failed) = result.failure else { assert false; return }
+        assert failed.ordinal == 2 && failed.failure.kind == .IdentityChanged && failed.failure.execution == .NotStarted
+        assert result.completed.len() == 1 && result.unattempted_steps == 1
+    }
+}
+
+test "one sequence deadline preserves uncertainty after a lost second response" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = sequence_installation("lost")?
+        let input = sequence_fixture(installation)
+        input.deadline_ns = 200000000
+        let started = std.sys.Clock.now()
+        let result = invoke_sequence(installation, input)
+        let .Some(failed) = result.failure else { assert false; return }
+        assert failed.ordinal == 2 && failed.failure.kind == .Timeout && failed.failure.execution == .MayHaveRun
+        assert result.completed.len() == 1 && result.unattempted_steps == 0
+        assert std.sys.Clock.now() - started < 1000000000
+    }
+}
+
+test "sequence response and wire quotas cover the complete connection" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = sequence_installation("normal")?
+        let input = sequence_fixture(installation)
+        let full = invoke_sequence(installation, input)
+        assert full.completed.len() == 2
+        input.max_response_bytes = full.response_bytes - 1
+        let limited = invoke_sequence(installation, input)
+        let .Some(failed) = limited.failure else { assert false; return }
+        assert limited.completed.len() == 1 && failed.ordinal == 2 && failed.failure.kind == .ResultLimit && failed.failure.execution == .MayHaveRun
+        assert limited.response_bytes <= input.max_response_bytes && failed.observation_bytes > 0 && identity.is_sha256(failed.observation_sha256)
+        input.max_response_bytes = MAX_RESULT_BYTES
+        input.max_wire_bytes = 1
+        let wire = invoke_sequence(installation, input)
+        let .Some(stopped) = wire.failure else { assert false; return }
+        assert stopped.ordinal == 0 && stopped.failure.kind == .ResultLimit && stopped.failure.execution == .NotStarted
+        assert wire.completed.is_empty() && wire.unattempted_steps == 2
+    }
+}
+
+test "cancelling a sequence retires its owned server before returning" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let folder = std.os.temp_dir(std.os.physical_path("/tmp")?, "sequence-cancel")?
+        defer std.os.remove_all(folder)?
+        let marker = "$folder/started"
+        let installation = sequence_installation("lost", marker)?
+        let input = sequence_fixture(installation)
+        let pid = 0u64
+        let started = std.sys.Clock.now()
+        scope(max_concurrency = 1) {
+            let task = fork { invoke_sequence(installation, input) }
+            while std.sys.Clock.now() - started < 1000000000 {
+                let observed: Option<str> = try std.sys.Fs.read_text("$marker.pid")
+                if observed is .Some(value) {
+                    let parsed: Option<u64> = try std.num.parse_u64(value)
+                    if parsed is .Some(child) && child > 0 { pid = child; break }
+                }
+                if std.tasks.scope_token().wait_timeout(2000000) { break }
+            }
+            std.tasks.Task.cancel(move task)
+        }
+        assert pid > 0 && (try std.sys.Process.kill(pid, 0)).is_err()
+        assert std.sys.Clock.now() - started < 2000000000
+    }
+}
+
+test "invalid sequence allowances and later identities dispatch no tools" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = sequence_installation("normal")?
+        for variant in 0u64..7 {
+            let input = sequence_fixture(installation)
+            match variant {
+                0 => input.calls = [],
+                1 => input.deadline_ns = MAX_DEADLINE_NS + 1,
+                2 => input.max_response_bytes = 0,
+                3 => input.max_wire_bytes = MAX_SEQUENCE_WIRE_BYTES + 1,
+                4 => input.calls[1].tool.generation = "stale",
+                5 => input.calls[1].tool.input_schema_sha256 = identity.sha256("stale"),
+                _ => input.request_id = ""
+            }
+            let result = invoke_sequence(installation, input)
+            let .Some(failed) = result.failure else { assert false; return }
+            assert result.completed.is_empty() && result.unattempted_steps == input.calls.len() && failed.failure.execution == .NotStarted
+            if variant == 4 || variant == 5 { assert failed.ordinal == 2 && failed.failure.kind == .IdentityChanged }
+        }
+    }
+}

@@ -1,0 +1,64 @@
+namespace mcptools
+
+priv const TEST_INPUT_SCHEMA: str = r#"{"type":"object","properties":{"name":{"type":"string"},"flags":{"type":"array","items":{"type":"boolean"},"minItems":1,"maxItems":2}},"required":["name"],"additionalProperties":false}"#
+
+test "supported schema validates a complete closed structure" {
+    validate_schema(TEST_INPUT_SCHEMA)?
+    validate_arguments(TEST_INPUT_SCHEMA, r#"{"name":"probe","flags":[true,false]}"#)?
+    validate_arguments(TEST_INPUT_SCHEMA, r#"{"name":"probe"}"#)?
+    for invalid in [r#"{}"#, r#"{"name":2}"#, r#"{"name":"x","extra":true}"#, r#"{"name":"x","flags":[]}"#, r#"{"name":"x","flags":[true,false,true]}"#, r#"{"name":"x","flags":[0]}"#] {
+        let .Err(reason) = try validate_arguments(TEST_INPUT_SCHEMA, invalid) else { assert false; return }
+        assert reason.kind == .InvalidArguments
+    }
+}
+
+test "unsupported schema semantics never become successful validation" {
+    for schema in [
+        r#"{"type":"object"}"#,
+        r#"{"type":"object","properties":{},"additionalProperties":true}"#,
+        r#"{"type":"object","properties":{},"additionalProperties":false,"required":["missing"]}"#,
+        r#"{"type":"object","properties":{"x":{"type":"string","pattern":"x"}},"additionalProperties":false}"#,
+        r#"{"type":["string","null"]}"#,
+        r#"{"type":"string","enum":["x"]}"#,
+        r#"{"type":"string","$ref":"https://example.invalid/schema"}"#,
+        r#"{"type":"array","items":{"type":"string"},"minItems":3,"maxItems":2}"#,
+        r#"{"type":"object","properties":{},"additionalProperties":false,"required":["x","x"]}"#
+    ] {
+        assert (try validate_schema(schema)).is_err()
+    }
+}
+
+test "duplicate names in arguments schemas and nested arrays are rejected" {
+    for arguments in [r#"{"name":"first","name":"second"}"#, r#"{"name":"x","flags":[{"a":1,"a":2}]}"#] {
+        assert (try validate_arguments(TEST_INPUT_SCHEMA, arguments)).is_err()
+    }
+    assert (try validate_schema(r#"{"type":"object","type":"string","properties":{},"additionalProperties":false}"#)).is_err()
+}
+
+test "integer bounds compare exactly across signed and unsigned endpoints" {
+    for schema in [r#"{"type":"integer","minimum":1,"maximum":60000}"#, r#"{"type":"integer","minimum":-9223372036854775808,"maximum":18446744073709551615}"#] { validate_schema(schema)? }
+    validate_arguments(r#"{"type":"integer","minimum":1,"maximum":60000}"#, "1")?
+    validate_arguments(r#"{"type":"integer","minimum":1,"maximum":60000}"#, "60000")?
+    for value in ["0", "-1", "60001", "18446744073709551615", "1.5", "null"] {
+        assert (try validate_arguments(r#"{"type":"integer","minimum":1,"maximum":60000}"#, value)).is_err()
+    }
+    validate_arguments(r#"{"type":"integer","minimum":9007199254740993}"#, "9007199254740993")?
+    assert (try validate_arguments(r#"{"type":"integer","minimum":9007199254740993}"#, "9007199254740992")).is_err()
+    validate_arguments(r#"{"type":"integer","minimum":-9223372036854775808}"#, "-9223372036854775808")?
+    validate_arguments(r#"{"type":"integer","maximum":18446744073709551615}"#, "18446744073709551615")?
+    assert (try validate_arguments(r#"{"type":"integer","maximum":18446744073709551614}"#, "18446744073709551615")).is_err()
+    validate_arguments(r#"{"type":"integer","minimum":18446744073709551615}"#, "18446744073709551615")?
+    assert (try validate_arguments(r#"{"type":"integer","minimum":18446744073709551615}"#, "9223372036854775807")).is_err()
+    assert (try validate_arguments(r#"{"type":"integer","maximum":-1}"#, "0")).is_err()
+    validate_arguments(r#"{"type":"integer","maximum":-1}"#, "-1")?
+}
+
+test "unsupported numeric bound shapes never bypass validation" {
+    for schema in [
+        r#"{"type":"integer","minimum":1.5}"#, r#"{"type":"integer","maximum":"3"}"#,
+        r#"{"type":"integer","minimum":3,"maximum":2}"#, r#"{"type":"integer","minimum":0,"maximum":-1}"#,
+        r#"{"type":"integer","minimum":18446744073709551616}"#, r#"{"type":"integer","minimum":-9223372036854775809}"#,
+        r#"{"type":"integer","minimum":1,"minimum":2}"#, r#"{"type":"number","minimum":0}"#,
+        r#"{"type":"string","maximum":8}"#, r#"{"type":"integer","exclusiveMinimum":0}"#
+    ] { assert (try validate_schema(schema)).is_err() }
+}

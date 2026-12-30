@@ -1,0 +1,60 @@
+namespace bloodchecks
+
+priv fn valid_suites(suites: Vec<str>) -> bool {
+    if suites.is_empty() { return false }
+    for index in 0..suites.len() {
+        if !valid_suite(suites[index]) { return false }
+        for earlier in 0..index { if suites[earlier] == suites[index] { return false } }
+    }
+    true
+}
+
+pub fn observe_suites(compiler: str, stage: str, suites: Vec<str>) -> TrialReport
+    needs { std.sys.Process, std.sys.Clock } fails { CheckError, std.sys.IoError }
+{
+    if !valid_suites(suites) { fail .InvalidInput }
+    let command = trial_command(compiler, stage, suites[0])?
+    let _ = command.args.pop() catch { std.NotFound => fail CheckError.InvalidInput }
+    for suite in suites { command.args.push(suite.clone()) }
+    command.timeout_ns = command.timeout_ns.checked_mul(suites.len()) catch { std.Overflow { .. } => fail .InvalidInput }
+    let report = supervise_trial(command)?
+    let strict = try parse_suites(report.text, report.status, suites)
+    match strict {
+        .Ok(results) => {
+            let failures = 0u64
+            for result in results { if !result.passed { failures += 1 } }
+            TrialReport { results: results.clone(), diagnostic: if failures > 0 { "Regression failures $failures${assertion_diagnostic(report.text)}" } else { "" } }
+        },
+        .Err(error) => {
+            let diagnostic = observe_report(report.text, report.status, suites[0]) catch { _ => fail error }
+            if !diagnostic.results.is_empty() { fail error }
+            move diagnostic
+        }
+    }
+}
+
+priv fn parse_suites(text: str, status: u64, suites: Vec<str>, require_every_suite: bool = true) -> Vec<domain.TestResult> fails { CheckError } {
+    let report = std.json.decode<Report>(text) catch { std.json.Bad { .. } => fail .InvalidReport }
+    if !valid_suites(suites) || text.len() > MAX_REPORT_BYTES || report.route != "query-v2" || report.requested_engine != "vm" || report.listing || report.listed != 0 { fail .InvalidReport }
+    let count = report.choices.len()
+    if count == 0 && report.refused > 0 && report.picked == 0 && report.executed == 0 { fail .NoTests }
+    if report.picked != count || report.executed != count || report.cached != 0 || report.skipped != 0 || report.refused != 0 || report.omitted != 0 { fail .IncompleteRun }
+    let results = Vec.new<domain.TestResult>()
+    let observed: Set<str> = Set.new()
+    let failed = 0u64
+    for choice in report.choices {
+        if !suites.contains(choice.path) { fail .SuiteMismatch }
+        if choice.cached || !choice.refusal.is_empty() || choice.observation.engine != "vm" || choice.observation.ran == 0 || choice.observation.budget_reached { fail .IncompleteRun }
+        if require_every_suite && (choice.name.trim().is_empty() || choice.name.len() > 1024 || choice.name.contains("\n") || choice.name.contains("\r")) { fail .InvalidReport }
+        let qualified = "${choice.path} > ${choice.name}"
+        observed.insert(choice.path.clone())
+        let passed = match choice.observation.stop { "Complete" => true, "Failed" => false, _ => fail .IncompleteRun }
+        if !passed { failed += 1 }
+        results.push(domain.TestResult { name: qualified.clone(), passed })
+    }
+    if require_every_suite && observed.len() != suites.len() { fail .IncompleteRun }
+    if report.passed != count - failed || report.failed != failed { fail .InvalidReport }
+    let expected_status = if failed > 0 { 1u64 } else { 0u64 }
+    if status != expected_status || report.exit_code != status || report.ok != (failed == 0) { fail .UnexpectedStatus }
+    move results
+}

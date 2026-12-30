@@ -1,0 +1,204 @@
+namespace dyot
+
+@derive(std.Json)
+priv struct SessionView {
+    kind: str
+    format_version: u64 = 1
+    elapsed_ms: u64 = 0
+    exit_code: u64 = 0
+    scope: str
+    project: str
+    state: runtime.SessionState
+    writer_present: bool
+    project_state: str
+    next_action: str
+    replay: bool
+    review: Option<runtime.ProjectOffer>
+    save: Option<SaveResult>
+    events: Vec<runtime.SessionEntry>
+    more_events: bool
+}
+
+@derive(std.Json)
+priv struct SessionList {
+    scope: str
+    project: str
+    writer_present: bool
+    sessions: Vec<runtime.SessionState>
+    more: bool
+}
+
+@derive(std.Json)
+priv struct Readiness {
+    dyot: str
+    blood: str
+    operating_system: str
+    terminal: bool
+    storage: str
+    provider: str
+    verifier: str
+}
+
+priv fn doctor(directory: str) -> Readiness
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { runtime.Rejected }
+{
+    let storage = if directory.is_empty() { "no session directory selected" }
+    else {
+        let store = sessionstore.open(directory)?
+        if sessionstore.occupied(store)? { "readable, active writer" } else { "readable, writer available" }
+    }
+    let platform = match std.os.target() { .MacOs => "macos", .Linux => "linux", _ => "unsupported" }
+    Readiness {
+        dyot: identity.VERSION, blood: identity.BLOOD_VERSION, operating_system: platform
+        terminal: std.sys.Stdio.is_tty(0i32) && std.sys.Stdio.is_tty(1i32), storage
+        provider: "no credential or network check", verifier: "no external process started"
+    }
+}
+
+priv fn session_project_state(store: sessionstore.Store, state: runtime.SessionState) -> str needs { std.os.Libc } {
+    if state.baseline_sha256.is_empty() { return "unmeasured" }
+    let current = localfiles.capture_declared(store.scope.root) catch { localfiles.Refused { .. } | std.os.Errno { .. } => { return "unavailable" } }
+    let digest = current.manifest().digest()
+    if digest == state.baseline_sha256 { return "baseline" }
+    if digest == state.candidate_sha256 { return "candidate" }
+    "changed"
+}
+
+priv fn describe_model_delivery(occupied: bool) -> str {
+    if occupied {
+        return "A model request may still be active. Use stop with its scope, objective and revision, then inspect with show or resume. Wait for the writer to exit before considering a fork. The token reservation stays held."
+    }
+    "Delivery and actual usage are unknown. Inspect with show or resume. Once no writer is active, use fork deliberately with this scope, objective, current revision and a new request ID. A fork copies the original goal and read-only restriction. It transfers no approval, result or files and leaves the reservation on the original objective. The fork shares the remaining scope allowance. This build cannot settle unknown provider usage. recover handles saves."
+}
+
+priv fn describe_pending_model(state: runtime.SessionState) -> str {
+    "${dyotcli.describe_usage(state)}\n${describe_model_delivery(false)}"
+}
+
+priv fn recommend(state: runtime.SessionState, project: str, occupied: bool) -> str {
+    if !state.pending.is_empty() {
+        if state.pending == "model" { return describe_model_delivery(occupied) }
+        if occupied && !state.stopped && state.status != "uncertain" { return "An action may be running. Inspect before attempting other work." }
+        if state.pending == "save" { return "Inspect the interrupted save. Use recover with this scope, revision and approval to reconcile it." }
+        return "Reconcile the outstanding action. Its result is unknown. Do not repeat it."
+    }
+    if state.status == "saved_unverified" { return "Use recover with the retained scope, revision and approval to retry verification without writing source." }
+    if state.status == "baseline_observed" && project == "baseline" { return "The baseline is present. Inspect before starting a new attempt." }
+    if project == "unavailable" { return "Check access to the original project." }
+    if project == "changed" { return "Review later edits and start a new attempt against the current files." }
+    if state.stopped { return "Work stopped. Continue only with a new instruction." }
+    if state.status == "verified" {
+        if project == "candidate" { return "The saved source still matches the verified candidate." }
+        return "The checkout no longer matches the verified save. Recheck before relying on it."
+    }
+    if state.status == "ready_for_review" && project == "baseline" {
+        return "Review the pending changes. Approve only this revision and its exact digest."
+    }
+    if (state.status == "running" || state.status == "approved") && !occupied {
+        return "The writer left before recording a result. Inspect, then continue with a new request."
+    }
+    if occupied { return "A writer is active in this scope." }
+    "Inspect the last result before continuing with a new instruction."
+}
+
+priv fn session_view(store: sessionstore.Store, state: runtime.SessionState, kind: str, replay: bool, after: u64 = 0) -> SessionView
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    let occupied = sessionstore.occupied(store)?
+    let project = session_project_state(store, state)
+    let review: Option<runtime.ProjectOffer> = if state.review_sha256.is_empty() { .None } else {
+        let raw = sessionstore.artifact(store, state.review_sha256)?
+        let offer = std.json.decode<runtime.ProjectOffer>(raw) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "retained review is unavailable" } }
+        .Some(move offer)
+    }
+    let save: Option<SaveResult> = if state.save_sha256.is_empty() { .None } else {
+        let raw = sessionstore.artifact(store, state.save_sha256)?
+        let saved = std.json.decode<SaveResult>(raw) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "retained save receipt is unavailable" } }
+        .Some(move saved)
+    }
+    let events: Vec<runtime.SessionEntry> = if kind == "show" || kind == "resume" {
+        sessionstore.history(store, state.objective_id, after)?
+    } else { [] }
+    if !events.is_empty() && events[events.len() - 1].sequence > state.sequence {
+        fail runtime.Rejected { message: "session changed while displaying history. Inspect it again" }
+    }
+    let more = !events.is_empty() && events[events.len() - 1].sequence < state.sequence
+    SessionView {
+        kind: kind.clone(), scope: store.scope.scope.clone(), project: store.scope.root.clone(), state: state.clone()
+        writer_present: occupied, project_state: project.clone(), next_action: recommend(state, project, occupied)
+        replay, review: move review, save: move save, events: move events, more_events: more
+    }
+}
+
+priv fn print_view(view: SessionView, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { print_result(std.json.encode(view))? }
+    else { print_result(dyotcli.describe_session(view.state, view.project_state, view.next_action, view.replay, view.review))? }
+}
+
+priv fn require_scope(store: sessionstore.Store, options: dyotcli.Options) fails { runtime.Rejected } {
+    if !options.scope.is_empty() && store.scope.scope != options.scope { fail runtime.Rejected { message: "the supplied request scope is unavailable" } }
+    if !options.root.is_empty() && store.scope.root != options.root { fail runtime.Rejected { message: "select this scope's original project" } }
+}
+
+priv fn session_command(options: dyotcli.Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { runtime.Rejected, std.sys.IoError }
+{
+    if options.mode == .Doctor {
+        let info = doctor(options.session_dir)?
+        if options.json { print_result(std.json.encode(info))? }
+        else { print_result("Dyot ${info.dyot}   Blood ${info.blood}   ${info.operating_system}\nInteractive terminal  ${info.terminal}\nSessions  ${info.storage}\nProvider  ${info.provider}\nVerifier  ${info.verifier}")? }
+        return 0
+    }
+    if options.mode == .Init {
+        let store = sessionstore.initialize(options.session_dir, options.root, runtime.MAX_SESSION_TOKENS)?
+        if options.json { print_result(std.json.encode(store.scope))? }
+        else { print_result("Session scope ${store.scope.scope}\nProject ${dyotcli.plain(store.scope.root)}\nAllowance ${store.scope.token_limit} tokens")? }
+        return 0
+    }
+    let store = sessionstore.open(options.session_dir)?
+    require_scope(store, options)?
+    if options.mode == .Sessions {
+        let rows = sessionstore.sessions(store, options.offset)?
+        let more = rows.len() == 50 && !sessionstore.sessions(store, options.offset + 50)?.is_empty()
+        let listing = SessionList {
+            scope: store.scope.scope.clone(), project: store.scope.root.clone()
+            writer_present: sessionstore.occupied(store)?, sessions: move rows, more
+        }
+        if options.json { print_result(std.json.encode(listing))? }
+        else {
+            print_result("${dyotcli.plain(listing.project)}   Scope ${listing.scope}")?
+            if listing.sessions.is_empty() { print_result("No sessions in this view.")? }
+            for session in listing.sessions { print_result(dyotcli.session_row(session))? }
+            if listing.more { print_result("More sessions with --offset ${options.offset + listing.sessions.len()}")? }
+        }
+        return 0
+    }
+    if options.mode == .Fork {
+        let writer = sessionstore.acquire(store)?
+        defer sessionstore.Writer.release(move writer)
+        let admission = sessionstore.admit(store, writer, runtime.SessionRequest {
+            kind: .Fork, request_id: options.request_id.clone(), scope: options.scope.clone()
+            objective_id: options.objective.clone(), expected_revision: options.revision
+            input_sha256: identity.sha256("fork\n${options.scope}\n${options.objective}\n${options.revision}")
+        })?
+        print_view(session_view(store, admission.state, "fork", admission.replay)?, options.json)?
+        return 0
+    }
+    let selected = if options.mode == .Show && !options.request_id.is_empty() {
+        let .Some(found) = sessionstore.by_request(store, options.request_id, "")? else {
+            fail runtime.Rejected { message: "no retained request in this scope with that ID" }
+        }
+        found.clone()
+    } else { sessionstore.show(store, options.objective)? }
+    if options.mode == .Stop {
+        if selected.revision != options.revision { fail runtime.Rejected { message: "stale stop. Inspect the current revision" } }
+        let stopped = if selected.stopped { selected.clone() } else { sessionstore.record(store, selected, .Stop)? }
+        print_view(session_view(store, stopped, "stop", selected.stopped)?, options.json)?
+        return 0
+    }
+    let kind = if options.mode == .Resume { "resume" } else { "show" }
+    print_view(session_view(store, selected, kind, false, options.offset)?, options.json)?
+    0
+}

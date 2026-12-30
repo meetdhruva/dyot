@@ -1,0 +1,131 @@
+namespace localfiles
+
+priv const MAX_CHECKOUT_DEPTH: u64 = 128
+
+priv linear struct CheckoutWriter {
+    root: str
+    checkout_index: u64 = 0
+    directories: Vec<std.os.Fd>
+}
+
+priv fn release_checkout(move writer: CheckoutWriter) needs { std.os.Libc } {
+    let CheckoutWriter { root, checkout_index, directories } = move writer
+    for directory in move directories { std.os.close_quiet(move directory) }
+}
+
+priv fn checkout_entry(directory: std.os.Fd, name: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.openat(directory, name, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return false }
+            fail std.os.Errno { code }
+        }
+    }
+    std.os.close_quiet(move fd)
+    true
+}
+
+priv fn checkout_boundary(writer: CheckoutWriter) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let roots = writer.directories.view_linear()
+    let blood: Option<u64> = .None
+    let git: Option<u64> = .None
+    for index in 0..roots.len() {
+        if checkout_entry(roots[index], ".git")? { git = .Some(index) }
+        if blood.is_none() && (checkout_entry(roots[index], "workspace.blood")? || checkout_entry(roots[index], "package.blood")?) {
+            blood = .Some(index)
+        }
+    }
+    if git is .Some(index) { return index }
+    blood ?? (roots.len() - 1)
+}
+
+priv fn owned_checkout(directory: std.os.Fd) needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let stat = directory.fstat()?
+    let .Some(owner) = std.os.current_euid() else { fail Refused { message: "checkout ownership is unavailable" } }
+    let mode = std.sys.stat_mode(stat).to_u32()
+    if (mode & 61440) != 16384 || std.sys.stat_uid(stat) != owner || (mode & 18) != 0 {
+        refuse("saving requires an owner-controlled checkout boundary without group or other write access")?
+    }
+}
+
+priv fn confirm_checkout(writer: CheckoutWriter) needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let roots = writer.directories.view_linear()
+    let parts = validate_parts(writer.root, true)?
+    if roots.len() != parts.len() + 1 { refuse("checkout hierarchy is incomplete")? }
+    for index in 0..parts.len() {
+        let current = std.os.openat(roots[index], parts[index], std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+        defer std.os.close_quiet(move current)
+        let .Some(actual) = std.sys.stat_meta(current.fstat()?).file_id() else { fail Refused { message: "checkout component identity is unavailable" } }
+        let .Some(expected) = std.sys.stat_meta(roots[index + 1].fstat()?).file_id() else { fail Refused { message: "checkout component identity is unavailable" } }
+        if actual != expected {
+            refuse("the checkout hierarchy changed during publication")?
+        }
+        if checkout_entry(roots[index], APPLY_MARKER)? {
+            refuse("an enclosing checkout has an unresolved save. Reconcile it before writing here")?
+        }
+    }
+    if checkout_boundary(writer)? != writer.checkout_index { refuse("checkout boundary changed during publication")? }
+    owned_checkout(roots[writer.checkout_index])?
+    owned_checkout(roots[roots.len() - 1])?
+}
+
+priv fn acquire_checkout(root: str) -> CheckoutWriter needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    if !(std.os.target() is .MacOs | .Linux) { refuse("checkout publication requires POSIX directory locks")? }
+    let parts = validate_parts(root, true)?
+    if parts.is_empty() || parts.len() > MAX_CHECKOUT_DEPTH || root != std.os.physical_path(root)? {
+        refuse("saving requires a bounded physical checkout root")?
+    }
+    let writer = CheckoutWriter { root: root.clone(), directories: Vec.new_linear<std.os.Fd>() }
+    let base = std.os.open_bytes(b"/", std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0) catch {
+        reason => { release_checkout(move writer); fail reason }
+    }
+    writer.directories.push_linear(move base)
+    try {
+        for index in 0..parts.len() {
+            let roots = writer.directories.view_linear()
+            let next = std.os.openat(roots[index], parts[index], std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+            let stat = next.fstat() catch { reason => { std.os.close_quiet(move next); fail reason } }
+            if (std.sys.stat_mode(stat).to_u32() & 61440) != 16384 {
+                std.os.close_quiet(move next)
+                fail Refused { message: "checkout path has a nondirectory component" }
+            }
+            writer.directories.push_linear(move next)
+        }
+        writer.checkout_index = checkout_boundary(writer)?
+        let roots = writer.directories.view_linear()
+        for index in 0..roots.len() {
+            let mode = if index == writer.checkout_index { std.os.FlockMode.ExclusiveNonBlocking } else { std.os.FlockMode.SharedNonBlocking }
+            std.os.flock(roots[index], mode) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EAGAIN { refuse("another writer owns this checkout or an overlapping root")? }
+                    fail std.os.Errno { code }
+                }
+            }
+        }
+        confirm_checkout(writer)?
+    } catch { reason => { release_checkout(move writer); fail reason } }
+    move writer
+}
+
+priv fn confirm_checkout_project(writer: CheckoutWriter, project: ProjectFiles) needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    confirm_checkout(writer)?
+    let visited = Set.new<str>()
+    for input in project.files {
+        let parts = input.path.split("/")
+        let directory = writer.root.clone()
+        for index in 0..parts.len() - 1 {
+            directory.push("/${parts[index]}")
+            if !visited.insert(directory.clone()) { continue }
+            let child = open_root(directory)?
+            defer std.os.DirFd.close_quiet(move child)
+            if has_entry(child, APPLY_MARKER)? { refuse("a nested project has an unresolved save. Reconcile it before writing the enclosing project")? }
+        }
+    }
+}
+
+priv fn identify_checkout(writer: CheckoutWriter) -> std.sys.FileId needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let roots = writer.directories.view_linear()
+    let .Some(id) = std.sys.stat_meta(roots[roots.len() - 1].fstat()?).file_id() else {
+        fail Refused { message: "checkout identity is unavailable" }
+    }
+    id
+}

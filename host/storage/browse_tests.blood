@@ -1,0 +1,113 @@
+namespace sessionstore
+
+priv fn seed_browse_rows(store: Store, count: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    let names: Vec<str> = []
+    for index in 0..count {
+        let request = request_for(store, "browse-$index")
+        request.task = if index == 0 { "Résumé factures" } else { "Report $index" }
+        let fresh = runtime.SessionIdentity { session_id: random_id()?, objective_id: random_id()?, attempt_id: random_id()? }
+        let state = runtime.admit_request(store.scope, request, .None, fresh)?
+        state.updated_ms = 1000 + index / 3
+        if index == 1 { state.status = "interrupted" }
+        names.push(state.objective_id.clone())
+        save_state(mut db, state)?
+    }
+    exec(mut db, "COMMIT")?
+    names
+}
+
+test "history pages reach every objective in stable order across equal timestamps" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-project")?
+        defer std.os.remove_all(project)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, project, 50000)?
+        let names = seed_browse_rows(store, 123)?
+        let page = browse(store, "", .None, false)?
+        assert page.rows.len() == 50 && page.scanned == 50 && page.older.is_some() && page.newer.is_none()
+        let seen: Vec<str> = []
+        let before: Option<SessionPosition> = .None
+        for _ in 0..3 {
+            let current = browse(store, "", before, false)?
+            for state in current.rows {
+                assert !seen.contains(state.objective_id)
+                seen.push(state.objective_id.clone())
+            }
+            before = current.older
+        }
+        assert before.is_none() && seen.len() == names.len()
+        for name in names { assert seen.contains(name) }
+        let middle = browse(store, "", page.older, false)?
+        let recent = browse(store, "", middle.newer, true)?
+        assert recent.rows.len() == page.rows.len() && recent.newer.is_none()
+        for index in 0..page.rows.len() { assert recent.rows[index].objective_id == page.rows[index].objective_id }
+        assert history(store, names[0], 0)?.is_empty()
+    }
+}
+
+test "sparse Unicode history search scans a bounded batch and exposes continuation" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-project")?
+        defer std.os.remove_all(project)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, project, 50000)?
+        let names = seed_browse_rows(store, 300)?
+        let first = browse(store, "RÉSUMÉ", .None, false)?
+        assert first.rows.is_empty() && first.scanned == SESSION_SCAN_ROWS && first.older.is_some()
+        let next = browse(store, "RÉSUMÉ", first.older, false)?
+        assert next.rows.len() == 1 && next.rows[0].objective_id == names[0] && next.scanned == 44
+        assert next.older.is_none() && next.newer.is_some()
+        let interrupted = browse(store, "INTERRUPTED", first.older, false)?
+        assert interrupted.rows.len() == 1 && interrupted.rows[0].objective_id == names[1]
+        let exact = browse(store, names[299], .None, false)?
+        assert exact.rows.len() == 1 && exact.rows[0].objective_id == names[299]
+        let session = show(store, names[299])?.session_id
+        assert browse(store, session, .None, false)?.rows.len() == 1
+        assert show(store, names[0])?.model_calls == 0
+    }
+}
+
+test "history cursor anchors keep new insertions from shifting an older page" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-project")?
+        defer std.os.remove_all(project)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, project, 50000)?
+        let names = seed_browse_rows(store, 80)?
+        let first = browse(store, "", .None, false)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let added = admit(store, writer, request_for(store, "newest"))?
+        let older = browse(store, "", first.older, false)?
+        assert older.rows.len() == 30 && older.older.is_none()
+        for previous in first.rows { for current in older.rows { assert current.objective_id != previous.objective_id } }
+        for current in older.rows { assert current.objective_id != added.state.objective_id }
+        assert browse(store, "", .None, false)?.rows[0].objective_id == added.state.objective_id
+        assert history(store, names[0], 0)?.is_empty()
+        assert history(store, added.state.objective_id, 0)?.len() == 1
+    }
+}
+
+test "history search rejects overlong input and invalid cursor without altering records" {
+    provide { std.os.Libc, std.sys.Host } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-project")?
+        defer std.os.remove_all(project)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "browse-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, project, 50000)?
+        let filter = ""
+        for _ in 0..257 { filter.push("x") }
+        assert (try browse(store, filter, .None, false)).is_err()
+        assert (try browse(store, "", .None, true)).is_err()
+        assert (try browse(store, "", .Some(SessionPosition { objective_id: "", updated_ms: 1 }), false)).is_err()
+        assert (try browse(store, "", .Some(SessionPosition { objective_id: "unknown", updated_ms: runtime.MAX_EXACT_INTEGER + 1 }), false)).is_err()
+        assert sessions(store, 0)?.is_empty()
+    }
+}
