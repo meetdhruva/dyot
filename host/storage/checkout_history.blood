@@ -63,23 +63,27 @@ priv fn check_history_layout(store: Store)
     }
 }
 
+priv fn create_history_directory(parent: std.os.DirFd, leaf: str) -> bool
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    try {
+        parent.mkdir_at_bytes(std.bytes.of_str(leaf), HISTORY_DIRECTORY_MODE)?
+        true
+    } catch {
+        std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
+    }
+}
+
 priv fn history_child(parent: std.os.DirFd, leaf: str, create_if_absent: bool) -> (std.os.DirFd, bool)
     needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected }
 {
-    let fresh = if create_if_absent {
-        try {
-            parent.mkdir_at_bytes(std.bytes.of_str(leaf), 448)?
-            parent.sync()?
-            true
-        } catch {
-            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
-        }
-    } else { false }
+    let fresh = create_if_absent && create_history_directory(parent, leaf)?
+    if fresh { parent.sync()? }
     let child = parent.open_dir_at_nofollow(leaf)?
     try {
         let info = child.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
         let .Some(owner) = std.os.current_euid() else { fail runtime.Rejected { message: "cannot establish history ownership" } }
-        if std.sys.stat_uid(info) != owner || (std.sys.stat_mode(info).to_u32() & 511) != 448 {
+        if std.sys.stat_uid(info) != owner || (std.sys.stat_mode(info).to_u32() & 511) != HISTORY_DIRECTORY_MODE {
             error("history directories require their current owner and mode 0700")?
         }
     } catch {
