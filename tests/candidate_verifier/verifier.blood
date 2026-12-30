@@ -1,0 +1,97 @@
+namespace candidateverifier
+
+priv struct CandidateError { message: str }
+
+priv const INPUT_SCHEMA: str = r#"{"type":"object","properties":{"candidate_root":{"type":"string"},"candidate_sha256":{"type":"string"},"criterion":{"type":"string"}},"required":["candidate_root","candidate_sha256","criterion"],"additionalProperties":false}"#
+priv const OUTPUT_SCHEMA: str = r#"{"type":"object","properties":{"candidate_sha256":{"type":"string"},"observed_ids":{"type":"array","items":{"type":"string"},"maxItems":1024},"missing_input":{"type":"array","items":{"type":"string"},"maxItems":1024}},"required":["candidate_sha256","observed_ids","missing_input"],"additionalProperties":false}"#
+
+@derive(std.Json)
+priv struct Arguments { candidate_root: str, candidate_sha256: str, criterion: str }
+
+@derive(std.Json)
+priv struct Observation { candidate_sha256: str, observed_ids: Vec<str>, missing_input: Vec<str> }
+
+priv fn probe_status(command: std.sys.Command) -> u64 needs { std.sys.Process } fails { std.sys.IoError, CandidateError } {
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    defer std.sys.IoChild.abort(move child)
+    loop {
+        let stdout = std.bytes.Bytes.new()
+        let stderr = std.bytes.Bytes.new()
+        let count = child.read_stdout_some(mut stdout)?
+        let _ = child.read_stderr_within(mut stderr, 0) catch { std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .TimedOut, .. } => 0u64, error => fail error }
+        if !stdout.is_empty() || !stderr.is_empty() { fail CandidateError { message: "probe emitted diagnostics" } }
+        if count == 0 { break }
+    }
+    loop {
+        let status = child.wait_within(10000000)?
+        if status is .Some(exit) {
+            let bits = match exit { .Code(code) => code.to_u64(), _ => 256u64 }
+            if bits < 64 || bits > 79 { fail CandidateError { message: "probe did not complete" } }
+            return bits
+        }
+    }
+}
+
+priv fn observe(arguments: Arguments, compiler: str, compiler_sha256: str) -> Observation
+    needs { std.os.Libc, std.sys.Process } fails { CandidateError }
+{
+    let result: Option<Observation> = try {
+        if arguments.criterion != "program_rows" || localfiles.compiler_sha256(compiler)? != compiler_sha256 { fail CandidateError { message: "unsupported criterion or compiler" } }
+        let candidate = localfiles.capture_declared(arguments.candidate_root)?
+        let digest = candidate.manifest().digest()
+        if digest != arguments.candidate_sha256 { fail CandidateError { message: "candidate identity differs" } }
+
+        let observer_root = std.os.temp_dir(std.os.physical_path("/tmp")?, "dyot-independent-verifier")?
+        defer std.os.remove_all(observer_root)?
+        let candidate_copy = candidate.stage_trial(observer_root, [])?
+
+        let probe = "namespace sample\npub fn dyot_observer_probe() -> u8 { let bits = 0u8; if overdue(19, 20, false) { bits += 1 }; if overdue(20, 20, false) { bits += 2 }; if overdue(21, 20, false) { bits += 4 }; if overdue(19, 20, true) { bits += 8 }; 64u8 + bits }\n"
+        let dir = std.os.DirFd.open_dir_nofollow(candidate_copy)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let fd = dir.open_at_bytes(std.bytes.of_str("dyot_observer_probe.blood"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384)?
+        defer std.os.close_quiet(move fd)
+        std.os.write_all(fd, std.bytes.of_str(probe))?
+        let command = std.sys.command(compiler)
+        command.cwd = candidate_copy.clone()
+        command.args = ["run", "sample.dyot_observer_probe", "--frozen"]
+        command.env = .Some(["BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_OFFLINE=1"])
+        command.timeout_ns = 2000000000
+        let bits = probe_status(command)?
+        let bits = bits - 64
+        let rows: Vec<str> = []
+        if (bits & 1) != 0 { rows.push("late") }
+        if (bits & 2) != 0 { rows.push("today") }
+        if (bits & 4) != 0 { rows.push("future") }
+        if (bits & 8) != 0 { rows.push("paid") }
+        candidate.confirm_current(arguments.candidate_root)?
+        if localfiles.compiler_sha256(compiler)? != compiler_sha256 { fail CandidateError { message: "compiler changed" } }
+        Observation { candidate_sha256: digest, observed_ids: rows.clone(), missing_input: [] }
+    }
+    let .Some(observation) = result else { fail CandidateError { message: "candidate observation is incomplete" } }
+    observation
+}
+
+priv fn serve(compiler: str, compiler_sha256: str) needs { std.sys.Stdio, std.sys.Process, std.os.Libc } fails { mcp.Error, mcp.stdio.Error } {
+    let tool = mcp.Tool.new("observe_candidate_rows", "Run the exact candidate program and observe its row identities.", mcp.Schema.parse(INPUT_SCHEMA)?).with_output_schema(mcp.JsonObject.parse(OUTPUT_SCHEMA)?)
+    let session = mcp.Session.new(mcp.Session.Config { max_message_bytes: 65536, ..mcp.Session.Config.new("candidate-row-observer", "0.1.0") }, mcp.Catalog.new(tools: [move tool])?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if event is .CallTool(call) {
+            let result: Option<mcp.Tool.Result> = try {
+                let args = call.decode<Arguments>()?
+                mcp.Tool.Result.structured(observe(args, compiler, compiler_sha256)?)?
+            }
+            let reply = match move result { .Some(value) => move value, .None => mcp.Tool.Result.error("candidate observation did not complete") }
+            let _ = session.reply_tool(call.id, move reply)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() != 4 || args[0] != "--compiler" || args[2] != "--sha256" { return 2 }
+        serve(args[1], args[3]) catch { mcp.Error { .. } | mcp.stdio.Error { .. } => { std.sys.Stdio.eprintln("candidate verifier stopped"); return 1 } }
+        0
+    }
+}

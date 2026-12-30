@@ -32,7 +32,7 @@ priv fn fixture_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 test "a completed turn can be inspected reopened and delivered twice without repeating inference" {
-    provide { std.os.Libc, std.sys.Host, QuietProgress, ReadThenExplain } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, QuietProgress, ReadThenExplain } {
         let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "work")?
         defer std.os.remove_all(project)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "records")?
@@ -83,7 +83,7 @@ layer ChargedRefusal: SessionInference {
 }
 
 test "known usage settles on a refused answer and no operation follows" {
-    provide { std.os.Libc, std.sys.Host, QuietProgress, ChargedRefusal } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, QuietProgress, ChargedRefusal } {
         let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "work")?
         defer std.os.remove_all(project)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "records")?

@@ -8,6 +8,12 @@ priv fn model_label(proposal: runtime.Proposal) -> str {
 
 priv fn launch_options(args: [str]) -> dyotcli.Options needs { std.os.Libc } fails { dyotcli.Invalid } {
     let options = dyotcli.parse(args)?
+    if !options.required_verifier.is_empty() {
+        let selected = read_verifier_selection(options.required_verifier, options.root) catch {
+            runtime.Rejected { message } => fail dyotcli.Invalid { message }
+        }
+        options.verifier = selected.binding.clone()
+    }
     if options.connections_path.is_empty() { return move options }
     let text = localfiles.read_connections(options.connections_path, options.root, inference.MAX_CONNECTIONS_BYTES) catch {
         localfiles.Refused { message } => fail dyotcli.Invalid { message: "Cannot use --connections. $message" },

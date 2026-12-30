@@ -21,7 +21,7 @@ priv fn fixture_editor_paths(root: str, scratch: str) -> ProjectPaths needs { st
 }
 
 test "a durable editor turn reopens with exact visible input and the same shared objective" {
-    provide { std.os.Libc, std.sys.Host, NoEditorAttachments, ReadThenExplain, OfflineEditorRoute } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoEditorAttachments, ReadThenExplain, OfflineEditorRoute } {
         let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-work")?
         defer std.os.remove_all(root)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-history")?
@@ -31,7 +31,7 @@ test "a durable editor turn reopens with exact visible input and the same shared
         fixture_project(root)?
         let paths = fixture_editor_paths(root, scratch)?
         let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
-        provide { StoredEditorHistory(store, paths, true, sessionstore.EditorAttachment {}), StoredEditorWork(store, paths) } {
+        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths) } {
             let empty = acpstdio.History.create(root)?
             assert empty.objective_id.is_empty() && acpstdio.History.restore(empty.session_id, root)?.updates.is_empty()
             let blocks: Vec<acp.Block> = [.Text("Explain the boundary")]
@@ -50,7 +50,7 @@ test "a durable editor turn reopens with exact visible input and the same shared
             assert session_view(reopened, shared, "show", false)?.project_state == "baseline"
             assert acpstdio.History.list(.Some(root.clone()), .None)?.sessions.len() == 1
             let next = {
-                provide { StoredEditorHistory(store, paths, false, sessionstore.EditorAttachment {}) } {
+                provide { StoredEditorHistory(store, paths, false, runtime.VerifierBinding {}) } {
                     acpstdio.History.admit(context, [.Text("Check the next boundary")], .None)?
                 }
             }
@@ -63,7 +63,7 @@ test "a durable editor turn reopens with exact visible input and the same shared
 }
 
 test "editor attachments remain saved project references and private input cannot enter history" {
-    provide { std.os.Libc, std.sys.Host, NoEditorAttachments, ReadThenExplain, OfflineEditorRoute } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoEditorAttachments, ReadThenExplain, OfflineEditorRoute } {
         let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-work")?
         defer std.os.remove_all(root)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-history")?
@@ -73,7 +73,7 @@ test "editor attachments remain saved project references and private input canno
         fixture_project(root)?
         let paths = fixture_editor_paths(root, scratch)?
         let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
-        provide { StoredEditorHistory(store, paths, true, sessionstore.EditorAttachment {}) } {
+        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}) } {
             let context = acpstdio.History.create(root)?
             for uri in ["file:///other/secret.blood", "file://$root/../secret.blood", "file://$root/missing.blood"] {
                 let invalid: Option<acpstdio.HistoryContext> = try acpstdio.History.admit(context, [.Text("Explain"), .ResourceLink { uri: uri.clone(), name: "file", source_json: "{}" }], .None)
@@ -92,7 +92,7 @@ test "editor attachments remain saved project references and private input canno
 }
 
 test "an editor loses a reply without releasing its token hold or repeating the request" {
-    provide { std.os.Libc, std.sys.Host, NoEditorAttachments, LostReply, OfflineEditorRoute } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoEditorAttachments, LostReply, OfflineEditorRoute } {
         let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-work")?
         defer std.os.remove_all(root)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-history")?
@@ -102,7 +102,7 @@ test "an editor loses a reply without releasing its token hold or repeating the 
         fixture_project(root)?
         let paths = fixture_editor_paths(root, scratch)?
         let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
-        provide { StoredEditorHistory(store, paths, true, sessionstore.EditorAttachment {}), StoredEditorWork(store, paths) } {
+        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths) } {
             let empty = acpstdio.History.create(root)?
             let blocks: Vec<acp.Block> = [.Text("Explain the boundary")]
             let context = acpstdio.History.admit(empty, blocks, .None)?
@@ -124,7 +124,7 @@ layer FixedEditorAttachments(selection: Option<acp.AttachmentSelection>): acpstd
 }
 
 test "a restored conversation requires the same verifier binding without storing its descriptor" {
-    provide { std.os.Libc, std.sys.Host, ReadThenExplain, OfflineEditorRoute } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ReadThenExplain, OfflineEditorRoute } {
         let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-work")?
         defer std.os.remove_all(root)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-history")?
@@ -135,7 +135,7 @@ test "a restored conversation requires the same verifier binding without storing
         let paths = fixture_editor_paths(root, scratch)?
         let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
         let selected = acp.select_attachment(acp.AttachmentDescriptor { name: "fixture", command: "/usr/bin/true", args: [], env: [] }, identity.sha256("reviewed selection"))?
-        let binding = sessionstore.EditorAttachment { selection_sha256: selected.binding.selection_sha256.clone(), descriptor_sha256: selected.binding.descriptor_sha256.clone() }
+        let binding = runtime.VerifierBinding { selection_sha256: selected.binding.selection_sha256.clone(), descriptor_sha256: selected.binding.descriptor_sha256.clone() }
         let context = provide { FixedEditorAttachments(.Some(selected.clone())), StoredEditorHistory(store, paths, true, binding) } {
             let created = acpstdio.History.create(root)?
             assert acpstdio.History.restore(created.session_id, root)?.complete

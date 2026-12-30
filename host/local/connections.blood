@@ -44,6 +44,18 @@ priv fn connection_parent(move dir: std.os.DirFd, parts: Vec<str>, at: u64, proj
 pub fn read_connections(path: str, project_root: str, max_bytes: u64) -> str
     needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
 {
+    read_settings_file(path, project_root, max_bytes, false)?
+}
+
+pub fn read_private_settings(path: str, project_root: str, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    read_settings_file(path, project_root, max_bytes, true)?
+}
+
+priv fn read_settings_file(path: str, project_root: str, max_bytes: u64, private_access: bool) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
     if max_bytes == 0 || max_bytes > MAX_LOCAL_TEXT_BYTES { refuse("invalid connections file byte limit")? }
     let parts = connection_parts(path)?
     let project: Option<std.sys.FileId> = if project_root.is_empty() { .None } else {
@@ -62,5 +74,6 @@ pub fn read_connections(path: str, project_root: str, max_bytes: u64) -> str
     if std.sys.stat_uid(stat) != owner || (std.sys.stat_mode(stat).to_u32() & 18) != 0 || std.sys.stat_nlink(stat) != 1 {
         refuse("connections file requires its current owner, one link and no group or other write access")?
     }
+    if private_access && (std.sys.stat_mode(stat).to_u32() & 63) != 0 { refuse("private settings require owner-only permissions")? }
     read_open_file(fd, stat, max_bytes)?
 }

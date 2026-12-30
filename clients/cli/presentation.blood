@@ -43,6 +43,7 @@ pub fn describe_session(state: runtime.SessionState, project_state: str, next_ac
             text.push("\n${plain(change.path)}\n- ${plain(change.before)}\n+ ${plain(change.after)}\n")
         }
         text.push("\n${plan.evidence.tests.len()} checks on the candidate. ${plan.evidence.failed_before.len()} reproduced failures.\n")
+        if !plan.required_verifier_sha256.is_empty() { text.push("Verifier proof SHA-256 ${plain(plan.required_verifier_sha256)}\n") }
         if state.status == "ready_for_review" && project_state == "baseline" {
             text.push("Approval digest ${plain(state.approval_sha256)}\n")
         }

@@ -3,9 +3,6 @@ namespace sessionstore
 pub const MAX_EDITOR_UPDATES: u64 = 2048
 pub const MAX_EDITOR_BYTES: u64 = 8388608
 
-@derive(std.Json, Eq)
-pub struct EditorAttachment { selection_sha256: str = "", descriptor_sha256: str = "" }
-
 @derive(std.Json)
 pub struct EditorSession {
     session_id: str
@@ -14,7 +11,7 @@ pub struct EditorSession {
     attempt_id: str = ""
     revision: u64 = 0
     model_json: str = "null"
-    attachment: EditorAttachment = EditorAttachment {}
+    attachment: runtime.VerifierBinding = runtime.VerifierBinding {}
     ordinal: u64 = 0
     updated_ms: u64 = 0
     count: u64 = 0
@@ -55,13 +52,13 @@ priv fn editor_load(mut db: bsqlite.Database, store: Store, session_id: str) -> 
     let rows = query(mut db, "SELECT state, id, session_id FROM objectives WHERE session_id=?", [string(session_id)])?
     if rows.len() != 1 { error("unknown conversation in this scope")? }
     let state = decode_state(rows, 0)?
-    EditorSession { session_id: session_id.clone(), root: store.scope.root.clone(), objective_id: state.objective_id.clone(), attempt_id: state.attempt_id.clone(), revision: state.revision, updated_ms: state.updated_ms, chain: editor_origin(store, session_id), complete: false }
+    EditorSession { session_id: session_id.clone(), root: store.scope.root.clone(), objective_id: state.objective_id.clone(), attempt_id: state.attempt_id.clone(), revision: state.revision, updated_ms: state.updated_ms, chain: editor_origin(store, session_id), complete: false, attachment: state.verifier.clone() }
 }
 
 priv fn editor_current(mut db: bsqlite.Database, session: EditorSession) -> EditorSession needs { std.sys.Fs } fails { runtime.Rejected } {
     if session.objective_id.is_empty() { return session.clone() }
     let state = load(mut db, session.objective_id)?
-    if state.session_id != session.session_id { error("conversation no longer belongs to this objective")? }
+    if state.session_id != session.session_id || state.verifier != session.attachment { error("conversation no longer belongs to this objective")? }
     let current = session.clone()
     if state.attempt_id != session.attempt_id || state.revision != session.revision { current.complete = false }
     current.attempt_id = state.attempt_id.clone()

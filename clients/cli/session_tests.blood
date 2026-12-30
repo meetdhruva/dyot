@@ -197,3 +197,25 @@ test "retained recovery requires the approved identity and paths without accepti
     assert (try parse(set_session_flag(args, "--request-id", "again"))).is_err()
     assert (try parse(["recover", "--root", "/work/demo", "--approval", selection.approval.clone(), "--json"])).is_err()
 }
+
+test "project verification needs an explicit private file and a retained editor" {
+    let file = "/private/verifier.json"
+    assert parse(set_session_flag(solve_args(), "--require-verifier", file))?.required_verifier == file
+    let args = set_session_flag(session_solve_args(), "--require-verifier", file)
+    args[0] = "run"
+    assert parse(args)?.required_verifier == file
+    for value in ["relative", "/"] {
+        assert (try parse(set_session_flag(args, "--require-verifier", value))).is_err()
+    }
+    let terminal = omit_session_flag(omit_session_flag(args, "--request-id"), "--prompt")
+    terminal[0] = "tui"
+    assert parse(terminal)?.required_verifier == file
+    terminal[0] = "acp"
+    terminal.push("--agent")
+    assert parse(terminal)?.required_verifier == file
+    let detached = omit_session_flag(omit_session_flag(terminal, "--session-dir"), "--scope")
+    assert (try parse(detached)).is_err()
+    args.push("--read-only")
+    assert (try parse(args)).is_err()
+    assert help("catalog").contains("--require-verifier")
+}

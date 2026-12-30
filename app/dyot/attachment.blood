@@ -1,0 +1,81 @@
+namespace dyot
+
+@derive(std.Json)
+priv struct AttachmentIdentity {
+    configuration_sha256: str
+    installation_sha256: str
+    tool: mcptools.ToolIdentity
+    protocol: str
+}
+
+priv fn valid_attachment_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    for byte in std.bytes.of_str(text) {
+        if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 46 && byte != 95 { return false }
+    }
+    true
+}
+
+priv struct VerifierSelection {
+    configuration: RequiredVerifierConfiguration
+    configuration_sha256: str
+    binding: runtime.VerifierBinding
+    attachment: acp.AttachmentSelection
+}
+
+priv fn read_verifier_selection(configuration_path: str, project_root: str) -> VerifierSelection
+    needs { std.os.Libc } fails { runtime.Rejected }
+{
+    let result: Option<VerifierSelection> = try {
+        let text = localfiles.read_private_settings(configuration_path, project_root, 65536)?
+        let doc = mcptools.read_settings(text, 65536)?
+        let root = doc.root()
+        let .Some(installation) = root.get("installation") else { fail runtime.Rejected { message: "Missing verifier installation" } }
+        let .Some(tool) = root.get("tool") else { fail runtime.Rejected { message: "Missing verifier identity" } }
+        let .Some(expectation) = root.get("expectation") else { fail runtime.Rejected { message: "Missing verifier expectation" } }
+        if root.len() != 5 || installation.len() != 6 || tool.len() != 7 || expectation.len() != 5 {
+            fail runtime.Rejected { message: "Unexpected verifier fields" }
+        }
+        let selected = std.json.decode<RequiredVerifierConfiguration>(text)?
+        if !selected.trusted_local || !selected.expectation.valid() || !selected.expectation.candidate_sha256.is_empty()
+            || !valid_attachment_name(selected.criterion) {
+            fail runtime.Rejected { message: "Invalid verifier settings" }
+        }
+        if !valid_attachment_name(selected.tool.name)
+            || !identity.is_sha256(selected.tool.output_schema_sha256)
+            || selected.tool.installation_sha256 != selected.installation.digest()
+            || selected.tool.executable_sha256 != selected.installation.executable_sha256
+            || selected.tool.publisher != selected.installation.publisher
+            || selected.tool.generation != selected.installation.generation
+            || !identity.is_sha256(selected.tool.input_schema_sha256) {
+            fail runtime.Rejected { message: "Invalid private verifier selection" }
+        }
+        mcptools.check_installation(selected.installation)?
+        let descriptor = acp.AttachmentDescriptor { name: "${selected.installation.publisher}.${selected.tool.name}", command: selected.installation.executable.clone(), args: selected.installation.args.clone(), env: [] }
+        let binding_input = AttachmentIdentity { configuration_sha256: identity.sha256(text), installation_sha256: selected.installation.digest(), tool: selected.tool.clone(), protocol: mcptools.PROTOCOL_VERSION }
+        let attachment = acp.select_attachment(descriptor, identity.sha256(std.json.encode(binding_input)))?
+        let binding = runtime.VerifierBinding { selection_sha256: attachment.binding.selection_sha256.clone(), descriptor_sha256: attachment.binding.descriptor_sha256.clone() }
+        VerifierSelection { configuration: move selected, configuration_sha256: identity.sha256(text), binding, attachment: move attachment }
+    }
+    let .Some(selection) = result else { fail runtime.Rejected { message: "Use owner-only verifier settings outside the project and the exact reviewed installation." } }
+    move selection
+}
+
+priv fn selected_verifier(paths: ProjectPaths) -> VerifierSelection needs { std.os.Libc } fails { runtime.Rejected } {
+    if paths.required_verifier.is_empty() { fail runtime.Rejected { message: "provide the verifier selected for this review" } }
+    let selected = read_verifier_selection(paths.required_verifier, paths.root)?
+    if selected.binding != paths.verifier { fail runtime.Rejected { message: "the verifier selection changed. Start a new review" } }
+    move selected
+}
+
+layer SelectedAttachments(paths: ProjectPaths): acpstdio.Attachments needs { std.os.Libc } {
+    let retired: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn current() -> Option<acp.AttachmentSelection> fails { acpstdio.PromptError } {
+        if retired.load(.Acquire) { fail acpstdio.PromptError { message: "This verifier selection was retired. Start a new explicitly authorized connection" } }
+        if paths.required_verifier.is_empty() { return .None }
+        let selected = selected_verifier(paths) catch {
+            runtime.Rejected { message } => { retired.store(true, .Release); fail acpstdio.PromptError { message } }
+        }
+        .Some(selected.attachment.clone())
+    }
+}

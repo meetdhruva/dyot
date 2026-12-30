@@ -5,6 +5,8 @@ priv enum ApprovalSource { Imported, InProcess }
 
 @derive(std.Json)
 priv struct SaveResult {
+    @std.Json(omit_empty)
+    required_verifier_sha256: str = ""
     status: str
     approval_sha256: str
     initial_project_sha256: str
@@ -23,7 +25,7 @@ priv struct RecoveryResult {
 }
 
 priv fn confirm_saved(paths: ProjectPaths, plan: SaveResult)
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
     fails { runtime.Rejected }
 {
     let saved = capture_inputs(paths)?
@@ -41,6 +43,7 @@ priv fn confirm_saved(paths: ProjectPaths, plan: SaveResult)
             fail runtime.Rejected { message: "saved tests failed or differed from the approved run" }
         }
     }
+    recheck_saved_verifier(paths, saved, plan)?
     confirm_inputs(saved)?
 }
 
@@ -56,7 +59,7 @@ priv fn confirm_imported(input: CapturedProject, plan: runtime.RepairPlan)
 }
 
 priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, move permit: domain.PublicationPermit)
-    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock }
+    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
     fails { runtime.Rejected }
 {
     let binding = permit.binding()
@@ -69,6 +72,7 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
     let input = capture_inputs(paths)?
     plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
     if source is .Imported { confirm_imported(input, plan)? }
+    recheck_required_verifier(paths, record, plan)?
     let changed_files: Vec<str> = []
     for change in plan.changes { changed_files.push(change.path.clone()) }
     check_cancellation()?
@@ -80,6 +84,7 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
     let _ = effect.observe(.SavedUnverified)
     SaveResult {
         status: runtime.publication_status(.SavedUnverified)
+        required_verifier_sha256: plan.required_verifier_sha256.clone()
         approval_sha256: approval.clone()
         initial_project_sha256: plan.project_sha256.clone()
         saved_project_sha256: plan.evidence.candidate_sha256.clone()
@@ -91,7 +96,7 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
 }
 
 priv fn verify_saved(paths: ProjectPaths, move saved: SaveResult) -> SaveResult
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { runtime.Rejected }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
 {
     if runtime.publication_outcome(saved.status)? != .SavedUnverified {
         fail runtime.Rejected { message: "verification requires the saved, unverified publication record" }
@@ -106,7 +111,7 @@ priv fn verify_saved(paths: ProjectPaths, move saved: SaveResult) -> SaveResult
 }
 
 priv fn save_approved(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource)
-    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { runtime.Rejected }
+    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
 {
     save_decided(paths, record, approval, source, true)?
 }
@@ -125,7 +130,7 @@ priv fn recover_interrupted(root: str, record: str, approval: str) -> RecoveryRe
 }
 
 priv fn save_decided(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, approved: bool)
-    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { runtime.Rejected }
+    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
 {
     let _ = runtime.read_approved(record, approval)?
     let binding = runtime.project_publication_binding(record, paths.root, "local")?

@@ -37,6 +37,7 @@ pub fn approve_project(offer: runtime.ProjectOffer, compiler: str, scratch: str)
         print_line("- \"${safe_text(change.before)}\"")?
         print_line("+ \"${safe_text(change.after)}\"")?
     }
+    if !plan.required_verifier_sha256.is_empty() { print_line("Verifier proof SHA-256 ${safe_text(plan.required_verifier_sha256)}")? }
     print_line("\nApproval SHA-256 ${safe_text(offer.approval_sha256)}")?
     print_line("Save only these exact changes after rechecking the project and compiler.")?
     print_line("Testing runs the trusted compiler on project code without a process sandbox.")?

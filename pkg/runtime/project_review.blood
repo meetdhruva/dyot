@@ -14,6 +14,8 @@ pub struct ProjectProof {
 
 @derive(std.Json, Eq)
 pub struct RepairPlan {
+    @std.Json(omit_empty)
+    required_verifier_sha256: str = ""
     root: str
     project_sha256: str
     compiler_sha256: str
@@ -24,6 +26,8 @@ pub struct RepairPlan {
 
 @derive(std.Json)
 pub struct ProjectOffer {
+    @std.Json(omit_empty)
+    required_verifier: Option<str> = .None
     status: str
     summary: str
     model: str
@@ -171,7 +175,9 @@ pub fn read_approved(text: str, approval: str) -> RepairPlan fails { Rejected } 
     let .Some(plan) = root.get("review") else { fail invalid }
     let .Some(changes) = plan.get("changes") else { fail invalid }
     let .Some(proof) = plan.get("evidence") else { fail invalid }
-    if root.len() != 10 || plan.len() != 6 || proof.len() != 5 || changes.len() > MAX_AGENT_CALLS { fail invalid }
+    let fields = if root.get("required_verifier").is_some() { 11u64 } else { 10u64 }
+    let plan_fields = if plan.get("required_verifier_sha256").is_some() { 7u64 } else { 6u64 }
+    if root.len() != fields || plan.len() != plan_fields || proof.len() != 5 || changes.len() > MAX_AGENT_CALLS { fail invalid }
     for index in 0..changes.len() {
         let .Some(change) = changes.at(index) else { fail invalid }
         if change.len() != 3 { fail invalid }
@@ -188,5 +194,6 @@ pub fn read_approved(text: str, approval: str) -> RepairPlan fails { Rejected } 
     if offer.status != "ready_for_review" || offer.approval_sha256 != approval || review.digest() != approval {
         reject("the review does not match the approved change")?
     }
+    if offer.required_verifier is .Some(proof) { if identity.sha256(proof) != review.required_verifier_sha256 { reject("required verifier proof does not match approval")? } } else if !review.required_verifier_sha256.is_empty() { reject("required verifier proof is missing")? }
     review.clone()
 }

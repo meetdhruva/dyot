@@ -20,7 +20,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime
 }
 
 test "retained session recovery preserves baseline and refuses stale grants without model work" {
-    provide { std.os.Libc, std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-project")?
         defer std.os.remove_all(project)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-session")?
@@ -59,7 +59,7 @@ test "retained session recovery preserves baseline and refuses stale grants with
 }
 
 test "retained session recovery verifies saved candidate without writing or repeating model work" {
-    provide { std.os.Libc, std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-candidate")?
         defer std.os.remove_all(project)?
         let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "recover-candidate-session")?

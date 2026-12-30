@@ -96,6 +96,22 @@ test "regression additions only introduce complete test blocks" {
     }
 }
 
+test "required verifier proof is part of the approved candidate identity" {
+    let offer = sample_offer()?
+    let original = offer.approval_sha256.clone()
+    let .Some(plan) = offer.review else { assert false; return }
+    let bound = plan.clone()
+    bound.required_verifier_sha256 = identity.sha256("independent proof")
+    offer.review = .Some(bound.clone())
+    offer.required_verifier = .Some("independent proof")
+    offer.approval_sha256 = bound.digest()
+    assert offer.approval_sha256 != original
+    let _ = read_approved(std.json.encode(offer), offer.approval_sha256)?
+    offer.required_verifier = .Some("changed proof")
+    assert (try read_approved(std.json.encode(offer), offer.approval_sha256)).is_err()
+    offer.required_verifier = .None
+    assert (try read_approved(std.json.encode(offer), offer.approval_sha256)).is_err()
+}
 
 test "project offers preserve context counts and reject malformed accounting without changing approval" {
     let offer = sample_offer()?

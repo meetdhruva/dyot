@@ -11,12 +11,15 @@ Workspace {
         "host/local"
         "host/checks"
         "host/storage"
+        "host/mcp"
         "pkg/runtime"
         "clients/stdio"
         "clients/tui"
         "clients/interactive"
         "clients/cli"
         "tests/journeys"
+        "tests/verifier"
+        "tests/candidate_verifier"
         "app/dyot"
     ]
 }

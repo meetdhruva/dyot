@@ -1,0 +1,107 @@
+namespace dyot
+
+@derive(std.Json)
+priv struct RequiredVerifierConfiguration {
+    trusted_local: bool
+    installation: mcptools.Installation
+    tool: mcptools.ToolIdentity
+    criterion: str
+    expectation: runtime.VerificationExpectation
+}
+
+@derive(std.Json, Eq)
+pub struct RequiredVerifierProof {
+    configuration_sha256: str
+    candidate_sha256: str
+    installation_sha256: str
+    tool: mcptools.ToolIdentity
+    expectation_sha256: str
+    result_sha256: str
+}
+
+@derive(std.Json)
+priv struct CandidateVerifierArguments { candidate_root: str, candidate_sha256: str, criterion: str }
+
+priv fn observe_verifier(paths: ProjectPaths, input: CapturedProject, changes: Vec<domain.Change>, candidate_sha256: str) -> RequiredVerifierProof
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
+{
+    let selected = selected_verifier(paths)?
+    let config = selected.configuration.clone()
+    let directory = input.files.stage_trial(paths.scratch, changes) catch { _ => fail runtime.Rejected { message: "cannot stage the exact candidate" } }
+    defer std.os.remove_all(directory) catch { _ => fail runtime.Rejected { message: "cannot remove the owned verifier candidate" } }
+    input.files.confirm_trial(directory, changes) catch { _ => fail runtime.Rejected { message: "staged verifier candidate differs" } }
+    let expectation = config.expectation.clone()
+    expectation.candidate_sha256 = candidate_sha256.clone()
+    let arguments = std.json.encode(CandidateVerifierArguments { candidate_root: directory.clone(), candidate_sha256: candidate_sha256.clone(), criterion: config.criterion.clone() })
+    let invocation = mcptools.Invocation { request_id: identity.sha256("${selected.configuration_sha256}\n$candidate_sha256\n$directory"), candidate_sha256: candidate_sha256.clone(), tool: config.tool.clone(), arguments }
+    let result = mcptools.invoke(config.installation, invocation)
+    input.files.confirm_trial(directory, changes) catch { _ => fail runtime.Rejected { message: "verifier changed the candidate copy" } }
+    confirm_inputs(input)?
+    if selected_verifier(paths)?.binding != selected.binding { fail runtime.Rejected { message: "verifier configuration changed during observation" } }
+    let observation = match move result {
+        .Observed { observation } => move observation,
+        .Blocked { failure } => fail runtime.Rejected { message: "Required external verification incomplete. ${failure.message}" }
+    }
+    let assessment = runtime.assess_verifier(observation.result, expectation)
+    if assessment.status != "passed" { fail runtime.Rejected { message: "Required external verification ${assessment.status}. ${assessment.reason}" } }
+    RequiredVerifierProof { configuration_sha256: selected.configuration_sha256.clone(), candidate_sha256: candidate_sha256.clone(), installation_sha256: config.installation.digest(), tool: config.tool.clone(), expectation_sha256: identity.sha256(std.json.encode(expectation)), result_sha256: identity.sha256(observation.result) }
+}
+
+priv fn required_proof(paths: ProjectPaths, plan: runtime.RepairPlan) -> RequiredVerifierProof
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
+{
+    let input = capture_inputs(paths)?
+    plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
+    observe_verifier(paths, input, plan.changes, plan.evidence.candidate_sha256)?
+}
+
+pub fn attach_required_verifier(paths: ProjectPaths, move offer: runtime.ProjectOffer) -> runtime.ProjectOffer
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
+{
+    if paths.required_verifier.is_empty() { return move offer }
+    let .Some(plan) = offer.review else { return move offer }
+    let proof = required_proof(paths, plan) catch {
+        runtime.Rejected { message } => { offer.status = "blocked"; offer.summary = message.clone(); offer.review = .None; offer.approval_sha256 = ""; return move offer }
+    }
+    let text = std.json.encode(proof)
+    let bound = plan.clone()
+    bound.required_verifier_sha256 = identity.sha256(text)
+    offer.required_verifier = .Some(text)
+    offer.approval_sha256 = bound.digest()
+    offer.review = .Some(move bound)
+    if std.json.encode(offer).len() + 1 > runtime.MAX_REVIEW_BYTES { fail runtime.Rejected { message: "review with required verifier proof exceeds its byte limit" } }
+    move offer
+}
+
+priv fn require_review_binding(paths: ProjectPaths, record: str, plan: runtime.RepairPlan)
+    needs { std.os.Libc } fails { runtime.Rejected }
+{
+    if paths.required_verifier.is_empty() && plan.required_verifier_sha256.is_empty() { return }
+    if paths.required_verifier.is_empty() || plan.required_verifier_sha256.is_empty() { fail runtime.Rejected { message: "required verifier configuration and reviewed proof must both be present" } }
+    let offer = std.json.decode<runtime.ProjectOffer>(record) catch { _ => fail runtime.Rejected { message: "cannot read the reviewed verifier proof" } }
+    let .Some(previous) = offer.required_verifier else { fail runtime.Rejected { message: "required verifier proof is missing" } }
+    if identity.sha256(previous) != plan.required_verifier_sha256 { fail runtime.Rejected { message: "verifier proof changed after approval" } }
+    let saved = std.json.decode<RequiredVerifierProof>(previous) catch { _ => fail runtime.Rejected { message: "required verifier proof is malformed" } }
+    let selected = selected_verifier(paths)?
+    if selected.configuration_sha256 != saved.configuration_sha256 || saved.tool != selected.configuration.tool || saved.candidate_sha256 != plan.evidence.candidate_sha256 {
+        fail runtime.Rejected { message: "the verifier selection or candidate changed after review" }
+    }
+}
+
+priv fn recheck_required_verifier(paths: ProjectPaths, record: str, plan: runtime.RepairPlan)
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
+{
+    require_review_binding(paths, record, plan)?
+    if plan.required_verifier_sha256.is_empty() { return }
+    let proof = required_proof(paths, plan)?
+    if identity.sha256(std.json.encode(proof)) != plan.required_verifier_sha256 { fail runtime.Rejected { message: "verifier evidence changed. Prepare a new review and obtain approval again" } }
+}
+
+priv fn recheck_saved_verifier(paths: ProjectPaths, saved: CapturedProject, receipt: SaveResult)
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { runtime.Rejected }
+{
+    if paths.required_verifier.is_empty() && receipt.required_verifier_sha256.is_empty() { return }
+    if !identity.is_sha256(receipt.required_verifier_sha256) { fail runtime.Rejected { message: "the saved receipt lacks the required proof" } }
+    let proof = observe_verifier(paths, saved, [], receipt.saved_project_sha256)?
+    if identity.sha256(std.json.encode(proof)) != receipt.required_verifier_sha256 { fail runtime.Rejected { message: "the independent observation on saved bytes differs from the reviewed result" } }
+}

@@ -87,7 +87,7 @@ priv fn editor_task(blocks: Vec<acp.Block>, root: str, project: identity.Project
     move task
 }
 
-layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_only: bool, attachment: sessionstore.EditorAttachment): acpstdio.History
+layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_only: bool, attachment: runtime.VerifierBinding): acpstdio.History
     needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, EditorRoute, acpstdio.Attachments }
 {
     fn create(cwd: str) -> acpstdio.HistoryContext fails { acpstdio.PromptError } {
@@ -144,8 +144,8 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
             let request = runtime.SessionRequest {
                 kind: .Investigate, scope: store.scope.scope.clone(), request_id: sessionstore.random_id()?
                 objective_id: current.objective_id.clone(), expected_revision: current.revision
-                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${encode_editor_choice(choice)}")
-                task, route, read_only, project_sha256: input.files.manifest().digest()
+                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${std.json.encode(attachment)}\n${encode_editor_choice(choice)}")
+                verifier: attachment.clone(), task, route, read_only, project_sha256: input.files.manifest().digest()
             }
             let admitted = sessionstore.editor_admit(store, writer, current, request, updates, encode_editor_choice(choice))?
             editor_context(admitted.session)
@@ -161,6 +161,6 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
 }
 
 
-priv fn authorize_editor_attachment(binding: sessionstore.EditorAttachment) needs { acpstdio.Attachments } fails { acpstdio.PromptError } {
+priv fn authorize_editor_attachment(binding: runtime.VerifierBinding) needs { acpstdio.Attachments } fails { acpstdio.PromptError } {
     acpstdio.authorize_attachment(acp.AttachmentBinding { selection_sha256: binding.selection_sha256.clone(), descriptor_sha256: binding.descriptor_sha256.clone() })?
 }

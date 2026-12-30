@@ -5,6 +5,7 @@ priv fn recovery_receipt(plan: runtime.RepairPlan, approval: str, recovery: str)
     for change in plan.changes { paths.push(change.path.clone()) }
     SaveResult {
         status: "saved_unverified", approval_sha256: approval.clone()
+        required_verifier_sha256: plan.required_verifier_sha256.clone()
         initial_project_sha256: plan.project_sha256.clone()
         saved_project_sha256: plan.evidence.candidate_sha256.clone()
         compiler_sha256: plan.compiler_sha256.clone()
@@ -14,13 +15,13 @@ priv fn recovery_receipt(plan: runtime.RepairPlan, approval: str, recovery: str)
 
 priv fn validate_recovery_receipt(saved: SaveResult, plan: runtime.RepairPlan, approval: str) fails { runtime.Rejected } {
     let expected = recovery_receipt(plan, approval, saved.recovery)
-    if saved.status != expected.status || saved.approval_sha256 != expected.approval_sha256 || saved.initial_project_sha256 != expected.initial_project_sha256 || saved.saved_project_sha256 != expected.saved_project_sha256 || saved.compiler_sha256 != expected.compiler_sha256 || saved.evidence != expected.evidence || saved.changed_files != expected.changed_files {
+    if saved.required_verifier_sha256 != expected.required_verifier_sha256 || saved.status != expected.status || saved.approval_sha256 != expected.approval_sha256 || saved.initial_project_sha256 != expected.initial_project_sha256 || saved.saved_project_sha256 != expected.saved_project_sha256 || saved.compiler_sha256 != expected.compiler_sha256 || saved.evidence != expected.evidence || saved.changed_files != expected.changed_files {
         fail runtime.Rejected { message: "the retained receipt does not match the approved candidate and compiler proof" }
     }
 }
 
 priv fn recover_retained_session(store: sessionstore.Store, options: dyotcli.Options) -> runtime.SessionState
-needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 fails { runtime.Rejected } {
     if options.scope.is_empty() { fail runtime.Rejected { message: "recovery requires an explicit retained scope" } }
     require_scope(store, options)?
@@ -32,6 +33,8 @@ fails { runtime.Rejected } {
     if paths.root != store.scope.root { fail runtime.Rejected { message: "recovery requires the original bound project" } }
     let body = sessionstore.artifact(store, state.review_sha256)?
     let plan = runtime.read_approved(body, options.approval)?
+    if state.verifier != paths.verifier { fail runtime.Rejected { message: "use the original verifier selection for recovery" } }
+    require_review_binding(paths, body, plan)?
     if plan.root != paths.root || plan.project_sha256 != state.baseline_sha256 || plan.evidence.candidate_sha256 != state.candidate_sha256 {
         fail runtime.Rejected { message: "the retained review differs from the session's approved inputs" }
     }

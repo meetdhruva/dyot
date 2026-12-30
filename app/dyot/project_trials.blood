@@ -1,6 +1,8 @@
 namespace dyot
 
 priv struct ProjectPaths {
+    required_verifier: str = ""
+    verifier: runtime.VerifierBinding = runtime.VerifierBinding {}
     root: str
     scratch: str
     compiler: str

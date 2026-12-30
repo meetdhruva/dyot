@@ -1,0 +1,14 @@
+namespace dyot
+
+test "snapshot reads start at an absolute path with no discarded prefix or alias" {
+    provide { std.sys.Host, std.os.Libc } {
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "tool-input")?
+        defer std.os.remove_all(scratch)?
+        let file = "$scratch/observation"
+        std.sys.Fs.write(file, std.bytes.of_str("candidate"))?
+        assert tool_snapshot(file)? == "candidate"
+        for invalid in ["relative$file", "$scratch/./observation", "$scratch//observation", "$file\u{0}extra"] {
+            assert (try tool_snapshot(invalid)).is_err()
+        }
+    }
+}

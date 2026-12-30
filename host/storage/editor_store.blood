@@ -7,12 +7,10 @@ priv fn editor_access(store: Store) needs { std.os.Libc } fails { runtime.Reject
     if current != store.scope.checkout { error("the original checkout identity changed")? }
 }
 
-pub fn editor_create(store: Store, attachment: EditorAttachment = EditorAttachment {}) -> EditorSession
+pub fn editor_create(store: Store, attachment: runtime.VerifierBinding = runtime.VerifierBinding {}) -> EditorSession
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
 {
-    if attachment.selection_sha256.is_empty() != attachment.descriptor_sha256.is_empty() || (!attachment.selection_sha256.is_empty() && (!identity.is_sha256(attachment.selection_sha256) || !identity.is_sha256(attachment.descriptor_sha256))) {
-        error("invalid verifier attachment identity")?
-    }
+    if !attachment.valid() { error("invalid verifier attachment identity")? }
     let writer = acquire(store)?
     defer Writer.release(move writer)
     let db = open_store(store, true)?
@@ -95,6 +93,7 @@ pub fn editor_admit(store: Store, writer: Writer, expected: EditorSession, reque
         exec(mut db, "ROLLBACK")?
         return EditorAdmission { session: session.clone(), admission: runtime.Admission { state: previous.clone(), replay: true } }
     }
+    if request.verifier != session.attachment { error("the verifier selection changed")? }
     if request.objective_id != session.objective_id || request.expected_revision != session.revision { error("the requested objective has changed")? }
     if session.ordinal == 0 { session = editor_insert(mut db, session)? }
     let fresh = runtime.SessionIdentity { session_id: session.session_id.clone(), objective_id: random_id()?, attempt_id: random_id()? }

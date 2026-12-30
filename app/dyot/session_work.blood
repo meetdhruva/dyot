@@ -2,6 +2,7 @@ namespace dyot
 
 @derive(std.Json)
 priv struct RequestBody {
+    verifier: runtime.VerifierBinding
     operation: str
     scope: str
     objective_id: str
@@ -21,6 +22,7 @@ priv struct RequestBody {
 
 priv fn request_digest(options: dyotcli.Options) -> str {
     identity.sha256(std.json.encode(RequestBody {
+        verifier: options.verifier.clone()
         operation: if options.mode == .Apply { "apply" } else { "investigate" }
         scope: options.scope.clone(), objective_id: options.objective.clone(), revision: options.revision
         root: options.root.clone(), scratch: options.scratch.clone(), compiler: options.compiler.clone()
@@ -38,13 +40,14 @@ priv fn current_review(store: sessionstore.Store, paths: ProjectPaths, state: ru
     }
     let body = sessionstore.artifact(store, state.review_sha256)?
     let plan = runtime.read_approved(body, approval)?
+    require_review_binding(paths, body, plan)?
     let input = capture_inputs(paths)?
     plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
     body
 }
 
 priv fn publish_session(attempt: RecordedAttempt, paths: ProjectPaths, body: str) -> runtime.SessionState
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { runtime.Rejected }
 {
     let state = attempt.state
@@ -70,7 +73,7 @@ priv fn publish_session(attempt: RecordedAttempt, paths: ProjectPaths, body: str
 }
 
 priv fn apply_session(store: sessionstore.Store, state: runtime.SessionState, paths: ProjectPaths, request: runtime.SessionRequest) -> runtime.Admission
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random }
     fails { runtime.Rejected }
 {
     let writer = sessionstore.acquire(store)?
@@ -86,7 +89,7 @@ priv fn apply_session(store: sessionstore.Store, state: runtime.SessionState, pa
 }
 
 priv fn investigate_session(store: sessionstore.Store, paths: ProjectPaths, request: runtime.SessionRequest, max_output_tokens: u64) -> runtime.Admission
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, SessionInference, SessionProgress }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SessionInference, SessionProgress }
     fails { runtime.Rejected }
 {
     let writer = sessionstore.acquire(store)?
@@ -154,6 +157,7 @@ priv fn run_persistent(move options: dyotcli.Options) -> u8
     validate_paths(options)?
     let paths = project_paths(options)
     let request = runtime.SessionRequest {
+        verifier: options.verifier.clone()
         kind: if options.mode == .Apply { .Apply } else { .Investigate }
         scope: options.scope.clone(), request_id: options.request_id.clone()
         objective_id: options.objective.clone(), expected_revision: options.revision

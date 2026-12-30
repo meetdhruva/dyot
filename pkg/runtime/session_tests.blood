@@ -101,3 +101,30 @@ test "cache and reasoning are subsets with one observation per charge" {
     let excess = inference.TokenUsage { input_tokens: 5, output_tokens: 1, reasoning_tokens: .Some(2) }
     assert (try advance_session(held, .Settle(excess))).is_err()
 }
+
+test "a required selection follows a fork and cannot be dropped or changed on continuation" {
+    let state = session_fixture()
+    state.verifier = VerifierBinding { selection_sha256: identity.sha256("selected"), descriptor_sha256: identity.sha256("server") }
+    let unbound = sample_offer()?
+    assert (try advance_session(state, .Offer { review: unbound.clone(), digest: identity.sha256(std.json.encode(unbound)) })).is_err()
+    let request = SessionRequest {
+        kind: .Fork, request_id: "fork", scope: "scope", input_sha256: identity.sha256("fork")
+        objective_id: state.objective_id.clone(), expected_revision: state.revision
+    }
+    let fresh = SessionIdentity { session_id: "new-session", objective_id: "new-objective", attempt_id: "next" }
+    let child = admit_request(scope_fixture(), request, .Some(state.clone()), fresh)?
+    assert child.verifier == state.verifier
+    request.kind = .Investigate
+    request.task = "Continue"
+    request.route = "work"
+    request.project_sha256 = state.baseline_sha256.clone()
+    request.objective_id = child.objective_id.clone()
+    request.expected_revision = child.revision
+    assert (try admit_request(scope_fixture(), request, .Some(child.clone()), fresh)).is_err()
+    request.verifier = child.verifier.clone()
+    assert admit_request(scope_fixture(), request, .Some(child.clone()), fresh)?.verifier == state.verifier
+    request.verifier.descriptor_sha256 = identity.sha256("changed")
+    assert (try admit_request(scope_fixture(), request, .Some(child.clone()), fresh)).is_err()
+    request.verifier.selection_sha256 = ""
+    assert (try check_request(scope_fixture(), request)).is_err()
+}

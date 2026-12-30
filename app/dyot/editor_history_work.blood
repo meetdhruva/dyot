@@ -23,7 +23,7 @@ priv fn abandon_editor_attempt(store: sessionstore.Store, context: acpstdio.Hist
 }
 
 layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio.HistoryPrompt, acpstdio.HistoryApproval, acpstdio.HistoryConfirmation
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, EditorRoute }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, EditorRoute }
 {
     fn select(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>) -> acpstdio.SelectedFile fails { acpstdio.PromptError } {
         fail acpstdio.PromptError { message: "Project investigations select files from saved inputs." }
@@ -97,13 +97,13 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio
 
 priv fn serve_stored_project(options: dyotcli.Options, store: sessionstore.Store, selection: hosted.Selection, session: Option<inferencehttp.Session>)
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
-    fails { hosted.InvalidSelection, std.sys.IoError, acpstdio.InvalidRoot }
+    fails { hosted.InvalidSelection, std.sys.IoError, acpstdio.InvalidRoot, runtime.Rejected }
 {
     let paths = project_paths(options)
     let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(selection)?) } else { .None }
-    provide { acpstdio.NoAttachments, HostedEditorRoute(session, options.allow_model_switch) } {
-        provide { StoredEditorHistory(store, paths, options.read_only, sessionstore.EditorAttachment {}), StoredEditorWork(store, paths) } {
-            acpstdio.serve_history(options.root, menu, true) catch { acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot restore the selected model menu." }, _ => ? }
+    provide { SelectedAttachments(paths), HostedEditorRoute(session, options.allow_model_switch) } {
+        provide { StoredEditorHistory(store, paths, options.read_only, options.verifier), StoredEditorWork(store, paths) } {
+            acpstdio.serve_attached_history(options.root, menu, true) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message }, acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot restore the selected model menu." }, _ => ? }
         }
     }
 }

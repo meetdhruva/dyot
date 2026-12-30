@@ -11,6 +11,7 @@ priv fn project_answer(offer: runtime.ProjectOffer) -> acpstdio.Answer {
     message.push("\n\nContext ${offer.context.requests} requests, ${offer.context.request_bytes} request bytes, ${offer.context.compacted_requests} compacted requests, ${offer.context.omitted_observations} omitted observations, ${offer.context.repeated_observations} repeated observations. Bytes exclude provider framing.")
     let review: Option<acpstdio.Review> = .None
     if offer.review is .Some(plan) {
+        if !plan.required_verifier_sha256.is_empty() { message.push("\n\nVerifier proof SHA-256 ${plan.required_verifier_sha256}") }
         let changes: Vec<acpstdio.Change> = []
         for change in plan.changes {
             changes.push(acpstdio.Change {
@@ -61,7 +62,7 @@ layer ProjectEditor(paths: ProjectPaths, session: inferencehttp.Session, selecta
 }
 
 layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 {
     fn apply(payload: str, move permit: domain.PublicationPermit) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
         let offer = std.json.decode<runtime.ProjectOffer>(payload) catch {
@@ -76,7 +77,7 @@ layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
 }
 
 layer VerifyEditorChanges(paths: ProjectPaths): acpstdio.Confirmation
-    needs { std.os.Libc, std.sys.Process, std.sys.Clock }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 {
     fn confirm(record: str) -> str fails { acpstdio.PromptError } {
         let pending = std.json.decode<SaveResult>(record) catch {

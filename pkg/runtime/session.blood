@@ -18,6 +18,7 @@ pub struct SessionScope {
 pub enum RequestKind { Investigate, Apply, Fork }
 
 pub struct SessionRequest {
+    verifier: VerifierBinding = VerifierBinding {}
     kind: RequestKind
     scope: str
     request_id: str
@@ -33,6 +34,7 @@ pub struct SessionRequest {
 
 @derive(std.Json)
 pub struct SessionState {
+    verifier: VerifierBinding = VerifierBinding {}
     session_id: str
     objective_id: str
     parent_id: str = ""
@@ -129,6 +131,7 @@ pub fn valid_request_key(key: str) -> bool {
 
 pub fn check_request(scope: SessionScope, input: SessionRequest) fails { Rejected } {
     if input.scope != scope.scope || scope.scope.is_empty() { reject("the request belongs to another scope")? }
+    if !input.verifier.valid() { reject("invalid verifier selection")? }
     if !valid_request_key(input.request_id) || !identity.is_sha256(input.input_sha256) { reject("invalid request identity")? }
     if input.objective_id.is_empty() != (input.expected_revision == 0) || input.expected_revision > MAX_SESSION_REVISION {
         reject("an existing objective requires its current revision")?
@@ -147,7 +150,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         session_id: fresh.session_id.clone(), objective_id: fresh.objective_id.clone()
         attempt_id: fresh.attempt_id.clone(), request_id: input.request_id.clone()
         task: input.task.clone(), instruction: input.task.clone(), route: input.route.clone()
-        read_only: input.read_only, baseline_sha256: input.project_sha256.clone()
+        read_only: input.read_only, verifier: input.verifier.clone(), baseline_sha256: input.project_sha256.clone()
     }
     let .Some(previous) = prior else {
         if !input.objective_id.is_empty() { reject("objective is unavailable")? }
@@ -157,6 +160,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         reject("the objective changed. Inspect its current revision")?
     }
     if input.kind == .Fork {
+        start.verifier = previous.verifier.clone()
         start.parent_id = previous.objective_id.clone()
         start.parent_revision = previous.revision
         start.task = previous.task.clone()
@@ -168,6 +172,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         start.baseline_sha256 = ""
         return move start
     }
+    if previous.verifier != input.verifier { reject("use this objective's original verifier selection or start a new task")? }
     if !previous.pending.is_empty() { reject("an earlier action is unresolved. Inspect it before continuing")? }
     if previous.status == "saved_unverified" { reject("verify the saved candidate before continuing this objective")? }
     if previous.revision == MAX_SESSION_REVISION { reject("objective revision exhausted")? }
@@ -212,6 +217,7 @@ priv fn record_observation(mut state: SessionState, offer: ProjectOffer, digest:
     state.status = offer.status.clone()
     state.activity = "completed"
     if offer.review is .Some(plan) {
+        if state.verifier.selection_sha256.is_empty() != plan.required_verifier_sha256.is_empty() { reject("the offer does not match the objective's verifier requirement")? }
         if state.read_only || offer.status != "ready_for_review" || !identity.is_sha256(offer.approval_sha256) || plan.digest() != offer.approval_sha256 || plan.project_sha256 != state.baseline_sha256 {
             reject("the offer does not match the admitted project")?
         }

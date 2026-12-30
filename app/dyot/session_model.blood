@@ -120,7 +120,7 @@ priv fn session_instruction(state: runtime.SessionState) -> str fails { runtime.
 }
 
 priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output_tokens: u64) -> runtime.SessionState
-    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, SessionInference, SessionProgress }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SessionInference, SessionProgress }
     fails { runtime.Rejected }
 {
     SessionProgress.update(attempt.state)?
@@ -131,7 +131,8 @@ priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output
         }
     }
     confirm_inputs(input)?
-    let offer = runtime.project_offer(input.paths.root, project, input.compiler_sha256, result)?
+    let proposed = runtime.project_offer(input.paths.root, project, input.compiler_sha256, result)?
+    let offer = attach_required_verifier(input.paths, move proposed)?
     let body = std.json.encode(offer)
     let digest = identity.sha256(body)
     sessionstore.record(attempt.store, attempt.state, .Offer { review: move offer, digest }, body)?

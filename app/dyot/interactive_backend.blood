@@ -58,6 +58,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Interac
         if view.review is .Some(offer) {
             if offer.review is .Some(plan) {
                 let diff = ""
+                if !plan.required_verifier_sha256.is_empty() { diff.push("Verifier proof SHA-256 ${plan.required_verifier_sha256}\n") }
                 for change in plan.changes { diff.push("File ${dyotcli.plain(change.path)}\nBefore ${backend_exact(change.before)}\nAfter ${backend_exact(change.after)}\n") }
                 snapshot.messages.push(.Review(interactive.Review { id: snapshot.review_id.clone(), title: "Proposed changes   ·   Compare the exact text before saving", diff }))
             }
@@ -189,7 +190,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
             }
         }
-        let command = runtime.SessionRequest { kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+        let command = runtime.SessionRequest { verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
         last_request.with() { mut value => { value = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() } } }
         let admission = if action == .Apply {
             let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }

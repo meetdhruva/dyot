@@ -6,6 +6,7 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "identity", caps: [] }
+        Dep { name: "mcptools", caps: [.Fs, .Process, .Clock, .Scheduler], allow_ffi: true }
         Dep { name: "inference", caps: [] }
         Dep { name: "cli", caps: [] }
         Dep { name: "interactive", caps: [.Env], allow_ffi: true }

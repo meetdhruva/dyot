@@ -1,7 +1,7 @@
 namespace dyot
 
 priv fn project_paths(options: dyotcli.Options) -> ProjectPaths {
-    ProjectPaths { root: options.root.clone(), scratch: options.scratch.clone(), compiler: options.compiler.clone() }
+    ProjectPaths { verifier: options.verifier.clone(), required_verifier: options.required_verifier.clone(), root: options.root.clone(), scratch: options.scratch.clone(), compiler: options.compiler.clone() }
 }
 
 layer QuietEvents: runtime.AgentEvents {
@@ -39,7 +39,8 @@ priv fn solve_project(paths: ProjectPaths, instruction: str, session: inferenceh
         }
     }
     confirm_inputs(input)?
-    runtime.project_offer(paths.root, project, input.compiler_sha256, result)?
+    let proposed = runtime.project_offer(paths.root, project, input.compiler_sha256, result)?
+    attach_required_verifier(paths, move proposed)?
 }
 
 priv fn solve_terminal(options: dyotcli.Options, session: inferencehttp.Session) -> u8
