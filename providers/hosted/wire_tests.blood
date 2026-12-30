@@ -32,7 +32,7 @@ test "chat request encodes exact nonstreaming options and quoted messages" {
     let text = encode_request(default_selection(.OpenCodeGo)?, "policy\"\n", "request\"\n", r#"{"type":"object"}"#)?
     let root = std.json.Cursor.new(std.bytes.of_str(text))
     assert root.field("model")?.as_str()? == default_selection(.OpenCodeGo)?.model
-    assert root.field("max_tokens")?.as_u64()? == 768
+    assert root.field("max_tokens")?.as_u64()? == DEFAULT_OUTPUT_TOKENS
     assert !root.field("stream")?.as_bool()?
     assert root.field("thinking")?.field("type")?.as_str()? == "enabled"
     assert root.field("reasoning_effort")?.as_str()? == "high"
@@ -57,7 +57,7 @@ test "messages request carries schema and one user message" {
     let text = encode_request(default_selection(.Anthropic)?, "policy", "request", r#"{"type":"object","additionalProperties":false}"#)?
     let root = std.json.Cursor.new(std.bytes.of_str(text))
     assert root.field("model")?.as_str()? == default_selection(.Anthropic)?.model
-    assert root.field("max_tokens")?.as_u64()? == 768
+    assert root.field("max_tokens")?.as_u64()? == DEFAULT_OUTPUT_TOKENS
     assert root.field("system")?.as_str()? == "policy"
     let messages = root.field("messages")?
     assert messages.next_elem()?.is_some()
@@ -195,8 +195,8 @@ fn selected(route: Route, model_id: str, thinking: inference.Thinking, limit: u6
 }
 
 test "default request bytes use the preferred model and its provider settings" {
-    assert encode_request(default_selection(.OpenCodeGo)?, "policy", "request", "{}")? == r#"{"model":"deepseek-v4.1-flash","max_tokens":768,"messages":[{"role":"system","content":"policy"},{"role":"user","content":"request"}],"stream":false,"thinking":{"type":"enabled"},"reasoning_effort":"high","response_format":{"type":"json_object"}}"#
-    assert encode_request(default_selection(.Anthropic)?, "policy", "request", "{}")? == r#"{"model":"claude-sonnet-5-6","max_tokens":768,"system":"policy","messages":[{"role":"user","content":"request"}],"output_config":{"format":{"type":"json_schema","schema":{}}}}"#
+    assert encode_request(default_selection(.OpenCodeGo)?, "policy", "request", "{}")? == r#"{"model":"deepseek-v4.1-flash","max_tokens":4096,"messages":[{"role":"system","content":"policy"},{"role":"user","content":"request"}],"stream":false,"thinking":{"type":"enabled"},"reasoning_effort":"high","response_format":{"type":"json_object"}}"#
+    assert encode_request(default_selection(.Anthropic)?, "policy", "request", "{}")? == r#"{"model":"claude-sonnet-5-6","max_tokens":4096,"system":"policy","messages":[{"role":"user","content":"request"}],"output_config":{"format":{"type":"json_schema","schema":{}}}}"#
 }
 
 test "each protocol encodes two explicit model identities and output limits" {

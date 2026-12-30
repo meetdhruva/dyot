@@ -19,7 +19,7 @@ pub struct Task {
 }
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum ModelFailure { UnknownUsage, OutputLimit }
+pub enum ModelFailure { NotDispatched, UnknownUsage, Withheld, OutputLimit, OutputExhausted }
 
 pub struct ModelInterruption { kind: ModelFailure, diagnostic: str }
 

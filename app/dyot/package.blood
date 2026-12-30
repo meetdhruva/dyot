@@ -3,7 +3,7 @@ Package {
 
     name: "dyot"
     entry: "dyot.main"
-    version: "0.1.0-dev"
+    version: "0.1.0"
     caps: [.Env, .Stdio, .Fs, .Process, .Scheduler, .Net, .Clock, .Random]
     ffi: Ffi {}
     deps: [

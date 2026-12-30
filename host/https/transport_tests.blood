@@ -56,8 +56,8 @@ test "unsafe authorization and config injection are rejected before spawn" {
     for body in ["", "[]", "{}\n{}", "{broken", "{\"x\":\"bad\u{0}\"}"] {
         assert (try encode_config(.Anthropic, FAKE_KEY, FAKE_SESSION, body)) is .Err(Error.InvalidInput)
     }
-    assert (try encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, "{\"prompt\":\"$FAKE_KEY\"}")) is .Err(Error.CredentialReflection)
-    assert (try encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, "{\"prompt\":\"fake\\u002ddyot-token-for-offline-tests\"}")) is .Err(Error.CredentialReflection)
+    assert (try encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, "{\"prompt\":\"$FAKE_KEY\"}")) is .Err(Error.RequestRejected)
+    assert (try encode_config(.OpenCodeGo, FAKE_KEY, FAKE_SESSION, "{\"prompt\":\"fake\\u002ddyot-token-for-offline-tests\"}")) is .Err(Error.RequestRejected)
 }
 
 test "status framing rejects redirects errors malformed bodies and reflected credentials" {
@@ -84,7 +84,7 @@ test "fake child exchanges private input without inheriting stderr" {
         let child = fake_child("cat >/dev/null; printf 'ignored fake diagnostics' >&2; printf '{\"ok\":true}\\n200'")?
         assert exchange(move child, "offline input", FAKE_KEY)? == "{\"ok\":true}"
         let failed = fake_child("cat >/dev/null; exit 7")?
-        assert (try exchange(move failed, "offline input", FAKE_KEY)) is .Err(Error.IoFailed)
+        assert (try exchange(move failed, "offline input", FAKE_KEY)) is .Err(Error.ChildExit(7))
     }
 }
 
@@ -150,4 +150,62 @@ test "OpenAI pins Responses and authenticated catalog without foreign headers or
         assert !headers.contains(forbidden) && !config.contains(forbidden)
     }
     assert (try request_headers(.OpenAI, "")).is_err()
+}
+
+
+test "both exchanges retain actual HTTPS child exit facts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IgnoreStreamEvents } {
+        for code in [7u64, 28, 63] {
+            let expected = Error.ChildExit(code)
+            let child = fake_child("cat >/dev/null; exit $code")?
+            assert (try exchange(move child, "offline", FAKE_KEY)) is .Err(actual) && actual == expected
+            let child = fake_child("cat >/dev/null; exit $code")?
+            assert (try run_test_stream(move child, "offline", FAKE_KEY)) is .Err(StreamTestError.Transport(actual)) && actual == expected
+        }
+    }
+}
+
+test "request preparation reports typed failures before either completion path can dispatch" {
+    let selection = stream_selection()?
+    for stream in [false, true] {
+        assert (try prepare_request(selection, "policy", "task", "[]", stream)) is .Err(Error.InvalidInput)
+        let request = "x".repeat(inference.MAX_REQUEST_BYTES + 1)
+        assert (try prepare_request(selection, "policy", request, "{}", stream)) is .Err(Error.RequestLimit)
+    }
+    provide { std.sys.Clock.Test } {
+        check_budget(0)?
+        std.sys.Clock.Test.advance(std.time.nanos(TIMEOUT_NS - 1))
+        check_budget(0)?
+        std.sys.Clock.Test.advance(std.time.nanos(1))
+        assert (try check_budget(0)) is .Err(Error.Timeout)
+    }
+}
+
+test "cancellation observed before spawn proves no dispatch for both completion paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IgnoreStreamEvents } {
+        let selection = stream_selection()?
+        for stream in [false, true] {
+            let ready = std.sync.Channel.new<bool>(1)
+            defer std.sync.Channel.release(move ready)
+            let cancelled = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+            defer std.sync.Shared.release(move cancelled)
+            scope(max_concurrency = 1) {
+                let task = fork {
+                    assert ready.send(true).is_ok()
+                    while !std.tasks.scope_cancelled() {}
+                    let session = Session { selection: selection.clone(), key: FAKE_KEY, session_id: FAKE_SESSION }
+                    try {
+                        if stream { let _ = session.stream("policy", "task", "{}")? }
+                        else { let _ = session.complete("policy", "task", "{}")? }
+                    } catch {
+                        Error.CancelledBeforeDispatch => cancelled.with(|value| value.store(true, .Relaxed)),
+                        _ => assert false
+                    }
+                }
+                assert ready.recv_timeout(1000000000).is_ok()
+                std.tasks.Task.cancel(move task)
+            }
+            assert cancelled.with(|value| value.load(.Relaxed))
+        }
+    }
 }

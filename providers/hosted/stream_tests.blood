@@ -60,7 +60,8 @@ test "all supported routes select streaming without altering task or schema byte
         let root = std.json.Cursor.new(std.bytes.of_str(body))
         assert root.field("stream")?.as_bool()?
         assert root.field("model")?.as_str()? == selection.model_id()
-        if selection.protocol() != .Responses { assert root.field("max_tokens")?.as_u64()? == 768 }
+        let output_field = if selection.protocol() == .Responses { "max_output_tokens" } else { "max_tokens" }
+        assert root.field(output_field)?.as_u64()? == selection.output_limit()
         if selection.protocol() == .ChatCompletions {
             assert root.field("stream_options")?.field("include_usage")?.as_bool()?
         }
@@ -166,7 +167,7 @@ test "streams reject changed identities duplicate data refusals tools and missin
 }
 
 test "final output limit retains known usage while rejecting the response" {
-    let selection = default_selection(.OpenCodeGo)?
+    let selection = resolve(Preferences { provider: "opencode-go", max_output_tokens: "768" })?
     let wire = chat_stream().replace("\"completion_tokens\":2", "\"completion_tokens\":900").replace("\"total_tokens\":9", "\"total_tokens\":907")
     let decoder = decode_fragmented(selection, wire, 7)?
     let .Some(usage) = decoder.progress().usage else { assert false; return }

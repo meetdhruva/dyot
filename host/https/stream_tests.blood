@@ -41,6 +41,7 @@ priv fn run_test_stream(move child: std.sys.IoChild, config: str, key: str) -> h
     } }
     let result = exchange_stream(move child, selection, config, key) catch {
         hosted.Error.InvalidRequest => fail StreamTestError.Protocol(.InvalidRequest),
+        hosted.Error.OutputExhausted { limit, usage } => fail StreamTestError.Protocol(.OutputExhausted { limit, usage }),
         hosted.Error.MalformedReply => fail StreamTestError.Protocol(.MalformedReply),
         hosted.Error.Limit => fail StreamTestError.Protocol(.Limit),
         hosted.Error.Upstream => fail StreamTestError.Protocol(.Upstream),
@@ -56,7 +57,7 @@ priv fn run_test_stream(move child: std.sys.IoChild, config: str, key: str) -> h
 }
 
 priv fn stream_selection() -> hosted.Selection fails { hosted.InvalidSelection } {
-    hosted.resolve(hosted.Preferences { provider: "opencode-go" })?
+    hosted.resolve(hosted.Preferences { provider: "opencode-go", max_output_tokens: "768" })?
 }
 
 priv fn transport_stream(content: str = "proposal", output_tokens: u64 = 2) -> str {

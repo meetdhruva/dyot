@@ -170,10 +170,11 @@ pub fn StreamDecoder.final_usage(stream: StreamDecoder) -> inference.TokenUsage 
 
 pub fn StreamDecoder.finish(stream: StreamDecoder) -> Reply fails { Error } {
     let usage = stream.final_usage()?
-    if stream.text.is_empty() { fail Error.MalformedReply }
+    if stream.text.is_empty() && !output_exhausted(stream) { fail Error.MalformedReply }
     if usage.output_tokens > stream.selection.output_limit() {
         fail Error.OutputLimitExceeded { limit: stream.selection.output_limit(), prompt_tokens: usage.input_tokens, output_tokens: usage.output_tokens }
     }
+    if !stream.invalid_content && output_exhausted(stream) { fail Error.OutputExhausted { limit: stream.selection.output_limit(), usage: .Some(usage) } }
     if stream.invalid_content || stream.stop_reason != "stop" { fail Error.MalformedReply }
     if stream.selection.protocol == .Responses {
         if !stream.response_text_done { fail Error.MalformedReply }

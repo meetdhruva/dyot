@@ -38,7 +38,7 @@ layer RecordedActivity(attempt: RecordedAttempt): runtime.AgentEvents
 
 pub struct SessionReply {
     usage: inference.TokenUsage
-    completion: Result<runtime.Completion, runtime.Rejected>
+    completion: Result<runtime.Completion, runtime.ModelInterruption>
 }
 
 pub shareable service SessionInference {
@@ -55,24 +55,24 @@ layer UseHostedSession(session: inferencehttp.Session, observe: bool): SessionIn
     fn attribution() -> Option<runtime.Attribution> { .Some(model_attribution(session.selection())) }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
         let result = session.stream(runtime.observation_system_prompt(observe), request, runtime.observation_action_schema(observe)) catch {
-            hosted.Error.InvalidRequest | inferencehttp.Error.InvalidInput | inferencehttp.Error.SpawnFailed => {
-                return undelivered("Cannot start the selected request. Check the input, credential descriptor and HTTPS client.")
-            },
+            hosted.Error.OutputExhausted { limit, usage } => return exhausted_session_reply(limit, usage)?,
+            hosted.Error.InvalidRequest => fail runtime.Rejected { message: "The provider request or reply could not be validated." },
             hosted.Error.MalformedReply => fail runtime.Rejected { message: "The provider stream is incomplete or inconsistent." },
             hosted.Error.Limit => fail runtime.Rejected { message: "The provider stream exceeded a size or event limit." },
             hosted.Error.Upstream => fail runtime.Rejected { message: "The provider ended the stream with an error." },
             hosted.Error.UsageOverflow => fail runtime.Rejected { message: "The reported token counts exceed the supported range." },
             hosted.Error.OutputLimitExceeded { prompt_tokens, output_tokens, .. } => {
-                return refused_reply(inference.TokenUsage { input_tokens: prompt_tokens, output_tokens }, "The provider exceeded the output allowance.")
+                return refused_reply(inference.TokenUsage { input_tokens: prompt_tokens, output_tokens }, "The provider exceeded the output allowance.", .OutputLimit)
             },
-            reason => fail runtime.Rejected { message: transport_error(reason) }
+            reason => return rejected_session_transport(reason)?
         }
         match result.answer {
             .Received(reply) => SessionReply { usage: result.usage, completion: .Ok(model_completion(session.selection(), reply)) },
             .Withheld => refused_reply(result.usage, "The reply included private account material."),
             .Refused(reason) => {
+                if reason is .OutputExhausted { limit, .. } { return exhausted_session_reply(limit, .Some(result.usage))? }
                 if reason is .OutputLimitExceeded { limit, .. } {
-                    return refused_reply(result.usage, "The provider exceeded the $limit token output allowance.")
+                    return refused_reply(result.usage, "The provider exceeded the $limit token output allowance.", .OutputLimit)
                 }
                 refused_reply(result.usage, "The provider did not return one usable answer. Reported usage was retained.")
             }
@@ -80,12 +80,12 @@ layer UseHostedSession(session: inferencehttp.Session, observe: bool): SessionIn
     }
 }
 
-priv fn refused_reply(usage: inference.TokenUsage, message: str) -> SessionReply {
-    SessionReply { usage, completion: .Err(runtime.Rejected { message: message.clone() }) }
+priv fn refused_reply(usage: inference.TokenUsage, message: str, kind: runtime.ModelFailure = .Withheld) -> SessionReply {
+    SessionReply { usage, completion: .Err(runtime.ModelInterruption { kind, diagnostic: message.clone() }) }
 }
 
 priv fn undelivered(message: str) -> SessionReply {
-    refused_reply(inference.TokenUsage { input_tokens: 0, output_tokens: 0 }, message)
+    refused_reply(inference.TokenUsage { input_tokens: 0, output_tokens: 0 }, message, .NotDispatched)
 }
 
 layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.Model
@@ -113,7 +113,12 @@ layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.M
                 }
                 move reply
             },
-            .Err(reason) => fail reason
+            .Err(issue) => runtime.Completion {
+                model: if manifest.route is .Some(route) { route.requested_model.clone() } else { "" }
+                route: manifest.route.clone()
+                content: "", interruption: .Some(move issue)
+                prompt_tokens: result.usage.input_tokens, output_tokens: result.usage.output_tokens
+            }
         }
     }
 }
@@ -141,6 +146,7 @@ priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output
             investigate_input(instruction, input)?
         }
     }
+    if result.model_failure.is_some() { fail runtime.Rejected { message: result.summary.clone() } }
     confirm_inputs(input)?
     let proposed = runtime.project_offer(input.paths.root, project, input.compiler_sha256, result)?
     let offer = attach_required_verifier(input.paths, move proposed)?

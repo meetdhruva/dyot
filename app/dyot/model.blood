@@ -24,16 +24,16 @@ priv fn bundled_catalog(options: dyotcli.Options) -> str fails { hosted.InvalidS
 
 priv fn list_models(options: dyotcli.Options) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.os.Libc }
-    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, runtime.Rejected }
 {
     if !options.live_catalog { return bundled_catalog(options)? }
     let route = hosted.catalog_route(options.provider, options.key_fd >= inference.MIN_KEY_FD)?
     let body = if route.catalog_requires_key() {
         let connection = hosted.Connection { route, name: options.connection.clone() }
         let account = inferencehttp.read_account(connection, options.key_fd, options.bindings)?
-        account.catalog()?
+        account.catalog() catch { reason => fail runtime.Rejected { message: catalog_error(reason) } }
     } else {
-        inferencehttp.public_catalog(route)?
+        inferencehttp.public_catalog(route) catch { reason => fail runtime.Rejected { message: catalog_error(reason) } }
     }
     let listing = hosted.describe_live(route, body)?
     if options.connection.is_empty() { return listing }
@@ -42,12 +42,12 @@ priv fn list_models(options: dyotcli.Options) -> str
 
 priv fn start_session(plan: hosted.Plan, options: dyotcli.Options) -> inferencehttp.Session
     needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
-    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+    fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, runtime.Rejected }
 {
     let account = inferencehttp.read_account(plan.connection(), options.key_fd, options.bindings)?
     let selection = match plan {
         .Ready(known) => known.clone()
-        .Discover(query) => query.select(account.catalog()?)?
+        .Discover(query) => query.select(account.catalog() catch { reason => fail runtime.Rejected { message: catalog_error(reason) } })?
     }
     account.open_session(selection)?
 }
@@ -57,6 +57,11 @@ priv fn catalog_error(reason: inferencehttp.Error) -> str {
         .IoFailed => "Check your connection.",
         .Cancelled => "Lookup cancelled.",
         .Timeout => "Lookup timed out.",
+        .CancelledBeforeDispatch => "Lookup cancelled before dispatch.",
+        .RequestRejected => "Lookup blocked private account material before dispatch.",
+        .RequestLimit => "Lookup exceeded its request size limit before dispatch.",
+        .CredentialReflection | .WithheldUsage { .. } => "Lookup response included private account material.",
+        .ChildExit(code) => "Lookup ${https_exit_reason(code)}",
         _ => transport_error(reason)
     }
     "Model catalog lookup failed. $message No task was sent."
@@ -72,10 +77,15 @@ priv fn transport_error(reason: inferencehttp.Error) -> str {
         .ResponseLimit => "Provider response exceeded ${inference.MAX_RESPONSE_BYTES / 1048576} MiB.",
         .HttpStatus(401) => "Provider rejected authentication (HTTP 401). Check the credential for the selected account.",
         .HttpStatus(403) => "Provider denied access (HTTP 403). Check model and workspace permissions for the selected account.",
-        .HttpStatus(429) => "Provider limit reached. Check quota before retrying.",
+        .HttpStatus(429) => "Provider limit reached (HTTP 429). Check quota before retrying.",
         .HttpStatus(status) => "Provider returned HTTP $status. No retry was made.",
         .MalformedResponse => "Expected a complete JSON response from the provider.",
-        .CredentialReflection => "Blocked a credential in the request or response."
+        .CredentialReflection => "Blocked private account material in the response. Delivery and usage may be unknown.",
+        .RequestLimit => "Provider request exceeded its size limit before dispatch.",
+        .RequestRejected => "Blocked private account material before dispatch.",
+        .CancelledBeforeDispatch => "Provider request cancelled before dispatch.",
+        .ChildExit(code) => "${https_exit_reason(code)} Delivery and usage may be unknown.",
+        .WithheldUsage { input_tokens, output_tokens } => "Withheld private account material. Model reported $input_tokens input and $output_tokens output tokens."
     }
 }
 
@@ -106,6 +116,7 @@ priv fn model_completion(selection: hosted.Selection, reply: hosted.Reply) -> ru
 
 priv fn hosted_request_error(reason: hosted.Error) -> str {
     match reason {
+        .OutputExhausted { limit, usage } => exhaustion_diagnostic(limit, usage),
         .InvalidRequest => "Cannot prepare the provider request.",
         .MalformedReply => "Incomplete provider reply. Check the requested model, stop reason and usage.",
         .Limit => "Provider input or response exceeded its size limit.",
@@ -124,6 +135,8 @@ priv fn failed_model_completion(selection: hosted.Selection, kind: runtime.Model
 
 priv fn rejected_hosted_completion(selection: hosted.Selection, reason: hosted.Error, report_failure: bool) -> runtime.Completion fails { runtime.Rejected } {
     if !report_failure { fail runtime.Rejected { message: hosted_request_error(reason) } }
+    if reason is .OutputExhausted { usage: .Some(counts), .. } { return failed_model_completion(selection, .OutputExhausted, hosted_request_error(reason), counts.input_tokens, counts.output_tokens) }
+    if reason is .InvalidRequest { return failed_model_completion(selection, .NotDispatched, hosted_request_error(reason)) }
     if reason is .OutputLimitExceeded { prompt_tokens, output_tokens, .. } {
         return failed_model_completion(selection, .OutputLimit, hosted_request_error(reason), prompt_tokens, output_tokens)
     }
@@ -137,16 +150,14 @@ layer HostedModel(session: inferencehttp.Session, mode: TaskMode): runtime.Model
             .Investigation { observe, report_failure } => (runtime.observation_system_prompt(observe), runtime.observation_action_schema(observe), report_failure)
         }
         let reply = session.complete(prompt, request, schema) catch {
+            hosted.Error.OutputExhausted { limit, usage } => return rejected_hosted_completion(session.selection(), .OutputExhausted { limit, usage }, report_failure)?,
             hosted.Error.InvalidRequest => return rejected_hosted_completion(session.selection(), .InvalidRequest, report_failure)?,
             hosted.Error.MalformedReply => return rejected_hosted_completion(session.selection(), .MalformedReply, report_failure)?,
             hosted.Error.Limit => return rejected_hosted_completion(session.selection(), .Limit, report_failure)?,
             hosted.Error.Upstream => return rejected_hosted_completion(session.selection(), .Upstream, report_failure)?,
             hosted.Error.UsageOverflow => return rejected_hosted_completion(session.selection(), .UsageOverflow, report_failure)?,
             hosted.Error.OutputLimitExceeded { limit, prompt_tokens, output_tokens } => return rejected_hosted_completion(session.selection(), .OutputLimitExceeded { limit, prompt_tokens, output_tokens }, report_failure)?,
-            reason => {
-                if report_failure { return failed_model_completion(session.selection(), .UnknownUsage, transport_error(reason)) }
-                fail runtime.Rejected { message: transport_error(reason) }
-            }
+            reason => return rejected_transport_completion(session.selection(), reason, report_failure)?
         }
         model_completion(session.selection(), reply)
     }

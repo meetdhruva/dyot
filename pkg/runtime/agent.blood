@@ -93,6 +93,20 @@ priv fn agent_observe(query: ReadOperation, project: identity.ProjectInputs, mut
     observation
 }
 
+priv fn confirmed_repair_blocker(context: AgentContext, changes: Vec<domain.Change>) -> str {
+    let summary = "Confirmed repair remains unresolved."
+    if context.last_error_current { summary.push(" ${context.last_error}") }
+    if context.latest_check is .Some(check) && !check.current && check.verdict == "ready_for_review" {
+        summary.push(" Previous passing host check is no longer current for ${std.json.encode(check.tests)}. Fresh host proof is required before review.")
+    } else if !context.last_error_current {
+        summary.push(if changes.is_empty() { " No repair is staged." } else { " No current host check proves the staged repair." })
+    }
+    if summary.len() > MAX_SUMMARY_BYTES {
+        return "Confirmed repair remains unresolved. Host feedback exceeds the summary limit. A fresh passing check is required before review."
+    }
+    move summary
+}
+
 pub fn investigate(instruction: str, project: identity.ProjectInputs, report: Option<DiagnosisReport> = .None) -> AgentResult needs { Source, Model, Checks, AgentEvents } fails { Rejected } {
     provide { NoCandidateObservations } { investigate_with_observation(instruction, project, false, report)? }
 }
@@ -147,8 +161,9 @@ priv fn investigate_context(instruction: str, project: identity.ProjectInputs, r
         if completion.interruption is .Some(issue) {
             result.status = "blocked"
             let accounting = match issue.kind {
+                .NotDispatched => "This request was not sent. Token counters cover earlier replies only.",
                 .UnknownUsage => "Token counters cover known replies only. Final usage is unknown.",
-                .OutputLimit => "Token counters include its reported usage."
+                .Withheld | .OutputLimit | .OutputExhausted => "Token counters include its reported usage."
             }
             result.summary = "${issue.diagnostic} $accounting"
             result.model_failure = .Some(issue.kind)
@@ -220,7 +235,9 @@ priv fn investigate_context(instruction: str, project: identity.ProjectInputs, r
         AgentEvents.before(agent_operation_name(operation))?
         if operation is .Finish {
             if result.status != "ready_for_review" { result.status = if result.changes.is_empty() { "explanation" } else { "blocked" } }
-            result.summary = action.summary.clone()
+            result.summary = if report.is_some() && result.status != "ready_for_review" {
+                confirmed_repair_blocker(context, result.changes)
+            } else { action.summary.clone() }
             result.context = context.accounting
             return move result
         }

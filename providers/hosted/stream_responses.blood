@@ -59,7 +59,7 @@ priv fn stream_responses(mut stream: StreamDecoder, event: str, root: std.json.C
         stream.response_body = raw_json(response)?
         stream.terminal = true
         stream.stopped = true
-        stream.stop_reason = if kind == "response.completed" { "stop" } else { "incomplete" }
+        stream.stop_reason = if kind == "response.completed" { "stop" } else if kind == "response.incomplete" && response_exhausted(response)? { "output_exhausted" } else { "incomplete" }
         return
     }
     if kind == "response.in_progress" {
