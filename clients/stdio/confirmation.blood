@@ -8,7 +8,7 @@ priv fn interrupted_confirmation(mut adapter: acp.Adapter, session_id: str, usag
     needs { Delivery } fails { std.sys.IoError }
 {
     Delivery.write(acp.encode_text_update(session_id, with_usage("The reviewed files were saved. Saved-file verification was interrupted. Do not retry the save automatically. Inspect the saved files and retained recovery review before continuing.", usage)))?
-    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+    end_prompt(mut adapter, session_id, .Cancelled)?
 }
 
 priv fn failed_confirmation(mut adapter: acp.Adapter, session_id: str, usage: Option<Usage>, message: str)
@@ -16,7 +16,7 @@ priv fn failed_confirmation(mut adapter: acp.Adapter, session_id: str, usage: Op
 {
     let summary = with_usage("The reviewed files were saved, but saved-file verification failed. Inspect the saved files and retained recovery review before continuing. Do not retry the save automatically. $message", usage)
     Delivery.write(acp.encode_text_update(session_id, summary))?
-    if adapter.fail_prompt(session_id, summary) is .Some(json) { Delivery.write(json)? }
+    fail_prompt(mut adapter, session_id, summary)?
 }
 
 priv fn confirm_saved(mut adapter: acp.Adapter, session_id: str, saved: SavedChange, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> bool

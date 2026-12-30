@@ -47,6 +47,7 @@ priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: st
             return .Cancel { eof: true }
         },
         .Record(.TooLarge) => {
+            finish_tool(mut adapter, .Failed)?
             Delivery.write(acp.encode_error(.None, -32600, "Message exceeds ${acp.MAX_FRAME_BYTES / 1048576} MiB. Connection closed."))?
             return .Closed
         },
@@ -67,12 +68,12 @@ priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: st
 
 priv fn finish_cancelled(mut adapter: acp.Adapter, session_id: str, answer: Answer) needs { Delivery } fails { std.sys.IoError } {
     if !answer.text.is_empty() { Delivery.write(acp.encode_text_update(session_id, answer.text))? }
-    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+    end_prompt(mut adapter, session_id, .Cancelled)?
 }
 
 priv fn finish_prompt(mut adapter: acp.Adapter, session_id: str, answer: str) needs { Delivery } fails { std.sys.IoError } {
     Delivery.write(acp.encode_text_update(session_id, answer))?
-    if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { Delivery.write(json)? }
+    end_prompt(mut adapter, session_id, .EndTurn)?
 }
 
 @derive(Copy)
@@ -95,7 +96,7 @@ priv fn compare_editor_with_cancellation(mut adapter: acp.Adapter, session_id: s
     needs { std.sys.Stdio, Delivery, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     let .Some(request) = adapter.request_read(selected.path) else {
-        if adapter.fail_prompt(session_id, with_usage("Could not request the file.", usage)) is .Some(json) { Delivery.write(json)? }
+        fail_prompt(mut adapter, session_id, with_usage("Could not request the file.", usage))?
         return .Stopped
     }
     Delivery.write(request)?
@@ -112,7 +113,7 @@ priv fn compare_editor_with_cancellation(mut adapter: acp.Adapter, session_id: s
             .Closed => { return .Closed },
             .Cancel { eof } => {
                 if report_saved_changes { Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))? }
-                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                end_prompt(mut adapter, session_id, .Cancelled)?
                 if eof { return .Closed }
                 return .Stopped
             },
@@ -138,7 +139,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
     if adapter.reads_enabled {
         let file = Prompt.select(blocks) catch {
             PromptError { message } => {
-                if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                fail_prompt(mut adapter, session_id, message)?
                 return false
             }
         }
@@ -163,7 +164,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                 let answer = match std.tasks.Task.join(move task) {
                     .Ok(result) => result,
                     .Err(PromptError { message }) => {
-                        if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                        fail_prompt(mut adapter, session_id, message)?
                         return false
                     }
                 }
@@ -197,7 +198,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                     let abandoned = move pending
                     pending = .None
                     cancel_pending(move abandoned)
-                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                    end_prompt(mut adapter, session_id, .Cancelled)?
                     return eof
                 }
             }
@@ -246,29 +247,29 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { 
                         let active: Option<HistoryContext> = .None
                         if adapter.history_enabled {
                             let .Some(current) = context else {
-                                if adapter.fail_prompt(session_id, "Session context is unavailable.") is .Some(json) { Delivery.write(json)? }
+                                fail_prompt(mut adapter, session_id, "Session context is unavailable.")?
                                 continue
                             }
                             History.authorize(current) catch {
                                 PromptError { message } => {
-                                    if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                    fail_prompt(mut adapter, session_id, message)?
                                     continue
                                 }
                             }
                             let choice = adapter.model_choice()
                             let offered = History.observation_content(current, blocks, choice) catch {
                                 PromptError { message } => {
-                                    if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                    fail_prompt(mut adapter, session_id, message)?
                                     continue
                                 }
                             }
                             let observation_allowed = false
                             if offered is .Some(offer) {
                                 let .Some(permission) = adapter.request_observation_permission(offer.content) else {
-                                    if adapter.fail_prompt(session_id, "Cannot request candidate observation permission.") is .Some(json) { Delivery.write(json)? }
+                                    fail_prompt(mut adapter, session_id, "Cannot request candidate observation permission.")?
                                     continue
                                 }
-                                Delivery.write(permission)?
+                                send_permission(permission)?
                                 match await_permission(mut adapter, session_id, .None, mut reader, mut poller)? {
                                     .Matched => observation_allowed = true,
                                     .Stopped => continue,
@@ -279,7 +280,7 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { 
                                     match poll_active(mut adapter, mut reader, mut poller, 0)? {
                                         .Waiting => { if reader.at == reader.chunk.len() { break } },
                                         .Cancel { eof } => {
-                                            if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                                            end_prompt(mut adapter, session_id, .Cancelled)?
                                             if eof { return }
                                             cancelled = true
                                             break
@@ -291,25 +292,26 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { 
                                 if cancelled { continue }
                                 let refreshed = History.observation_content(current, blocks, choice) catch {
                                     PromptError { message } => {
-                                        if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                        fail_prompt(mut adapter, session_id, message)?
                                         continue
                                     }
                                 }
                                 if refreshed != offered || adapter.model_choice() != choice {
-                                    if adapter.fail_prompt(session_id, "The observation target, objective or chosen model changed while permission was pending. Submit the prompt again.") is .Some(json) { Delivery.write(json)? }
+                                    fail_prompt(mut adapter, session_id, "The observation target, objective or chosen model changed while permission was pending. Submit the prompt again.")?
                                     continue
                                 }
                             }
                             let admitted = History.admit(current, blocks, choice, if observation_allowed { offered.clone() } else { .None }) catch {
                                 PromptError { message } => {
-                                    if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                    fail_prompt(mut adapter, session_id, message)?
                                     continue
                                 }
                             }
                             if admitted.session_id != session_id || admitted.cwd != root || admitted.objective_id.is_empty() || admitted.attempt_id.is_empty() || admitted.revision == 0 {
-                                if adapter.fail_prompt(session_id, "The admitted prompt belongs to another session.") is .Some(json) { Delivery.write(json)? }
+                                fail_prompt(mut adapter, session_id, "The admitted prompt belongs to another session.")?
                                 continue
                             }
+                            if observation_allowed { finish_tool(mut adapter, .Completed)? }
                             active = .Some(admitted.clone())
                             context = .Some(admitted)
                         }
@@ -377,7 +379,7 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { 
                         }
                     },
                     .Cancel { session_id } => {
-                        if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                        end_prompt(mut adapter, session_id, .Cancelled)?
                     },
                     .EditorRead(_) | .Permission(_) | .Ignore => ()
                 }

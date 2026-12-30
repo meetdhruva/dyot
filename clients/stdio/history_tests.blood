@@ -34,7 +34,13 @@ layer FixtureHistory(mode: str): History needs { std.sys.Stdio, std.sys.Stdio.Ca
     }
     fn record(context: HistoryContext, update: HistoryItem) fails { PromptError } {
         if mode == "record_failure" { fail PromptError { message: "The history store could not confirm the append" } }
-        assert context == fixture_context() && valid_replay(update)
+        let tools = ReplayTools {}
+        let previous = std.sys.Stdio.Capture.stderr_text() catch { _ => fail PromptError { message: "Cannot read captured history" } }
+        let prefix = "recorded "
+        for line in previous.lines() {
+            if line.starts_with(prefix) { assert valid_replay(HistoryItem { session_update: line[prefix.len()..].clone() }, mut tools) }
+        }
+        assert context == fixture_context() && valid_replay(update, mut tools)
         std.sys.Stdio.eprintln("recorded ${update.session_update}")
     }
 }
@@ -154,6 +160,8 @@ test "history binds approval and verification to the admitted context without re
             let output = std.sys.Stdio.Capture.stdout_text()?
             assert output.contains("Verified saved fixture") && output.contains("\"sessionUpdate\":\"tool_call\"")
             let stored = std.sys.Stdio.Capture.stderr_text()?
+            assert_edit_outcome(output, "completed")
+            assert stored.contains("recorded {\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"dyot-3\",\"status\":\"completed\"}")
             assert stored.split("saved effect").len() == 2 && !stored.contains("recorded {\"options\"")
             assert stored.contains("recorded {\"sessionUpdate\":\"tool_call\"") && !stored.contains("opaque-private-payload")
         }
@@ -173,6 +181,7 @@ test "history cancellation after approval preserves the decision without another
             assert !approve_project_answer("/tmp/project", mut adapter, "saved", review_answer(), mut reader, mut poller)?
             let stored = std.sys.Stdio.Capture.stderr_text()?
             assert !stored.contains("saved effect") && stored.contains("Cancelled")
+            assert stored.contains("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"dyot-3\",\"status\":\"failed\"")
             assert std.sys.Stdio.Capture.stdout_text()?.contains("cancelled")
         }
     }
@@ -236,7 +245,8 @@ test "each observation prompt needs a fresh permission before history admission"
         let allow = "{\"jsonrpc\":\"2.0\",\"id\":\"dyot-permission-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}\n"
         run_history_input("${load_record("session/load")}$prompt$allow")?
         let output = std.sys.Stdio.Capture.stdout_text()?
-        assert output.contains("Observe a private candidate") && output.contains("\"kind\":\"read\"")
+        assert output.contains("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"dyot-1\",\"status\":\"completed\"")
+        assert output.contains("Authorize this prompt to observe a private candidate") && output.contains("\"kind\":\"read\"")
         assert std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
     }
 }
@@ -248,7 +258,28 @@ test "denied cancelled and invalid observation grants never admit a prompt" {
             let reply = "{\"jsonrpc\":\"2.0\",\"id\":\"dyot-permission-1\",\"result\":$outcome}\n"
             run_history_input("${load_record("session/load")}$prompt$reply")?
             assert !std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
-            assert !std.sys.Stdio.Capture.stdout_text()?.contains("new response")
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"dyot-1\",\"status\":\"failed\"")
+            assert !output.contains("new response")
         }
+    }
+}
+
+test "history rejects missing duplicate and unrelated tool outcomes before replay" {
+    let pending = HistoryItem { session_update: r#"{"sessionUpdate":"tool_call","toolCallId":"first","status":"pending"}"# }
+    let failed = HistoryItem { session_update: r#"{"sessionUpdate":"tool_call_update","toolCallId":"first","status":"failed"}"# }
+    let saved = HistoryItem { session_update: r#"{"sessionUpdate":"tool_call_update","toolCallId":"first","status":"completed"}"# }
+    let unrelated = HistoryItem { session_update: r#"{"sessionUpdate":"tool_call_update","toolCallId":"second","status":"completed"}"# }
+    let bad_grant = HistoryItem { session_update: r#"{"sessionUpdate":"tool_call","toolCallId":"first","status":"pending","options":[]}"# }
+    let record = HistoryRecord { context: fixture_context(), complete: true, updates: [pending.clone(), failed.clone()] }
+    preflight(record, "saved", "/tmp/project")?
+    let rejected: Vec<Vec<HistoryItem>> = [
+        [pending.clone()], [saved.clone()], [pending.clone(), unrelated],
+        [pending.clone(), failed.clone(), saved.clone()], [pending.clone(), failed.clone(), pending.clone(), saved.clone()],
+        [bad_grant, failed.clone()]
+    ]
+    for items in rejected {
+        record.updates = items.clone()
+        assert (try preflight(record, "saved", "/tmp/project")).is_err()
     }
 }

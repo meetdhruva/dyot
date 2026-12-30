@@ -1,19 +1,38 @@
 namespace acp
 
-pub fn Adapter.request_permission(mut adapter: Adapter, content_json: str) -> Option<str> {
+pub struct PermissionRequest { update: str, request: str }
+
+@derive(Copy)
+pub enum ToolOutcome { Completed, Failed }
+
+pub fn Adapter.request_permission(mut adapter: Adapter, content_json: str) -> Option<PermissionRequest> {
     adapter.request_named_permission(content_json, "Apply the reviewed saved-file changes", "edit")
 }
 
-pub fn Adapter.request_observation_permission(mut adapter: Adapter, content_json: str) -> Option<str> {
-    adapter.request_named_permission(content_json, "Observe a private candidate and disclose bounded facts", "read")
+pub fn Adapter.request_observation_permission(mut adapter: Adapter, content_json: str) -> Option<PermissionRequest> {
+    adapter.request_named_permission(content_json, "Authorize this prompt to observe a private candidate and disclose bounded facts", "read")
 }
 
-priv fn Adapter.request_named_permission(mut adapter: Adapter, content_json: str, title: str, kind: str) -> Option<str> {
-    if adapter.phase != .Prompting || adapter.pending_permission.is_some() || adapter.pending_read.is_some() { return .None }
+priv fn Adapter.request_named_permission(mut adapter: Adapter, content_json: str, title: str, kind: str) -> Option<PermissionRequest> {
+    if adapter.phase != .Prompting || adapter.pending_permission.is_some() || adapter.pending_read.is_some() || adapter.active_tool.is_some() { return .None }
     adapter.read_sequence += 1
     let id = Id.Text("dyot-permission-${adapter.read_sequence}")
+    let tool_id = "dyot-${adapter.tool_stream}${adapter.read_sequence}"
+    let fields = "\"toolCallId\":${std.json.encode(tool_id)},\"title\":${std.json.encode(title)},\"kind\":${std.json.encode(kind)},\"status\":\"pending\",\"content\":$content_json"
+    let update = encode_session_update(adapter.session_id, "{\"sessionUpdate\":\"tool_call\",$fields}")
+    let request = "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${std.json.encode(adapter.session_id)},\"toolCall\":{$fields},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Decline\",\"kind\":\"reject_once\"}]}}"
+    if update.len() > MAX_FRAME_BYTES || request.len() > MAX_FRAME_BYTES { return .None }
     adapter.pending_permission = .Some(id.clone())
-    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${std.json.encode(adapter.session_id)},\"toolCall\":{\"toolCallId\":${id.encode()},\"title\":${std.json.encode(title)},\"kind\":${std.json.encode(kind)},\"status\":\"pending\",\"content\":$content_json},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Decline\",\"kind\":\"reject_once\"}]}}")
+    adapter.active_tool = .Some(tool_id.clone())
+    .Some(PermissionRequest { update: move update, request: move request })
+}
+
+pub fn Adapter.finish_tool(mut adapter: Adapter, outcome: ToolOutcome) -> Option<str> {
+    let .Some(tool_id) = adapter.active_tool.clone() else { return .None }
+    adapter.active_tool = .None
+    adapter.pending_permission = .None
+    let status = match outcome { .Completed => "completed", .Failed => "failed" }
+    .Some(encode_session_update(adapter.session_id, "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":${std.json.encode(tool_id)},\"status\":\"$status\"}"))
 }
 
 priv fn permission_response(mut adapter: Adapter, node: std.json.DocNode) -> Event {

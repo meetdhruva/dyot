@@ -127,7 +127,7 @@ priv fn serve_stored_project(options: dyotcli.Options, store: sessionstore.Store
     let menu: Option<acp.ModelMenu> = if options.allow_model_switch { .Some(editor_models(selection)?) } else { .None }
     provide { SelectedAttachments(paths), HostedEditorRoute(session, options.allow_model_switch, options.allow_verifier_observation) } {
         provide { StoredEditorHistory(store, paths, options.read_only, options.verifier), StoredEditorWork(store, paths, options.read_only) } {
-            acpstdio.serve_attached_history(options.root, menu, true) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message }, acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot restore the selected model menu." }, _ => ? }
+            acpstdio.serve_attached_history(options.root, menu, true, sessionstore.random_id()?) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message }, acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot restore the selected model menu." }, _ => ? }
         }
     }
 }

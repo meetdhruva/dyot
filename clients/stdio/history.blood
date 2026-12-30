@@ -70,26 +70,14 @@ layer RecordedDelivery(context: HistoryContext): Delivery needs { std.sys.Stdio,
         let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => { history_io()?; return } }
         let node = doc.root()
         let method = acp.get_string(node, "method")
-        if method == .Some("session/update") || method == .Some("session/request_permission") {
+        if method == .Some("session/update") {
             let .Some(params) = node.get("params") else { history_io()?; return }
             if acp.get_string(params, "sessionId") != .Some(context.session_id.clone()) { history_io()? }
-            if method == .Some("session/update") {
-                let .Some(update) = params.get("update") else { history_io()?; return }
-                record_delivery(context, HistoryItem { session_update: update.encode() })?
-            } else {
-                let .Some(tool) = params.get("toolCall") else { history_io()?; return }
-                let encoded = tool.encode()
-                let update = "{\"sessionUpdate\":\"tool_call\",${encoded[1..encoded.len()]}"
-                record_delivery(context, HistoryItem { session_update: update.clone() })?
-                write_line(history_update(context.session_id, update))?
-            }
+            let .Some(update) = params.get("update") else { history_io()?; return }
+            record_delivery(context, HistoryItem { session_update: update.encode() })?
         }
         write_line(json)?
     }
-}
-
-priv fn history_update(session_id: str, update: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":$update}}"
 }
 
 pub fn user_history(blocks: Vec<acp.Block>) -> Vec<HistoryItem> {
@@ -104,13 +92,24 @@ pub fn user_history(blocks: Vec<acp.Block>) -> Vec<HistoryItem> {
     move updates
 }
 
-priv fn valid_replay(item: HistoryItem) -> bool {
+priv struct ReplayTools {
+    started: Set<str> = Set.new()
+    ended: Set<str> = Set.new()
+}
+
+priv fn valid_replay(item: HistoryItem, mut tools: ReplayTools) -> bool {
     let doc = std.json.Doc.parse(item.session_update) catch { std.json.Bad { .. } => { return false } }
     let node = doc.root()
     if !acp.unique_fields(node) { return false }
     let kind = acp.get_string(node, "sessionUpdate")
     if kind == .Some("tool_call") || kind == .Some("tool_call_update") {
-        return acp.get_string(node, "toolCallId").is_some() && !node.get("options").is_some()
+        let .Some(id) = acp.get_string(node, "toolCallId") else { return false }
+        if id.is_empty() || id.len() > 255 || node.get("options").is_some() { return false }
+        let status = acp.get_string(node, "status")
+        if kind == .Some("tool_call") {
+            return status == .Some("pending") && tools.started.insert(id.clone())
+        }
+        return (status == .Some("completed") || status == .Some("failed")) && tools.started.contains(id) && tools.ended.insert(id.clone())
     }
     if kind != .Some("user_message_chunk") && kind != .Some("agent_message_chunk") { return false }
     let .Some(content) = node.get("content") else { return false }
@@ -125,12 +124,16 @@ priv fn preflight(record: HistoryRecord, session_id: str, root: str, replay: boo
         fail PromptError { message: "Complete authorized session history is unavailable. Inspect local work or start a new session." }
     }
     let bytes = 0u64
+    let tools = ReplayTools {}
     for item in record.updates {
-        if item.session_update.len() > acp.MAX_FRAME_BYTES - 1024 || !valid_replay(item) {
+        if item.session_update.len() > acp.MAX_FRAME_BYTES - 1024 || !valid_replay(item, mut tools) {
             fail PromptError { message: "The saved conversation cannot be replayed completely." }
         }
         bytes += item.session_update.len()
         if bytes > MAX_HISTORY_BYTES { fail PromptError { message: "Session history exceeds the replay limit. Inspect local work or start a new session." } }
+    }
+    if replay && tools.started.len() != tools.ended.len() {
+        fail PromptError { message: "A saved tool call has no recorded outcome. Inspect the project and local history before continuing." }
     }
 }
 
@@ -179,7 +182,7 @@ priv fn restore_history(root: str, session_id: str, replay: bool, mut adapter: a
     if replay {
         for item in record.updates {
             History.authorize(record.context)?
-            write_line(history_update(session_id, item.session_update))?
+            write_line(acp.encode_session_update(session_id, item.session_update))?
         }
     }
     move record.context
