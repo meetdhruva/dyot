@@ -1,7 +1,7 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Reassess, Recover, Init, Sessions, Show, Resume, Fork, Stop, Doctor, Tui }
+pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Reassess, Recover, Init, Archive, Sessions, Show, Resume, Fork, Stop, Doctor, Tui }
 
 pub struct Invalid { message: str }
 
@@ -103,7 +103,7 @@ priv fn boolean_option(flag: str) -> Option<Switch> {
 priv fn allows(mode: Mode, flag: str) -> bool {
     if session_flag(mode, flag) { return true }
     match flag {
-        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Reassess | .Recover | .Init | .Tui | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor,
+        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Reassess | .Recover | .Init | .Archive | .Tui | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--pick" => mode is .Edit | .Solve,
         "--allow-model-switch" | "--agent" | "--ephemeral" => mode == .Acp,
@@ -140,6 +140,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "reassess" => .Reassess,
         "recover" => .Recover,
         "init" => .Init,
+        "archive" => .Archive,
         "sessions" => .Sessions,
         "show" => .Show,
         "resume" => .Resume,

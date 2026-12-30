@@ -1,0 +1,97 @@
+namespace sessionstore
+
+pub struct ArchiveResult {
+    scope: str
+    archive: str
+    archived: bool
+}
+
+priv fn absent_archive(archive: std.os.DirFd, scope: str)
+    needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected }
+{
+    let _ = archive.fstatat(scope, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return }
+            fail std.os.Errno { code }
+        }
+    }
+    error("the archive destination already exists. Inspect it before continuing")?
+}
+
+priv fn rename_history(checkout: std.os.DirFd, archive: std.os.DirFd, scope: str)
+    needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected }
+{
+    absent_archive(archive, scope)?
+    checkout.rename_at_bytes(std.bytes.of_str("v$FORMAT"), archive, std.bytes.of_str(scope))?
+}
+
+priv fn check_archive_parent(path: str, dir: std.os.DirFd)
+    needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected }
+{
+    let _ = root_id(path, true)?
+    let expected = std.sys.stat_meta(dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?).file_id()
+    if expected.is_none() || expected != std.sys.stat_meta(std.os.lstat(path)?).file_id() {
+        error("archive parent identity changed")?
+    }
+}
+
+pub fn archive_checkout_history(home: str, root: str, scope: str) -> ArchiveResult
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let directory = checkout_history_directory(home, root)?
+    let pin = lock_history(directory, !scope.is_empty())?
+    defer HistoryPin.release(move pin)
+    let store = checkout_history(home, root, false, 1)?
+    let parsed = std.Uuid.parse(store.scope.scope) catch { std.Malformed { .. } => fail runtime.Rejected { message: "history has an invalid scope identity" } }
+    if parsed.text() != store.scope.scope { error("history has an invalid scope identity")? }
+    if !scope.is_empty() && scope != store.scope.scope { error("the requested scope is not the current checkout history")? }
+    let parent_path = std.path.parent(directory) catch { std.NotFound {} => fail runtime.Rejected { message: "current history parent is unavailable" } }
+    let archive_path = std.path.join(parent_path, "archive")
+    let destination = std.path.join(archive_path, store.scope.scope)
+    try {
+        let checkout = history_parent(move std.os.DirFd.open_dir_nofollow("/")?, parent_path.split("/"), 1)?
+        defer std.os.DirFd.close_quiet(move checkout)
+        check_archive_parent(parent_path, checkout)?
+        let expected = std.sys.stat_meta(pin.file.fstat()?).file_id()
+        if expected.is_none() || expected != std.sys.stat_meta(checkout.fstatat("v$FORMAT", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() {
+            error("history directory identity changed")?
+        }
+        let archive_exists = try { let _ = checkout.fstatat("archive", std.os.AT_SYMLINK_NOFOLLOW)?; true } catch {
+            std.os.Errno { code } => if code == std.os.ENOENT { false } else { fail std.os.Errno { code } }
+        }
+        if scope.is_empty() {
+            if archive_exists {
+                let (archive, _) = history_child(checkout, "archive", false)?
+                defer std.os.DirFd.close_quiet(move archive)
+                check_archive_parent(archive_path, archive)?
+                absent_archive(archive, store.scope.scope)?
+            }
+            return ArchiveResult { scope: store.scope.scope.clone(), archive: destination, archived: false }
+        }
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let (archive, _) = history_child(checkout, "archive", true)?
+        defer std.os.DirFd.close_quiet(move archive)
+        check_archive_parent(archive_path, archive)?
+        absent_archive(archive, store.scope.scope)?
+        if checkout_history(home, root, false, 1)?.scope != store.scope { error("current checkout history changed")? }
+        if expected != std.sys.stat_meta(checkout.fstatat("v$FORMAT", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() {
+            error("history directory identity changed")?
+        }
+        check_archive_parent(parent_path, checkout)?
+        check_archive_parent(archive_path, archive)?
+        rename_history(checkout, archive, store.scope.scope) catch {
+            std.os.Errno { .. } => fail runtime.Rejected { message: "archive move failed. Inspect $destination before retrying this scope" },
+            _ => ?
+        }
+        let checkout_synced = try checkout.sync()
+        let archive_synced = try archive.sync()
+        if checkout_synced.is_err() || archive_synced.is_err() {
+            error("history moved to $destination but parent synchronization failed. Inspect the archive before continuing")?
+        }
+        ArchiveResult { scope: store.scope.scope.clone(), archive: destination, archived: true }
+    } catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "archive storage is unavailable. The current scope was not intentionally replaced" },
+        _ => ?
+    }
+}

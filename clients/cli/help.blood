@@ -4,6 +4,9 @@ pub fn help(catalog: str) -> str {
     let text = "Dyot   /   Blood repairs   /   Development build\n"
     text.push("\nKeep checkout history in HOME/.dyot/history\n")
     text.push("  dyot init --root ABS [--json]\n")
+    text.push("  dyot archive --root ABS [--scope UUID] [--json]\n")
+    text.push("  Preview without --scope. Supply the current scope to move its private history.\n")
+    text.push("  A fresh scope forgets previous requests and holds. Charges and unfinished saves may remain.\n")
     text.push("  dyot sessions --root ABS [--offset ROWS] [--json]\n")
     text.push("  dyot show OBJECTIVE --root ABS [--offset EVENTS] [--json]\n")
     text.push("  dyot show --request-id KEY --root ABS [--json]\n")

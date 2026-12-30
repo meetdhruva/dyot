@@ -15,14 +15,14 @@ priv fn has_session_selection(args: [str]) -> bool {
     has_session_option(args, "--session-dir") || has_session_option(args, "--scope")
 }
 
-priv fn session_command(mode: Mode) -> bool { mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor }
+priv fn session_command(mode: Mode) -> bool { mode is .Init | .Archive | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor }
 
 priv fn session_flag(mode: Mode, flag: str) -> bool {
     match flag {
-        "--session-dir" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover | .Acp | .Tui,
+        "--session-dir" => (session_command(mode) && mode != .Archive) || mode is .Run | .Solve | .Apply | .Recover | .Acp | .Tui,
         "--offset" => mode is .Show | .Sessions,
         "--request-id" => mode is .Run | .Solve | .Apply | .Show | .Fork,
-        "--scope" => mode is .Run | .Solve | .Apply | .Recover | .Acp | .Stop | .Fork | .Tui | .Sessions | .Show | .Resume | .Doctor,
+        "--scope" => mode is .Run | .Solve | .Apply | .Recover | .Acp | .Stop | .Fork | .Tui | .Sessions | .Show | .Resume | .Doctor | .Archive,
         "--revision" => mode is .Run | .Solve | .Apply | .Recover | .Stop | .Fork,
         "--resume" => mode is .Run | .Solve | .Apply | .Recover | .Tui,
         "--json" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover,

@@ -17,6 +17,25 @@ test "checkout session inspection requires a root and permits scoped checking" {
     assert (try parse(["doctor", "--scope", SESSION_SCOPE])).is_err()
 }
 
+test "archive previews one managed history and accepts only its scope for the move" {
+    let preview = parse(["archive", "--root", "/work/demo", "--json"])?
+    assert preview.mode == .Archive && preview.json && preview.scope.is_empty()
+    let selected = parse(["archive", "--scope", SESSION_SCOPE, "--root", "/work/demo"])?
+    assert selected.mode == .Archive && selected.scope == SESSION_SCOPE && selected.session_dir.is_empty()
+    assert help("").contains("dyot archive --root ABS [--scope UUID]")
+    let excluded: Vec<Vec<str>> = [
+        ["archive"], ["archive", "--root", "/"], ["archive", "--root", "demo"],
+        ["archive", "--root", "/work/demo", "--session-dir", "/other"],
+        ["archive", "--root", "/work/demo", "--scope", "invalid"],
+        ["archive", "--root", "/work/demo", "--scope", SESSION_SCOPE, "--scope", SESSION_SCOPE],
+        ["archive", "--root", "/work/demo", "--provider", "opencode-go"],
+        ["archive", "--root", "/work/demo", "--key-fd", "3"],
+        ["archive", "--root", "/work/demo", "--prompt", "task"],
+        ["archive", "--root", "/work/demo", "--request-id", "remove"]
+    ]
+    for args in excluded { assert (try parse(args)).is_err() }
+}
+
 test "checkout retained work keeps every admission selector without an explicit directory" {
     let args = omit_session_flag(session_solve_args(), "--session-dir")
     for mode in ["run", "solve"] {

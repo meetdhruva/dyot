@@ -1,0 +1,168 @@
+namespace sessionstore
+
+test "archive preview preserves history and commit preserves exact files with a fresh next scope" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-root")?
+        defer std.os.remove_all(root)?
+        let store = checkout_history(home, root, true, 12000)?
+        let state = {
+            let writer = acquire(store)?
+            defer Writer.release(move writer)
+            admit(store, writer, request_for(store, "retained"))?.state
+        }
+        let before = std.sys.Fs.read(store.database)?
+        let owner_before = std.sys.Fs.read(std.path.join(store.directory, OWNER))?
+        let preview = archive_checkout_history(home, root, "")?
+        assert !preview.archived && preview.scope == store.scope.scope
+        assert preview.archive == std.path.join(std.path.join(std.path.parent(store.directory)?, "archive"), store.scope.scope)
+        assert (try std.os.lstat(std.path.parent(preview.archive)?)).is_err()
+        assert std.sys.Fs.read(store.database)? == before
+        assert (try archive_checkout_history(home, root, random_id()?)).is_err()
+        assert (try std.os.lstat(std.path.parent(preview.archive)?)).is_err()
+        let archived = archive_checkout_history(home, root, store.scope.scope)?
+        assert archived.archived && archived.scope == preview.scope && archived.archive == preview.archive
+        assert (try std.os.lstat(store.directory)).is_err()
+        assert std.sys.Fs.read(std.path.join(archived.archive, DATABASE))? == before
+        assert std.sys.Fs.read(std.path.join(archived.archive, OWNER))? == owner_before
+        assert (std.sys.stat_mode(std.os.lstat(archived.archive)?).to_u32() & 511) == 448
+        assert (std.sys.stat_mode(std.os.lstat(std.path.join(archived.archive, DATABASE))?).to_u32() & 511) == 384
+        assert (try open(archived.archive)).is_err()
+        assert (try checkout_history(home, root, false, 12000)).is_err()
+        assert (try archive_checkout_history(home, root, archived.scope)).is_err()
+        let fresh = checkout_history(home, root, true, 12000)?
+        assert fresh.scope.scope != store.scope.scope && sessions(fresh, 0)?.is_empty()
+        assert (try show(fresh, state.objective_id)).is_err()
+        assert by_request(fresh, "retained", "")?.is_none()
+        assert (try archive_checkout_history(home, root, archived.scope)).is_err()
+        assert std.sys.Fs.read(std.path.join(archived.archive, DATABASE))? == before
+    }
+}
+
+test "history pins permit concurrent inspection stop and writer while excluding archive" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-root")?
+        defer std.os.remove_all(root)?
+        let store = checkout_history(home, root, true, 12000)?
+        {
+            let first = pin_history(store.directory)?
+            defer HistoryPin.release(move first)
+            let second = pin_history(store.directory)?
+            defer HistoryPin.release(move second)
+            let writer = acquire(store)?
+            defer Writer.release(move writer)
+            let admitted = admit(store, writer, request_for(store, "active"))?
+            let pending = record(store, admitted.state, .Reserve(1000))?
+            let inspected = checkout_history(home, root, false, 12000)?
+            assert occupied(inspected)? && sessions(inspected, 0)?.len() == 1
+            assert show(inspected, pending.objective_id)?.pending == "model"
+            assert archive_checkout_history(home, root, "")?.scope == store.scope.scope
+            assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
+            let stopped = record(inspected, pending, .Stop)?
+            assert stopped.stopped && stopped.held_tokens == 1000
+        }
+        {
+            let exclusive = lock_history(store.directory, true)?
+            defer HistoryPin.release(move exclusive)
+            let retained = try pin_history(store.directory)
+            match move retained {
+                .Ok(pin) => { HistoryPin.release(move pin); assert false },
+                .Err(_) => {}
+            }
+            assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
+        }
+        {
+            let writer = acquire(store)?
+            defer Writer.release(move writer)
+            assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
+        }
+        assert archive_checkout_history(home, root, store.scope.scope)?.archived
+    }
+}
+
+test "archive refuses destination collisions and unsafe archive parents without changing history" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-root")?
+        defer std.os.remove_all(root)?
+        let store = checkout_history(home, root, true, 12000)?
+        let before = std.sys.Fs.read(store.database)?
+        let parent_path = std.path.parent(store.directory)?
+        let parent = std.os.DirFd.open_dir_nofollow(parent_path)?
+        defer std.os.DirFd.close_quiet(move parent)
+        std.os.symlinkat(store.directory, parent, "archive")?
+        assert (try archive_checkout_history(home, root, "")).is_err()
+        assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
+        std.os.unlink(std.path.join(parent_path, "archive"))?
+        parent.mkdir_at_bytes(std.bytes.of_str("archive"), 448)?
+        let archive_path = std.path.join(parent_path, "archive")
+        set_history_mode(archive_path, 493)?
+        assert (try archive_checkout_history(home, root, "")).is_err()
+        assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
+        set_history_mode(archive_path, 448)?
+        let archive = std.os.DirFd.open_dir_nofollow(archive_path)?
+        defer std.os.DirFd.close_quiet(move archive)
+        archive.mkdir_at_bytes(std.bytes.of_str(store.scope.scope), 448)?
+        let collision: Option<()> = try rename_history(parent, archive, store.scope.scope)
+        assert collision.is_none()
+        assert (try archive_checkout_history(home, root, "")).is_err()
+        assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
+        assert std.sys.Fs.read(store.database)? == before
+        assert checkout_history(home, root, false, 12000)?.scope == store.scope
+        assert std.sys.stat_nlink(std.os.lstat(std.path.join(archive_path, store.scope.scope))?) >= 2
+    }
+}
+
+test "archive preserves unrelated generations explicit stores and the other checkout" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-root")?
+        defer std.os.remove_all(root)?
+        let other_root = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-other")?
+        defer std.os.remove_all(other_root)?
+        let explicit = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-explicit")?
+        defer std.os.remove_all(explicit)?
+        let explicit_store = initialize(explicit, root, 12000)?
+        let explicit_bytes = std.sys.Fs.read(explicit_store.database)?
+        let old = checkout_history(home, root, true, 12000)?
+        let previous = std.path.join(std.path.parent(old.directory)?, "v${FORMAT - 1}")
+        std.os.rename(old.directory, previous)?
+        let old_bytes = std.sys.Fs.read(std.path.join(previous, DATABASE))?
+        let store = checkout_history(home, root, true, 12000)?
+        let other = checkout_history(home, other_root, true, 12000)?
+        let other_bytes = std.sys.Fs.read(other.database)?
+        assert (try archive_checkout_history(home, other_root, store.scope.scope)).is_err()
+        assert (try archive_checkout_history(home, root, explicit_store.scope.scope)).is_err()
+        assert archive_checkout_history(home, root, store.scope.scope)?.archived
+        assert std.sys.Fs.read(std.path.join(previous, DATABASE))? == old_bytes
+        assert std.sys.Fs.read(other.database)? == other_bytes
+        assert std.sys.Fs.read(explicit_store.database)? == explicit_bytes
+    }
+}
+
+test "archive refuses unavailable and malformed current history without initialization" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-root")?
+        defer std.os.remove_all(root)?
+        assert (try archive_checkout_history(home, root, "")).is_err()
+        assert (try std.os.lstat(std.path.join(home, ".dyot"))).is_err()
+        let store = checkout_history(home, root, true, 12000)?
+        {
+            let db = connect(store.database, true)?
+            defer bsqlite.Database.close(move db)
+            exec(mut db, "DROP TABLE artifacts")?
+        }
+        let bytes = std.sys.Fs.read(store.database)?
+        assert (try archive_checkout_history(home, root, "")).is_err()
+        assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
+        assert std.sys.Fs.read(store.database)? == bytes
+        assert (try std.os.lstat(std.path.join(std.path.parent(store.directory)?, "archive"))).is_err()
+    }
+}
