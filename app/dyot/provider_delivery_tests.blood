@@ -1,0 +1,108 @@
+namespace dyot
+
+test "only typed predispatch failures settle an empty reservation" {
+    let selection = hosted.resolve(hosted.Preferences { provider: "opencode-go" })?
+    for reason in [inferencehttp.Error.InvalidInput, .SpawnFailed, .RequestLimit, .RequestRejected, .CancelledBeforeDispatch] {
+        assert reason.delivery() == .NotDispatched
+        let refusal = rejected_session_transport(reason)?
+        assert refusal.usage.input_tokens == 0 && refusal.usage.output_tokens == 0
+        assert refusal.completion is .Err(_)
+        let completion = rejected_transport_completion(selection, reason, true)?
+        let .Some(issue) = completion.interruption else { assert false; return }
+        assert issue.kind == .NotDispatched && completion.content.is_empty()
+        assert completion.prompt_tokens == 0 && completion.output_tokens == 0
+        assert !issue.diagnostic.contains("No task was sent")
+        assert (try rejected_transport_completion(selection, reason, false)).is_err()
+    }
+    for reason in [inferencehttp.Error.Timeout, .IoFailed, .Cancelled, .CredentialReflection, .ChildExit(7), .HttpStatus(403), .ResponseLimit, .MalformedResponse] {
+        assert reason.delivery() == .Unknown
+        assert (try rejected_session_transport(reason)).is_err()
+        let completion = rejected_transport_completion(selection, reason, true)?
+        assert completion.content.is_empty() && completion.interruption.is_some()
+        assert (try rejected_transport_completion(selection, reason, false)).is_err()
+    }
+}
+
+test "diagnostics retain numeric child exits and HTTP statuses without guessing timeouts" {
+    for code in [7u64, 35, 60] {
+        let reason = inferencehttp.Error.ChildExit(code)
+        assert transport_error(reason).contains("status $code")
+        assert catalog_error(reason).contains("status $code")
+        assert !catalog_error(reason).contains("timed out")
+        assert catalog_error(reason).contains("No task was sent")
+    }
+    assert transport_error(.HttpStatus(429)).contains("HTTP 429")
+    assert !transport_error(.CancelledBeforeDispatch).contains("unknown")
+    assert transport_error(.Cancelled).contains("unknown")
+    assert transport_error(.RequestRejected) != transport_error(.CredentialReflection)
+}
+
+test "known withheld usage refuses admission through both completion paths" {
+    let selection = hosted.resolve(hosted.Preferences { provider: "opencode-go" })?
+    let reason = inferencehttp.Error.WithheldUsage { input_tokens: 7, output_tokens: 2 }
+    let result = rejected_session_transport(reason)?
+    assert result.usage.input_tokens == 7 && result.usage.output_tokens == 2
+    assert result.completion is .Err(_)
+    let withheld = rejected_transport_completion(selection, reason, true)?
+    let .Some(issue) = withheld.interruption else { assert false; return }
+    assert issue.kind == .Withheld && withheld.content.is_empty()
+    assert withheld.prompt_tokens == 7 && withheld.output_tokens == 2
+    assert (try rejected_transport_completion(selection, reason, false)).is_err()
+    assert transport_error(reason).contains("7 input and 2 output")
+}
+
+layer DeliveryFailure(reason: inferencehttp.Error, first_read: bool): SessionInference {
+    fn validate(instruction: str) {}
+    fn attribution() -> Option<runtime.Attribution> { .None }
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
+        if first_read && calls.fetch_add(1, .Relaxed) == 0 {
+            let action = runtime.AgentAction { op: "read", path: "rules.blood", start_line: 1, line_count: 8, before: "", after: "", tests: "", text: "", summary: "Read the rule." }
+            return SessionReply {
+                usage: inference.TokenUsage { input_tokens: 11, output_tokens: 3 }
+                completion: .Ok(runtime.Completion { model: "test", content: std.json.encode(action), prompt_tokens: 11, output_tokens: 3 })
+            }
+        }
+        rejected_session_transport(reason)?
+    }
+}
+
+test "retained failures release only proven undelivered reservations and preserve earlier usage" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, QuietProgress } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "delivery-work")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "delivery-records")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "delivery-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let paths = ProjectPaths { root: project.clone(), scratch: scratch.clone(), compiler: std.os.physical_path("/usr/bin/true")? }
+        let ordinal = 0u64
+        for reason in [inferencehttp.Error.RequestRejected, .CancelledBeforeDispatch, .SpawnFailed, .Timeout, .Cancelled, .CredentialReflection, .ChildExit(7), .HttpStatus(403), .WithheldUsage { input_tokens: 7, output_tokens: 2 }] {
+            for first_read in [false, true] {
+                ordinal += 1
+                let request = runtime.SessionRequest {
+                    kind: .Investigate, scope: store.scope.scope.clone(), request_id: "delivery-$ordinal"
+                    input_sha256: identity.sha256("delivery-$ordinal"), route: "selected", task: "Explain the boundary", read_only: true
+                }
+                let result = provide { DeliveryFailure(reason, first_read) } { investigate_session(store, paths, request, 4096)? }
+                let state = sessionstore.show(sessionstore.open(records)?, result.state.objective_id)?
+                let settled = reason.delivery() == .NotDispatched || reason is .WithheldUsage { .. }
+                assert state.usage_complete == settled && state.review_sha256.is_empty()
+                if settled {
+                    assert !state.summary.contains("No task was sent") && !state.summary.contains("unknown")
+                    assert state.summary.contains("This request was not sent") == (reason.delivery() == .NotDispatched)
+                }
+                assert state.status == if settled { "blocked" } else { "uncertain" }
+                assert if settled { state.held_tokens == 0 } else { state.held_tokens >= 4096 }
+                let known_input = if reason is .WithheldUsage { .. } { 7u64 } else { 0u64 }
+                let known_output = if reason is .WithheldUsage { .. } { 2u64 } else { 0u64 }
+                assert state.prompt_tokens == known_input + if first_read { 11u64 } else { 0u64 }
+                assert state.output_tokens == known_output + if first_read { 3u64 } else { 0u64 }
+                assert state.model_calls == if first_read { 2u64 } else { 1u64 }
+                assert session_view(store, state, "show", false)?.project_state == "baseline"
+            }
+        }
+    }
+}

@@ -147,8 +147,9 @@ priv fn investigate_context(instruction: str, project: identity.ProjectInputs, r
         if completion.interruption is .Some(issue) {
             result.status = "blocked"
             let accounting = match issue.kind {
+                .NotDispatched => "This request was not sent. Token counters cover earlier replies only.",
                 .UnknownUsage => "Token counters cover known replies only. Final usage is unknown.",
-                .OutputLimit => "Token counters include its reported usage."
+                .Withheld | .OutputLimit => "Token counters include its reported usage."
             }
             result.summary = "${issue.diagnostic} $accounting"
             result.model_failure = .Some(issue.kind)

@@ -1,0 +1,28 @@
+namespace dyot
+
+priv fn https_exit_reason(code: u64) -> str {
+    match code {
+        28 => "HTTPS client timed out (status $code).",
+        63 => "HTTPS client exceeded the response limit (status $code).",
+        _ => "HTTPS client exited with status $code."
+    }
+}
+
+priv fn rejected_transport_completion(selection: hosted.Selection, reason: inferencehttp.Error, report_failure: bool) -> runtime.Completion fails { runtime.Rejected } {
+    let diagnostic = transport_error(reason)
+    if !report_failure { fail runtime.Rejected { message: diagnostic } }
+    if reason.delivery() == .NotDispatched { return failed_model_completion(selection, .NotDispatched, diagnostic) }
+    if reason is .WithheldUsage { input_tokens, output_tokens } {
+        return failed_model_completion(selection, .Withheld, diagnostic, input_tokens, output_tokens)
+    }
+    failed_model_completion(selection, .UnknownUsage, diagnostic)
+}
+
+priv fn rejected_session_transport(reason: inferencehttp.Error) -> SessionReply fails { runtime.Rejected } {
+    let diagnostic = transport_error(reason)
+    if reason.delivery() == .NotDispatched { return undelivered(diagnostic) }
+    if reason is .WithheldUsage { input_tokens, output_tokens } {
+        return refused_reply(inference.TokenUsage { input_tokens, output_tokens }, diagnostic)
+    }
+    fail runtime.Rejected { message: diagnostic }
+}

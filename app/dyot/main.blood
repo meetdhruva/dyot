@@ -85,7 +85,7 @@ priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedRevi
 
 priv fn run(move launch: dyotcli.Options) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
-    fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+    fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError }
 {
     if launch.mode == .Help {
         print_result(dyotcli.help(bundled_catalog(launch)?))?
@@ -230,10 +230,14 @@ pub fn main() -> u8 {
         }
         run(move options) catch {
             hosted.InvalidSelection { message } => {
-                std.sys.Stdio.eprintln("dyot: $message")
+                std.sys.Stdio.eprintln("dyot: $message No task was sent.")
                 2
             },
-            runtime.Rejected { message } | reviewterminal.Refused { message } | hosted.CatalogError { message } | inferencehttp.CredentialError { message } => {
+            hosted.CatalogError { message } => {
+                std.sys.Stdio.eprintln("dyot: Model catalog lookup failed. $message No task was sent.")
+                1
+            },
+            runtime.Rejected { message } | reviewterminal.Refused { message } | inferencehttp.CredentialError { message } => {
                 std.sys.Stdio.eprintln("dyot: $message")
                 1
             },
@@ -244,10 +248,6 @@ pub fn main() -> u8 {
             acpstdio.InvalidRoot { .. } => {
                 std.sys.Stdio.eprintln("dyot: invalid ACP root")
                 2
-            },
-            reason => {
-                std.sys.Stdio.eprintln("dyot: ${catalog_error(reason)}")
-                1
             }
         }
     }

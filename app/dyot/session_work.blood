@@ -162,7 +162,7 @@ priv fn session_result(store: sessionstore.Store, admission: runtime.Admission, 
 
 priv fn run_persistent(move options: dyotcli.Options) -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, runtime.Rejected, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+    fails { std.sys.IoError, runtime.Rejected, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError }
 {
     let start_ns = std.sys.Clock.now()
     let store = sessionstore.open(options.session_dir)?

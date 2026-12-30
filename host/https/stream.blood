@@ -45,12 +45,8 @@ priv fn wait_stream(mut child: std.sys.IoChild, started_ns: u64)
         check_budget(started_ns)?
         let status = child.wait_within(READ_SLICE_NS) catch { std.sys.IoError { .. } => fail Error.IoFailed }
         if status is .Some(exit) {
-            match exit {
-                .Code(0) => return,
-                .Code(28) => fail Error.Timeout,
-                .Code(63) => fail Error.ResponseLimit,
-                _ => fail Error.IoFailed
-            }
+            check_exit(exit)?
+            return
         }
     }
 }
@@ -124,10 +120,11 @@ priv fn exchange_stream(move child: std.sys.IoChild, selection: hosted.Selection
 pub fn Session.stream(session: Session, system_prompt: str, request: str, schema: str) -> StreamResult
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, StreamEvents } fails { hosted.Error, Error }
 {
-    if std.tasks.scope_cancelled() { fail Error.Cancelled }
-    let body = hosted.encode_stream_request(session.selection, system_prompt, request, schema)?
+    if std.tasks.scope_cancelled() { fail Error.CancelledBeforeDispatch }
+    let body = prepare_request(session.selection, system_prompt, request, schema, true)?
     let config = streaming_config(session.selection, session.key, session.session_id, body)?
     let command = streaming_command(session.selection)?
+    if std.tasks.scope_cancelled() { fail Error.CancelledBeforeDispatch }
     let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => fail Error.SpawnFailed }
     exchange_stream(move child, session.selection, config, session.key)?

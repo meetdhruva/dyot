@@ -653,8 +653,8 @@ layer AgentReportedFailure(after_check: bool, failure: ModelFailure): Model {
             return Completion {
                 model: "offline", content: "PRIVATE_INCOMPLETE_REPLY"
                 interruption: .Some(ModelInterruption { kind: failure, diagnostic: "Incomplete reply." })
-                prompt_tokens: if failure == .OutputLimit { 31 } else { 0 }
-                output_tokens: if failure == .OutputLimit { 17 } else { 0 }
+                prompt_tokens: if failure is .OutputLimit | .Withheld { 31 } else { 0 }
+                output_tokens: if failure is .OutputLimit | .Withheld { 17 } else { 0 }
             }
         }
         let actions = [agent_read("rules.blood"), agent_read("rules_tests.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check()]
@@ -675,6 +675,27 @@ test "an interrupted headless investigation preserves known usage and removes al
             assert offer.review.is_none() && offer.approval_sha256.is_empty()
             let body = std.json.encode(offer)
             assert body.contains("model_failure") && body.contains("Incomplete reply.") && !body.contains("PRIVATE_INCOMPLETE_REPLY")
+        }
+    }
+}
+
+test "a refusal before dispatch and a withheld reply both preserve known usage after a check" {
+    for failure in [ModelFailure.NotDispatched, .Withheld] {
+        for after_check in [false, true] {
+            provide { AgentFixtureSource, AgentReportedFailure(after_check, failure), AgentProgress, AgentFixtureChecks } {
+                let result = investigate("Boundary issue", agent_project())?
+                let earlier = if after_check { 4u64 } else { 0u64 }
+                assert result.model_calls == earlier + 1 && result.context.requests == result.model_calls
+                assert result.prompt_tokens == earlier * 3 + if failure == .Withheld { 31u64 } else { 0u64 }
+                assert result.output_tokens == earlier * 7 + if failure == .Withheld { 17u64 } else { 0u64 }
+                assert result.status == "blocked" && result.model_failure == .Some(failure)
+                assert !result.summary.contains("unknown") && !result.summary.contains("No task was sent")
+                assert result.summary.contains("This request was not sent") == (failure == .NotDispatched)
+                assert result.changes.is_empty() && result.tests.is_empty() && result.evidence.is_empty()
+                let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), result)?
+                assert offer.review.is_none() && offer.approval_sha256.is_empty()
+                assert !std.json.encode(offer).contains("PRIVATE_INCOMPLETE_REPLY")
+            }
         }
     }
 }
