@@ -1,4 +1,6 @@
 Package {
+    test_caps: []
+
     name: "runtime"
     caps: []
     deps: [Dep { name: "identity", caps: [] }, Dep { name: "inference", caps: [] }, Dep { name: "domain", caps: [] }]

@@ -1,1 +1,3 @@
-Package { name: "inference", caps: [] }
+Package {
+    test_caps: []
+ name: "inference", caps: [] }

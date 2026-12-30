@@ -1,1 +1,3 @@
-Package { name: "localmodel", caps: [.Net, .Clock, .Scheduler], deps: [Dep { name: "inference", caps: [] }] }
+Package {
+    test_caps: []
+ name: "localmodel", caps: [.Net, .Clock, .Scheduler], deps: [Dep { name: "inference", caps: [] }] }

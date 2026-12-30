@@ -1,4 +1,6 @@
 Package {
+    test_caps: []
+
     name: "interactive"
     caps: [.Env]
     deps: [

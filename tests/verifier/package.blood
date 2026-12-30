@@ -1,4 +1,6 @@
 Package {
+    test_caps: []
+
     name: "verifier"
     entry: "verifier.main"
     caps: [.Env, .Stdio, .Fs]
