@@ -7,7 +7,7 @@ pub enum Block { Text(str), ResourceLink { uri: str, name: str, source_json: str
 pub enum Event {
     Reply(str), NewSession { id: Id, cwd: str },
     Prompt { id: Id, session_id: str, blocks: Vec<Block> },
-    Cancel { session_id: str }, EditorRead(Option<str>), Ignore
+    Cancel { session_id: str }, EditorRead(Option<str>), Permission(bool), Ignore
 }
 
 @derive(Copy, Eq, Show)
@@ -30,13 +30,14 @@ pub struct Adapter {
     reads_enabled: bool = false
     read_sequence: u64 = 0
     pending_read: Option<Id> = .None
+    pending_permission: Option<Id> = .None
     menu: Option<ModelMenu> = .None
 }
 
 pub fn Adapter.new() -> Adapter { Adapter {} }
 
 pub fn Adapter.request_read(mut adapter: Adapter, path: str) -> Option<str> {
-    if !adapter.reads_enabled || adapter.phase != .Prompting || adapter.pending_read.is_some() || !path.starts_with("/") { return .None }
+    if !adapter.reads_enabled || adapter.phase != .Prompting || adapter.pending_read.is_some() || adapter.pending_permission.is_some() || !path.starts_with("/") { return .None }
     adapter.read_sequence += 1
     let id = Id.Text("dyot-read-${adapter.read_sequence}")
     adapter.pending_read = .Some(id.clone())
@@ -64,7 +65,8 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
     let id: Option<Id> = .None
     if node.get("id") is .Some(value) {
         id = read_id(value)
-        if node.get("method").is_none() && (node.get("result").is_some() || node.get("error").is_some() || (id.is_some() && id == adapter.pending_read)) {
+        if node.get("method").is_none() && (node.get("result").is_some() || node.get("error").is_some() || (id.is_some() && (id == adapter.pending_read || id == adapter.pending_permission))) {
+            if id.is_some() && id == adapter.pending_permission { return permission_response(mut adapter, node) }
             return read_response(mut adapter, node, id)
         }
         if id.is_none() { return .Reply(encode_error(.None, -32600, "Request ID must be an integer or string")) }
@@ -83,6 +85,8 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
     if method == "session/cancel" {
         if id.is_some() { return .Reply(encode_error(id, -32600, "session/cancel must be a notification")) }
         if get_string(params, "sessionId") == .Some(adapter.session_id.clone()) && adapter.phase == .Prompting {
+            adapter.pending_permission = .None
+            adapter.pending_read = .None
             adapter.phase = .Cancelling
             return .Cancel { session_id: adapter.session_id.clone() }
         }
@@ -163,6 +167,7 @@ pub fn Adapter.complete_prompt(mut adapter: Adapter, session_id: str, reason: St
     let .Some(id) = adapter.pending_id.clone() else { return .None }
     let stop = if adapter.phase == .Cancelling { StopReason.Cancelled } else { reason }
     adapter.pending_read = .None
+    adapter.pending_permission = .None
     adapter.pending_id = .None
     adapter.phase = .Idle
     .Some(encode_result(id, "{\"stopReason\":${std.json.encode(stop.wire())}}"))
@@ -173,6 +178,7 @@ pub fn Adapter.fail_prompt(mut adapter: Adapter, session_id: str, message: str) 
     if session_id != adapter.session_id || adapter.phase != .Prompting { return .None }
     let .Some(id) = adapter.pending_id.clone() else { return .None }
     adapter.pending_read = .None
+    adapter.pending_permission = .None
     adapter.pending_id = .None
     adapter.phase = .Idle
     .Some(encode_error(.Some(id), -32603, message))

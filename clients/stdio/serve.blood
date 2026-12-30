@@ -18,6 +18,7 @@ pub struct Usage {
 pub struct Answer {
     text: str
     usage: Option<Usage> = .None
+    review: Option<Review> = .None
 }
 
 pub shareable service Prompt {
@@ -65,4 +66,18 @@ pub fn write_line(json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     out.push_str(json)
     out.push_byte(10)
     std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+}
+
+pub struct Change { path: str, before: str, after: str }
+
+pub struct Review { changes: Vec<Change>, payload: str }
+
+pub service Approval {
+    fn apply(payload: str) -> str fails { PromptError }
+}
+
+layer NoApproval: Approval {
+    fn apply(payload: str) -> str fails { PromptError } {
+        fail PromptError { message: "This connection cannot apply a review." }
+    }
 }

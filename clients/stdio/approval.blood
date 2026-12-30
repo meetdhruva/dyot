@@ -1,0 +1,170 @@
+namespace acpstdio
+
+pub fn serve_agent(root: str, menu: Option<acp.ModelMenu>)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval }
+    fails { std.sys.IoError, InvalidRoot, InvalidMenu }
+{
+    let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
+    serve_adapter(root, mut adapter, true)?
+}
+
+priv fn review_content(root: str, review: Review) -> Option<str> {
+    if review.changes.is_empty() || review.payload.is_empty() { return .None }
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    let paths: Vec<str> = []
+    let content = "["
+    for change in review.changes {
+        if !change.path.starts_with(prefix) || change.path.contains("\u{0}") || change.path.contains("//") || change.before == change.after { return .None }
+        for part in change.path.split("/") { if part == "." || part == ".." { return .None } }
+        if paths.contains(change.path) { return .None }
+        if !paths.is_empty() { content.push(",") }
+        paths.push(change.path.clone())
+        content.push("{\"type\":\"diff\",\"path\":${std.json.encode(change.path)},\"oldText\":${std.json.encode(change.before)},\"newText\":${std.json.encode(change.after)}}")
+    }
+    content.push("]")
+    if content.len() > acp.MAX_FRAME_BYTES - 2048 { return .None }
+    .Some(content)
+}
+
+priv fn compare_review(mut adapter: acp.Adapter, session_id: str, review: Review, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    for change in review.changes {
+        match compare_editor_with_cancellation(mut adapter, session_id, SelectedFile { path: change.path.clone(), saved: change.before.clone() }, usage, true, mut reader, mut poller)? {
+            .Matched => (), .Stopped => { return .Stopped }, .Closed => { return .Closed }
+        }
+    }
+    .Matched
+}
+
+priv fn stop_review(mut adapter: acp.Adapter, session_id: str, message: str, usage: Option<Usage>)
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    finish_prompt(mut adapter, session_id, with_usage("$message No saved changes were applied.", usage))?
+}
+
+priv fn await_permission(mut adapter: acp.Adapter, session_id: str, usage: Option<Usage>, mut reader: Reader, mut poller: std.sys.Poller) -> Check
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let started = std.sys.Clock.now()
+    let limit: u64 = 60000000000
+    loop {
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= limit {
+            stop_review(mut adapter, session_id, "The permission request timed out.", usage)?
+            return .Stopped
+        }
+        match poll_active(mut adapter, mut reader, mut poller, limit - elapsed)? {
+            .Waiting | .EditorRead(_) => (),
+            .Permission(true) => { return .Matched },
+            .Permission(false) => {
+                stop_review(mut adapter, session_id, "The permission request was declined or invalid.", usage)?
+                return .Stopped
+            },
+            .Closed => { return .Closed },
+            .Cancel { eof } => {
+                write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
+                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                if eof { return .Closed }
+                return .Stopped
+            }
+        }
+    }
+}
+
+priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, Approval } fails { std.sys.IoError }
+{
+    let .Some(review) = answer.review else {
+        if answer.text.is_empty() {
+            if adapter.fail_prompt(session_id, "The investigation returned no outcome.") is .Some(json) { write_line(json)? }
+            return false
+        }
+        finish_prompt(mut adapter, session_id, answer.text)?
+        return false
+    }
+    let .Some(content) = review_content(root, review) else {
+        stop_review(mut adapter, session_id, "The proposed review is invalid.", answer.usage)?
+        return false
+    }
+    if !adapter.reads_enabled {
+        stop_review(mut adapter, session_id, "The editor must support fs/read_text_file to review saved-file changes.", answer.usage)?
+        return false
+    }
+    match compare_review(mut adapter, session_id, review, answer.usage, mut reader, mut poller)? {
+        .Matched => (), .Stopped => { return false }, .Closed => { return true }
+    }
+    let .Some(request) = adapter.request_permission(content) else {
+        stop_review(mut adapter, session_id, "Could not request permission.", answer.usage)?
+        return false
+    }
+    write_line(request)?
+    match await_permission(mut adapter, session_id, answer.usage, mut reader, mut poller)? {
+        .Matched => (), .Stopped => { return false }, .Closed => { return true }
+    }
+    match compare_review(mut adapter, session_id, review, answer.usage, mut reader, mut poller)? {
+        .Matched => (), .Stopped => { return false }, .Closed => { return true }
+    }
+    loop {
+        match poll_active(mut adapter, mut reader, mut poller, 0)? {
+            .Waiting => { if reader.at == reader.chunk.len() { break } },
+            .EditorRead(_) | .Permission(_) => (),
+            .Closed => { return true },
+            .Cancel { eof } => {
+                write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
+                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                return eof
+            }
+        }
+    }
+    let applied = Approval.apply(review.payload) catch {
+        PromptError { message } => {
+            if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+            return false
+        }
+    }
+    if applied.is_empty() {
+        if adapter.fail_prompt(session_id, "The apply operation returned no outcome. Inspect saved files before retrying.") is .Some(json) { write_line(json)? }
+        return false
+    }
+    finish_prompt(mut adapter, session_id, applied)?
+    false
+}
+
+priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Block>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval } fails { std.sys.IoError }
+{
+    let choice = adapter.model_choice()
+    scope(max_concurrency = 1) {
+        let pending = Option.Some(fork { Prompt.run(blocks, .None, choice)? })
+        defer cancel_pending(move pending)
+        loop {
+            let is_finished = if pending is .Some(task) { task.is_finished() } else { false }
+            if is_finished {
+                let finished = move pending
+                pending = .None
+                let .Some(task) = move finished else { return true }
+                let answer = match std.tasks.Task.join(move task) {
+                    .Ok(result) => result,
+                    .Err(PromptError { message }) => {
+                        if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
+                        return false
+                    }
+                }
+                return approve_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
+            }
+            match poll_active(mut adapter, mut reader, mut poller, 10000000)? {
+                .Waiting | .EditorRead(_) | .Permission(_) => (),
+                .Closed => { return true },
+                .Cancel { eof } => {
+                    let abandoned = move pending
+                    pending = .None
+                    cancel_pending(move abandoned)
+                    write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
+                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
+                    return eof
+                }
+            }
+        }
+    }
+}

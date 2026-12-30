@@ -1,0 +1,19 @@
+namespace acp
+
+pub fn Adapter.request_permission(mut adapter: Adapter, content_json: str) -> Option<str> {
+    if adapter.phase != .Prompting || adapter.pending_permission.is_some() || adapter.pending_read.is_some() { return .None }
+    adapter.read_sequence += 1
+    let id = Id.Text("dyot-permission-${adapter.read_sequence}")
+    adapter.pending_permission = .Some(id.clone())
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${std.json.encode(adapter.session_id)},\"toolCall\":{\"toolCallId\":${id.encode()},\"title\":\"Apply the reviewed saved-file changes\",\"kind\":\"edit\",\"status\":\"pending\",\"content\":$content_json},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Decline\",\"kind\":\"reject_once\"}]}}")
+}
+
+priv fn permission_response(mut adapter: Adapter, node: std.json.DocNode) -> Event {
+    adapter.pending_permission = .None
+    if adapter.phase != .Prompting || !unique_fields(node) || get_string(node, "jsonrpc") != .Some("2.0") || node.get("error").is_some() { return .Permission(false) }
+    let .Some(result) = node.get("result") else { return .Permission(false) }
+    if !unique_fields(result) { return .Permission(false) }
+    let .Some(outcome) = result.get("outcome") else { return .Permission(false) }
+    if !unique_fields(outcome) { return .Permission(false) }
+    .Permission(get_string(outcome, "outcome") == .Some("selected") && get_string(outcome, "optionId") == .Some("allow_once"))
+}

@@ -1,0 +1,36 @@
+namespace acp
+
+test "permission accepts one exact allow once response and revokes on cancel" {
+    let adapter = opened()
+    start_prompt(mut adapter)
+    let .Some(request) = adapter.request_permission("[]") else { assert false; return }
+    assert request.contains("session/request_permission")
+    assert request.contains("\"kind\":\"allow_once\"")
+    assert !request.contains("allow_always")
+    assert adapter.request_permission("[]").is_none()
+    let allowed = r#"{"jsonrpc":"2.0","id":"dyot-permission-1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}"#
+    assert adapter.accept(allowed) is .Permission(true)
+    assert adapter.accept(allowed) is .Ignore
+    adapter.request_permission("[]")
+    adapter.accept(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#)
+    assert adapter.pending_permission.is_none()
+    assert adapter.accept(r#"{"jsonrpc":"2.0","id":"dyot-permission-2","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}"#) is .Ignore
+}
+
+test "permission refuses malformed cancelled unknown and duplicate responses" {
+    for result in [
+        r#"{"outcome":{"outcome":"selected","optionId":"reject_once"}}"#,
+        r#"{"outcome":{"outcome":"cancelled"}}"#,
+        r#"{"outcome":{"outcome":"selected","optionId":"allow_always"}}"#,
+        r#"{"outcome":{"outcome":"selected","optionId":"allow_once","optionId":"reject_once"}}"#,
+        r#"{"outcome":{"outcome":"selected","optionId":"allow_once"},"outcome":{"outcome":"selected","optionId":"allow_once"}}"#,
+        r#"{"outcome":null}"#,
+        r#"{}"#
+    ] {
+        let adapter = opened()
+        start_prompt(mut adapter)
+        adapter.request_permission("[]")
+        assert adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":\"dyot-permission-1\",\"result\":$result}") is .Permission(false)
+        assert adapter.pending_permission.is_none()
+    }
+}

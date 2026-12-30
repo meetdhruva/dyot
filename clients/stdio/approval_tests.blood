@@ -1,0 +1,205 @@
+namespace acpstdio
+
+layer ApplyReviewed: Approval {
+    fn apply(payload: str) -> str {
+        assert payload == "opaque-private-payload"
+        "Applied two reviewed saved-file changes."
+    }
+}
+
+layer NeverApply: Approval {
+    fn apply(payload: str) -> str { assert false; "Unexpected apply" }
+}
+
+priv fn review_answer() -> Answer {
+    Answer {
+        text: "Candidate ready",
+        review: .Some(Review {
+            changes: [
+                Change { path: "/tmp/project/a.blood", before: "first saved", after: "first changed" },
+                Change { path: "/tmp/project/b.blood", before: "second saved", after: "second changed" }
+            ],
+            payload: "opaque-private-payload"
+        })
+    }
+}
+
+priv fn review_adapter() -> acp.Adapter {
+    let adapter = acp.Adapter.new()
+    for line in seed().lines() { if !line.is_empty() { adapter.accept(line) } }
+    adapter.open_session("session-1")
+    adapter.reads_enabled = true
+    adapter.accept(prompt_record())
+    adapter
+}
+
+priv fn read_reply(sequence: u64, text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"dyot-read-$sequence\",\"result\":{\"content\":${std.json.encode(text)}}}\n"
+}
+
+priv fn permission_reply(option: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"dyot-permission-3\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${std.json.encode(option)}}}}\n"
+}
+
+priv fn complete_review(input: str) -> bool
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, Approval } fails { std.sys.IoError }
+{
+    let adapter = review_adapter()
+    let reader = Reader.new()
+    reader.chunk.push_str(input)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    let closed = approve_answer("/tmp/project", mut adapter, "session-1", review_answer(), mut reader, mut poller)?
+    assert adapter.pending_permission.is_none()
+    assert adapter.pending_read.is_none()
+    closed
+}
+
+priv fn first_reads() -> str { "${read_reply(1, "first saved")}${read_reply(2, "second saved")}" }
+
+priv fn all_reads() -> str { "${first_reads()}${permission_reply("allow_once")}${read_reply(4, "first saved")}${read_reply(5, "second saved")}" }
+
+test "multi file approval exposes exact diffs and applies after two buffer rounds" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, ApplyReviewed } {
+        assert !complete_review(all_reads())?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Applied two reviewed saved-file changes.")
+        assert output.contains("\"path\":\"/tmp/project/a.blood\",\"oldText\":\"first saved\",\"newText\":\"first changed\"")
+        assert output.contains("\"path\":\"/tmp/project/b.blood\",\"oldText\":\"second saved\",\"newText\":\"second changed\"")
+        assert output.contains("dyot-read-5")
+        assert !output.contains("opaque-private-payload")
+        assert !output.contains("tokens")
+        assert output.contains("end_turn")
+    }
+}
+
+test "declined permission never applies" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, NeverApply } {
+        assert !complete_review("${first_reads()}${permission_reply("reject_once")}")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("declined or invalid")
+        assert output.contains("No saved changes were applied")
+        assert !output.contains("dyot-read-4")
+    }
+}
+
+test "second file unsaved buffer blocks permission and stale post approval buffer blocks apply" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, NeverApply } {
+        assert !complete_review("${read_reply(1, "first saved")}${read_reply(2, "private unsaved")}")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("editor and saved file differ")
+        assert !output.contains("session/request_permission")
+        assert !output.contains("private unsaved")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, NeverApply } {
+        assert !complete_review("${first_reads()}${permission_reply("allow_once")}${read_reply(4, "first saved")}${read_reply(5, "private changed")}")?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("editor and saved file differ")
+    }
+}
+
+test "buffered cancellation after final validation prevents late apply" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, NeverApply } {
+        let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}"#
+        assert !complete_review("${all_reads()}$cancel\n")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("cancelled")
+        assert output.contains("No saved changes were applied")
+        assert !output.contains("end_turn")
+    }
+}
+
+test "missing editor reads and invalid reviews withhold writes" {
+    let review = Review { changes: [Change { path: "/tmp/project/../outside", before: "x", after: "y" }], payload: "opaque" }
+    assert review_content("/tmp/project", review).is_none()
+    let duplicate = Review { changes: [Change { path: "/tmp/project/a", before: "x", after: "y" }, Change { path: "/tmp/project/a", before: "x", after: "z" }], payload: "opaque" }
+    assert review_content("/tmp/project", duplicate).is_none()
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, NeverApply } {
+        let adapter = review_adapter()
+        adapter.reads_enabled = false
+        let reader = Reader.new()
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        assert !approve_answer("/tmp/project", mut adapter, "session-1", review_answer(), mut reader, mut poller)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("must support fs/read_text_file")
+        assert !output.contains("session/request_permission")
+    }
+}
+
+layer EndedInput: std.sys.Poll {
+    fn open() -> std.sys.Poller { std.sys.test_poller() }
+    fn register(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) {}
+    fn modify(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) {}
+    fn deregister(mut poller: std.sys.Poller, fd: i32) {}
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 { 1 }
+    fn close(mut poller: std.sys.Poller) {}
+}
+
+test "EOF during permission and after final buffer validation prevents apply" {
+    provide { std.sys.Stdio.Capture, EndedInput, std.sys.Clock.Test, NeverApply } {
+        assert complete_review(first_reads())?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("cancelled")
+        assert output.contains("No saved changes were applied")
+    }
+    provide { std.sys.Stdio.Capture, EndedInput, std.sys.Clock.Test, NeverApply } {
+        assert complete_review(all_reads())?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("cancelled")
+        assert output.contains("No saved changes were applied")
+    }
+}
+
+layer AgentInvestigation: Prompt {
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile {
+        assert false
+        SelectedFile { path: "", saved: "" }
+    }
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer {
+        assert expected.is_none()
+        Answer { text: "Investigation completed without selecting a file." }
+    }
+}
+
+test "agent investigation does not select a file even with editor read capability" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, AgentInvestigation, NeverApply } {
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true}}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(prompt_record())
+        serve_agent("/tmp/project", .None)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Investigation completed without selecting a file.")
+        assert output.contains("end_turn")
+        assert !output.contains("fs/read_text_file")
+        assert !output.contains("session/request_permission")
+    }
+}
+
+test "empty investigation outcomes are errors" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, NeverApply } {
+        let adapter = review_adapter()
+        let reader = Reader.new()
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        assert !approve_answer("/tmp/project", mut adapter, "session-1", Answer { text: "" }, mut reader, mut poller)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("returned no outcome")
+        assert !output.contains("end_turn")
+    }
+}
+
+layer EmptyApply: Approval {
+    fn apply(payload: str) -> str { "" }
+}
+
+test "empty apply outcome is an error without claiming no changes" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, EmptyApply } {
+        assert !complete_review(all_reads())?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("apply operation returned no outcome")
+        assert !output.contains("end_turn")
+        assert !output.contains("No saved changes were applied")
+    }
+}
