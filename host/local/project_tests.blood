@@ -5,7 +5,7 @@ priv fn project_pair(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Err
     create_at(dir, "rule_tests.blood", "test \"correct result\" { assert answer() == 42 }")?
 }
 
-priv fn capture_pair(root: str) -> Snapshot needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed } {
+priv fn capture_pair(root: str) -> Snapshot needs { std.os.Libc } fails { Refused, std.os.Errno } {
     capture_project(root, "rule.blood", "rule_tests.blood")?
 }
 
@@ -74,6 +74,31 @@ test "an ambiguous or linked member cannot become a standalone trial" {
         create_at(dir, "package.blood", STANDALONE_PACKAGE)?
         let ambiguous: Option<Snapshot> = try capture_pair(root)
         assert ambiguous.is_none()
+    }
+}
+
+priv fn refused_manifest(root: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let _ = capture_project(root, "rules/rule.blood", "rules/rule_tests.blood") catch {
+        Refused { message } => return message,
+        _ => ?
+    }
+    assert false
+    ""
+}
+
+test "missing and invalid manifests identify their declared member path" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "manifest")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, "workspace.blood", "Workspace { members: [\"rules\"] }")?
+        write_input(dir, ["rules", "rule.blood"], 0, "pub fn answer() -> u64 { 41 }")?
+        let missing = refused_manifest(root)?
+        assert missing.contains("rules/package.blood") && missing.contains("missing")
+        write_input(dir, ["rules", "package.blood"], 0, "Unsupported { }")?
+        let invalid = refused_manifest(root)?
+        assert invalid.contains("rules/package.blood") && invalid.contains("syntax")
     }
 }
 

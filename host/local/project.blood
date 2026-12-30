@@ -54,8 +54,25 @@ priv fn relative_child(prefix: str, name: str) -> str {
     if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
 }
 
+priv fn inaccessible_input(path: str, code: i32) -> Refused {
+    if code == std.os.ENOENT { return Refused { message: "project input $path is missing" } }
+    Refused { message: "cannot read project input $path" }
+}
+
+priv fn read_project_input(dir: std.os.DirFd, prefix: str, name: str) -> str
+    needs { std.os.Libc } fails { Refused }
+{
+    let path = relative_child(prefix, name)
+    if !domain.is_project_path(path) { refuse("project input has an unsupported path")? }
+    read_at(dir, name, MAX_INPUT_BYTES) catch {
+        std.os.Errno { code } => fail inaccessible_input(path, code),
+        std.Malformed => fail Refused { message: "expected valid UTF-8 in $path" },
+        Refused { message } => fail Refused { message: "$message ($path)" }
+    }
+}
+
 priv fn collect_files(dir: std.os.DirFd, prefix: str, mut inputs: Inventory, staged: bool, member_root: bool)
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     let entries = dir.list_dir()?
     inputs.entries += entries.len()
@@ -82,30 +99,39 @@ priv fn collect_files(dir: std.os.DirFd, prefix: str, mut inputs: Inventory, sta
             if !lower.ends_with(".blood") { continue }
         }
         if entry.kind != .File || !domain.is_project_path(path) { refuse("expected a regular project input at a portable path")? }
-        add_input(mut inputs, path, read_at(dir, name, MAX_INPUT_BYTES)?)?
+        add_input(mut inputs, path, read_project_input(dir, prefix, name)?)?
     }
 }
 
 priv fn collect_package(dir: std.os.DirFd, prefix: str, mut inputs: Inventory)
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
-    let manifest = read_at(dir, "package.blood", MAX_INPUT_BYTES)?
-    validate_package(manifest)?
-    add_input(mut inputs, relative_child(prefix, "package.blood"), manifest)?
+    let path = relative_child(prefix, "package.blood")
+    let manifest = read_project_input(dir, prefix, "package.blood")?
+    validate_package(manifest) catch {
+        Refused { message } => fail Refused { message: "$message ($path)" }
+    }
+    add_input(mut inputs, path, manifest)?
     collect_files(dir, prefix, mut inputs, false, true)?
 }
 
 priv fn collect_workspace(dir: std.os.DirFd, mut inputs: Inventory)
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
-    let manifest = read_at(dir, "workspace.blood", MAX_INPUT_BYTES)?
-    let members = workspace_members(manifest)?
+    let manifest = read_project_input(dir, "", "workspace.blood")?
+    let members = workspace_members(manifest) catch {
+        Refused { message } => fail Refused { message: "$message (workspace.blood)" }
+    }
     add_input(mut inputs, "workspace.blood", manifest)?
     for member in members {
-        if !domain.is_project_path(member) { refuse("workspace requires explicit portable member paths")? }
+        if !domain.is_project_path(member) { refuse("workspace.blood requires explicit portable member paths")? }
         let parts = member.split("/")
-        let first = dir.open_dir_at_nofollow(parts[0])?
-        let package_dir = walk(move first, parts, 1, parts.len())?
+        let package_dir = try {
+            let first = dir.open_dir_at_nofollow(parts[0])?
+            walk(move first, parts, 1, parts.len())?
+        } catch {
+            std.os.Errno { code } => fail inaccessible_input(member, code)
+        }
         defer std.os.DirFd.close_quiet(move package_dir)
         collect_package(package_dir, member, mut inputs)?
     }
@@ -116,7 +142,7 @@ priv fn Inventory.sort_files(mut inputs: Inventory) {
 }
 
 pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     if !domain.is_source_path(file, false) || !domain.is_source_path(tests, true) {
         refuse("choose source and regression files under the project root")?
@@ -129,8 +155,10 @@ pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
     let inputs = inventory()
     if workspace && package { refuse("choose a root with a single project manifest")? }
     if lock {
-        let text = read_at(dir, "package.lock", MAX_INPUT_BYTES)?
-        validate_lock(text)?
+        let text = read_project_input(dir, "", "package.lock")?
+        validate_lock(text) catch {
+            Refused { message } => fail Refused { message: "$message (package.lock)" }
+        }
         add_input(mut inputs, "package.lock", text)?
     }
     if workspace {
@@ -138,17 +166,17 @@ pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
     } else if package {
         collect_package(dir, "", mut inputs)?
     } else {
-        if lock || file.contains("/") || tests.contains("/") { refuse("select the Blood project root with its manifest")? }
+        if lock || file.contains("/") || tests.contains("/") { refuse("select a project root containing workspace.blood or package.blood")? }
         add_input(mut inputs, "package.blood", STANDALONE_PACKAGE)?
-        add_input(mut inputs, file, read_at(dir, file, MAX_INPUT_BYTES)?)?
-        add_input(mut inputs, tests, read_at(dir, tests, MAX_INPUT_BYTES)?)?
+        add_input(mut inputs, file, read_project_input(dir, "", file)?)?
+        add_input(mut inputs, tests, read_project_input(dir, "", tests)?)?
     }
     inputs.sort_files()
     let .Some(source_index) = inputs.files.find_index(|input| input.path == file) else {
-        fail Refused { message: "source must belong to the declared project" }
+        fail Refused { message: "source $file must belong to the declared project" }
     }
     let .Some(suite_index) = inputs.files.find_index(|input| input.path == tests) else {
-        fail Refused { message: "regression suite must belong to the declared project" }
+        fail Refused { message: "regression suite $tests must belong to the declared project" }
     }
     let layout: Layout = if workspace { .Workspace } else if package { .Package } else { .Pair }
     Snapshot { source_index, suite_index, files: move inputs.files, layout }
@@ -179,7 +207,7 @@ pub fn Snapshot.confirm_selection(project: Snapshot, original: str, suite: str) 
 }
 
 pub fn Snapshot.confirm_current(project: Snapshot, root: str)
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     let live = capture_project(root, project.files[project.source_index].path, project.files[project.suite_index].path)?
     if live != project {
@@ -189,7 +217,7 @@ pub fn Snapshot.confirm_current(project: Snapshot, root: str)
 }
 
 pub fn Snapshot.confirm_trial(project: Snapshot, directory: str, source: str)
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     let dir = open_root(directory)?
     defer std.os.DirFd.close_quiet(move dir)
@@ -224,7 +252,7 @@ priv fn write_input(dir: std.os.DirFd, parts: Vec<str>, at: u64, source: str)
 }
 
 pub fn Snapshot.stage_trial(project: Snapshot, scratch: str, source: str)
-    -> str needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+    -> str needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     validate_source(source, MAX_INPUT_BYTES)?
     let directory = fresh_directory(scratch)?

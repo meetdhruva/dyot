@@ -20,7 +20,6 @@ priv fn prepare_review(options: dyotcli.Options) -> PreparedReview
         PreparedReview { project: move project, context: move context }
     } catch {
         localfiles.Refused { message } => fail runtime.Rejected { message },
-        std.Malformed => fail runtime.Rejected { message: "project inputs must be valid UTF-8" },
         std.os.Errno { .. } => fail runtime.Rejected { message: "cannot open selected source or test file, manifest, member directory or compiler" },
         _ => ?
     }
@@ -131,7 +130,7 @@ layer Regression(compiler: str, scratch: str, root: str, prepared: PreparedRevie
             }
         } catch {
             localfiles.Refused { message } => fail runtime.Rejected { message },
-            std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "could not stage and confirm local test inputs" },
+            std.os.Errno { .. } => fail runtime.Rejected { message: "could not stage and confirm local test inputs" },
             _ => ?
         }
     }
