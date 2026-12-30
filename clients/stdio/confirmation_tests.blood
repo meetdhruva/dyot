@@ -1,0 +1,161 @@
+namespace acpstdio
+
+layer Confirmed: Confirmation {
+    fn confirm(saved: str) -> str {
+        assert saved == "opaque-saved-result"
+        "The reviewed files were saved and saved-file tests passed."
+    }
+}
+
+layer ConfirmationFailure: Confirmation {
+    fn confirm(saved: str) -> str fails { PromptError } {
+        assert saved == "opaque-saved-result"
+        fail PromptError { message: "The saved test failed. Recovery review: /private/review.json" }
+    }
+}
+
+layer SlowConfirmation: Confirmation needs { std.tasks.Tasks } {
+    fn confirm(saved: str) -> str fails { PromptError } {
+        assert saved == "opaque-saved-result"
+        std.tasks.sleep(std.time.seconds(10)) catch {
+            std.tasks.Cancelled { .. } => fail PromptError { message: "Interrupted verification" }
+        }
+        "Unexpected completion"
+    }
+}
+
+priv fn confirmation_with_input(input: str) -> bool
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, Confirmation } fails { std.sys.IoError }
+{
+    let adapter = review_adapter()
+    let reader = Reader.new()
+    reader.chunk.push_str(input)
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    let closed = confirm_saved(mut adapter, "session-1", "opaque-saved-result", .Some(Usage { input_tokens: 91, output_tokens: 17 }), mut reader, mut poller)?
+    assert adapter.phase == .Idle
+    closed
+}
+
+test "saved confirmation completes without exposing its opaque input" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, Confirmed } {
+        assert !confirmation_with_input("")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("saved-file tests passed")
+        assert output.contains("91 input and 17 output tokens")
+        assert output.contains("end_turn")
+        assert !output.contains("opaque-saved-result")
+        assert !output.contains("session/request_permission")
+    }
+}
+
+test "saved confirmation failure preserves saved state and recovery information" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, ConfirmationFailure } {
+        assert !confirmation_with_input("")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("reviewed files were saved, but saved-file verification failed")
+        assert output.contains("/private/review.json")
+        assert output.contains("91 input and 17 output tokens")
+        assert output.contains("-32603")
+        assert !output.contains("No saved changes were applied")
+        assert !output.contains("end_turn")
+        assert !output.contains("opaque-saved-result")
+    }
+}
+
+test "cancellation interrupts blocked saved verification with truthful saved state" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.tasks.PoolTasks, SlowConfirmation } {
+        let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"session-1"}}"#
+        assert !confirmation_with_input("$cancel\n")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("reviewed files were saved")
+        assert output.contains("verification was interrupted")
+        assert output.contains("Do not retry the save automatically")
+        assert output.contains("91 input and 17 output tokens")
+        assert output.contains("cancelled")
+        assert !output.contains("No saved changes were applied")
+        assert !output.contains("end_turn")
+    }
+}
+
+test "EOF interrupts saved verification without replaying a save" {
+    provide { std.sys.Stdio.Capture, EndedInput, std.tasks.PoolTasks, SlowConfirmation } {
+        assert confirmation_with_input("")?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("verification was interrupted")
+        assert output.contains("cancelled")
+        assert !output.contains("opaque-saved-result")
+    }
+}
+
+layer SavedResult: Approval {
+    fn apply(payload: str) -> str {
+        assert payload == "opaque-private-payload"
+        "opaque-saved-result"
+    }
+}
+
+test "review summary and usage precede permission and confirmation follows save" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, SavedResult, Confirmed } {
+        let adapter = review_adapter()
+        let reader = Reader.new()
+        reader.chunk.push_str(all_reads())
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let answer = review_answer()
+        answer.usage = .Some(Usage { input_tokens: 91, output_tokens: 17 })
+        assert !approve_project_answer("/tmp/project", mut adapter, "session-1", answer, mut reader, mut poller)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        let before_permission = true
+        let summary_seen = false
+        let permission_seen = false
+        for line in output.lines() {
+            if line.contains("Candidate ready") { assert before_permission; summary_seen = true; assert line.contains("91 input and 17 output tokens") }
+            if line.contains("session/request_permission") { assert summary_seen; permission_seen = true; before_permission = false }
+        }
+        assert permission_seen && output.contains("saved-file tests passed")
+        assert !output.contains("opaque-saved-result") && !output.contains("opaque-private-payload")
+    }
+}
+
+layer CancelAfterSave: Approval needs { std.sys.Stdio.CaptureControl } {
+    fn apply(payload: str) -> str {
+        assert payload == "opaque-private-payload"
+        std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session-1\"}}\n")
+        "opaque-saved-result"
+    }
+}
+
+layer AvailableInput: std.sys.Poll needs { std.sys.Stdio.CaptureControl } {
+    fn open() -> std.sys.Poller { std.sys.test_poller() }
+    fn register(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) {}
+    fn modify(mut poller: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) {}
+    fn deregister(mut poller: std.sys.Poller, fd: i32) {}
+    fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 {
+        if std.sys.Stdio.Capture.stdin_left() > 0 { 1 } else { 0 }
+    }
+    fn close(mut poller: std.sys.Poller) {}
+}
+
+test "cancellation arriving after save interrupts final verification without repeating approval" {
+    provide { std.sys.Stdio.Capture, AvailableInput, std.sys.Clock.Test, std.tasks.PoolTasks, CancelAfterSave, SlowConfirmation } {
+        let adapter = review_adapter()
+        let reader = Reader.new()
+        reader.chunk.push_str(all_reads())
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let answer = review_answer()
+        answer.usage = .Some(Usage { input_tokens: 91, output_tokens: 17 })
+        assert !approve_project_answer("/tmp/project", mut adapter, "session-1", answer, mut reader, mut poller)?
+        assert adapter.phase == .Idle
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("reviewed files were saved")
+        assert output.contains("verification was interrupted")
+        assert output.contains("cancelled") && !output.contains("end_turn")
+        assert !output.contains("No saved changes were applied")
+        assert !output.contains("opaque-saved-result")
+        let permission_requests: u64 = 0
+        for line in output.lines() { if line.contains("session/request_permission") { permission_requests += 1 } }
+        assert permission_requests == 1
+    }
+}

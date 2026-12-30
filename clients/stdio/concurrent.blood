@@ -199,7 +199,7 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
 pub fn serve_cancellable(root: str) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot } {
     let adapter = acp.Adapter.new()
-    provide { NoApproval } { serve_adapter(root, mut adapter, false)? }
+    provide { NoApproval, PassthroughConfirmation } { serve_adapter(root, mut adapter, false)? }
 }
 
 @derive(Copy)
@@ -208,10 +208,10 @@ pub struct InvalidMenu {}
 pub fn serve_configured(root: str, menu: Option<acp.ModelMenu>) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt }
     fails { std.sys.IoError, InvalidRoot, InvalidMenu } {
     let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
-    provide { NoApproval } { serve_adapter(root, mut adapter, false)? }
+    provide { NoApproval, PassthroughConfirmation } { serve_adapter(root, mut adapter, false)? }
 }
 
-priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval }
+priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation }
     fails { std.sys.IoError, InvalidRoot } {
     if !root.starts_with("/") || root.contains("\u{0}") { fail InvalidRoot {} }
     let poller = std.sys.Poll.open()?

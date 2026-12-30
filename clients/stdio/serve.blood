@@ -81,3 +81,11 @@ layer NoApproval: Approval {
         fail PromptError { message: "This connection cannot apply a review." }
     }
 }
+
+pub shareable service Confirmation {
+    fn confirm(saved: str) -> str fails { PromptError }
+}
+
+layer PassthroughConfirmation: Confirmation {
+    fn confirm(saved: str) -> str { saved.clone() }
+}

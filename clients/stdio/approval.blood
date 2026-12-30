@@ -5,6 +5,14 @@ pub fn serve_agent(root: str, menu: Option<acp.ModelMenu>)
     fails { std.sys.IoError, InvalidRoot, InvalidMenu }
 {
     let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
+    provide { PassthroughConfirmation } { serve_adapter(root, mut adapter, true)? }
+}
+
+pub fn serve_project_agent(root: str, menu: Option<acp.ModelMenu>)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation }
+    fails { std.sys.IoError, InvalidRoot, InvalidMenu }
+{
+    let .Some(adapter) = acp.Adapter.configured(menu) else { fail InvalidMenu {} }
     serve_adapter(root, mut adapter, true)?
 }
 
@@ -73,7 +81,15 @@ priv fn await_permission(mut adapter: acp.Adapter, session_id: str, usage: Optio
 }
 
 priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, Approval } fails { std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval } fails { std.sys.IoError }
+{
+    provide { PassthroughConfirmation } {
+        approve_project_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
+    }
+}
+
+priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: str, answer: Answer, mut reader: Reader, mut poller: std.sys.Poller) -> bool
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Approval, Confirmation } fails { std.sys.IoError }
 {
     let .Some(review) = answer.review else {
         if answer.text.is_empty() {
@@ -94,6 +110,7 @@ priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, ans
     match compare_review(mut adapter, session_id, review, answer.usage, mut reader, mut poller)? {
         .Matched => (), .Stopped => { return false }, .Closed => { return true }
     }
+    if !answer.text.is_empty() { write_line(acp.encode_text_update(session_id, with_usage(answer.text, answer.usage)))? }
     let .Some(request) = adapter.request_permission(content) else {
         stop_review(mut adapter, session_id, "Could not request permission.", answer.usage)?
         return false
@@ -127,12 +144,11 @@ priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, ans
         if adapter.fail_prompt(session_id, "The apply operation returned no outcome. Inspect saved files before retrying.") is .Some(json) { write_line(json)? }
         return false
     }
-    finish_prompt(mut adapter, session_id, applied)?
-    false
+    confirm_saved(mut adapter, session_id, applied, answer.usage, mut reader, mut poller)?
 }
 
 priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Block>, mut reader: Reader, mut poller: std.sys.Poller) -> bool
-    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval } fails { std.sys.IoError }
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Prompt, Approval, Confirmation } fails { std.sys.IoError }
 {
     let choice = adapter.model_choice()
     scope(max_concurrency = 1) {
@@ -151,7 +167,7 @@ priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, b
                         return false
                     }
                 }
-                return approve_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
+                return approve_project_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
             }
             match poll_active(mut adapter, mut reader, mut poller, 10000000)? {
                 .Waiting | .EditorRead(_) | .Permission(_) => (),
