@@ -102,7 +102,7 @@ pub fn judge_project(project: identity.ProjectInputs, tests: str, changes: Vec<d
     if extensions.len() == changes.len() {
         return CheckResult { verdict: "failed", summary: "Original source with proposed tests failed [$description].${baseline.notes} Candidate was not run because no source edit is staged. Stage a source fix.", evidence: "" }
     }
-    let appended_feedback = ""
+    let appended_feedback = " No tests were added. If requested, append the new tests and check again before finish."
     if !extensions.is_empty() {
         let changed_suites: Vec<str> = []
         for extension in extensions { changed_suites.push(extension.path.clone()) }
