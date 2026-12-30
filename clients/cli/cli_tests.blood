@@ -397,3 +397,108 @@ test "live catalog flags cannot broaden local verify help or version commands" {
     assert text.contains("default model or output budget")
     assert text.contains("/usr/bin/curl")
 }
+
+priv fn named_args(command: str) -> Vec<str> {
+    let args: Vec<str> = [command.clone(), "--root", "/work/demo", "--file", "rules.blood"]
+    if command == "edit" { args = verify_args() }
+    args[0] = command.clone()
+    for value in ["--bind", "work=anthropic:3", "--bind", "home=anthropic", "--connection", "work", "--model", "opaque/model", "--thinking", "high", "--max-output-tokens", "1234"] { args.push(value.clone()) }
+    if command == "run" {
+        args.push("--prompt")
+        args.push("Fix threshold")
+    }
+    move args
+}
+
+test "named inference keeps selected account provider descriptor and controls" {
+    for command in ["run", "acp", "edit"] {
+        let args = named_args(command)
+        let options = parse(args)?
+        assert options.connection == "work" && options.bindings.len() == 2
+        assert options.provider == "anthropic" && options.key_fd == 3
+        assert options.model == "opaque/model" && options.thinking == "high" && options.max_output_tokens == "1234"
+        assert !options.pick
+        for value in ["--catalog", "live"] { args.push(value.clone()) }
+        assert parse(args)?.live_catalog
+    }
+}
+
+test "named inference refuses missing unknown or uncredentialed selection and mixed syntax" {
+    for command in ["run", "acp", "edit"] {
+        let args = named_args(command)
+        for flag in ["--connection", "--provider", "--key-fd", "--port"] {
+            let mixed = args.clone()
+            mixed.push(flag.clone())
+            mixed.push("3")
+            assert (try parse(mixed)).is_err()
+        }
+        for replacement in ["missing", "home", "Work", "work\n"] {
+            let changed = args.clone()
+            for index in 0..changed.len() {
+                if changed[index] == "--connection" { changed[index + 1] = replacement.clone() }
+            }
+            assert (try parse(changed)).is_err()
+        }
+        let missing = Vec.new<str>()
+        for index in 0..args.len() {
+            if args[index] != "--connection" && args[index] != "work" { missing.push(args[index].clone()) }
+        }
+        assert (try parse(missing)).is_err()
+    }
+    assert (try parse(["models", "--connection", "work"])).is_err()
+    for command in ["verify", "check-receipt", "inspect", "--help", "--version"] {
+        assert (try parse([command.clone(), "--bind", "work=anthropic"])).is_err()
+    }
+}
+
+test "named listing enforces offline and selected live descriptor scope" {
+    let offline = parse(["models", "--bind", "work=anthropic", "--bind", "home=anthropic"])?
+    assert offline.bindings.len() == 2 && offline.connection.is_empty() && offline.provider.is_empty()
+    let filtered = parse(["models", "--bind", "work=anthropic", "--connection", "work"])?
+    assert filtered.provider == "anthropic" && filtered.key_fd == -1
+    for binding in ["work=anthropic", "work=anthropic:3"] {
+        let selected = parse(["models", "--bind", binding.clone(), "--connection", "work", "--catalog", "live"])?
+        assert selected.connection == "work" && selected.live_catalog
+        assert (try parse(["models", "--bind", binding.clone(), "--catalog", "live"])).is_err()
+    }
+    assert (try parse(["models", "--bind", "work=anthropic:3"])).is_err()
+    assert (try parse(["models", "--bind", "work=anthropic:3", "--connection", "work"])).is_err()
+    assert (try parse(["models", "--bind", "work=anthropic:3", "--bind", "home=anthropic:4", "--connection", "work", "--catalog", "live"])).is_err()
+    assert (try parse(["models", "--bind", "work=anthropic", "--connection", "missing"])).is_err()
+}
+
+test "interactive picking is explicit edit only and excludes inference controls" {
+    let args = verify_args()
+    args[0] = "edit"
+    for value in ["--bind", "work=anthropic:3", "--bind", "home=anthropic", "--pick"] { args.push(value.clone()) }
+    let selected = parse(args)?
+    assert selected.pick && selected.connection.is_empty() && selected.provider.is_empty() && selected.key_fd == -1
+    for flag in ["--connection", "--model", "--thinking", "--max-output-tokens", "--catalog", "--provider", "--key-fd", "--port"] {
+        let mixed = args.clone()
+        mixed.push(flag.clone())
+        mixed.push(if flag == "--catalog" { "live" } else { "3" })
+        assert (try parse(mixed)).is_err()
+    }
+    let repeated = args.clone()
+    repeated.push("--pick")
+    assert (try parse(repeated)).is_err()
+    for command in ["run", "acp", "models", "verify"] {
+        let changed = args.clone()
+        changed[0] = command.clone()
+        assert (try parse(changed)).is_err()
+    }
+    for binding in ["work=anthropic", "work=anthropic:3"] {
+        let changed = verify_args()
+        changed[0] = "edit"
+        changed.push("--bind")
+        changed.push(binding.clone())
+        changed.push("--pick")
+        assert (try parse(changed)).is_ok() == binding.contains(":3")
+    }
+    let missing = verify_args()
+    missing[0] = "edit"
+    missing.push("--pick")
+    assert (try parse(missing)).is_err()
+    assert help("catalog").contains("--bind NAME=PROVIDER[:FD]")
+    assert help("catalog").contains("--pick")
+}

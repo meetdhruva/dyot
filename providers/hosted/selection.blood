@@ -44,13 +44,20 @@ pub enum Thinking { Default, Off, None, Low, Medium, High, Xhigh, Max }
 
 pub struct Preferences {
     provider: str
+    connection: str = ""
     model: str = ""
     thinking: str = ""
     max_output_tokens: str = ""
 }
 
+@derive(std.Eq)
+pub struct Connection {
+    route: Route
+    name: str = ""
+}
+
 pub struct Selection {
-    priv route: Route
+    priv connection: Connection
     priv protocol: Protocol
     priv model: str
     priv thinking: Thinking
@@ -60,11 +67,12 @@ pub struct Selection {
 pub struct InvalidSelection { message: str }
 pub struct CatalogError { message: str }
 
-pub fn Selection.route(selection: Selection) -> Route { selection.route }
-pub fn Selection.provider_id(selection: Selection) -> str { selection.route.provider_id() }
+pub fn Selection.connection(selection: Selection) -> Connection { selection.connection.clone() }
+pub fn Selection.route(selection: Selection) -> Route { selection.connection.route }
+pub fn Selection.provider_id(selection: Selection) -> str { selection.route().provider_id() }
 pub fn Selection.protocol(selection: Selection) -> Protocol { selection.protocol }
 pub fn Selection.protocol_id(selection: Selection) -> str { selection.protocol.id() }
-pub fn Selection.completion_path(selection: Selection) -> CompletionPath fails { InvalidSelection } { selection.route.completion_path(selection.protocol)? }
+pub fn Selection.completion_path(selection: Selection) -> CompletionPath fails { InvalidSelection } { selection.route().completion_path(selection.protocol)? }
 pub fn Selection.model_id(selection: Selection) -> str { selection.model.clone() }
 pub fn Selection.thinking_mode(selection: Selection) -> Thinking { selection.thinking }
 pub fn Selection.output_limit(selection: Selection) -> u64 { selection.max_output_tokens }
@@ -206,11 +214,23 @@ priv fn check_model(model: Model, thinking: Thinking, limit: u64) fails { Invali
     }
 }
 
+pub fn validate_provider(provider: str) fails { InvalidSelection } {
+    let _ = provider_for(provider)?
+}
+
+priv fn connection_for(provider: Provider, name: str) -> Connection fails { InvalidSelection } {
+    if !name.is_empty() && !inference.is_connection_name(name) {
+        fail InvalidSelection { message: "Invalid connection name." }
+    }
+    Connection { route: provider.route, name: name.clone() }
+}
+
 priv fn bind(provider: Provider, model: Model, preferences: Preferences) -> Selection fails { InvalidSelection } {
     let thinking = if preferences.thinking.is_empty() { model.default_thinking } else { select_thinking(model.protocol, preferences.thinking)? }
     let limit = select_output_limit(preferences.max_output_tokens)?
     check_model(model, thinking, limit)?
-    Selection { route: provider.route, protocol: model.protocol, model: model.id.clone(), thinking, max_output_tokens: limit }
+    let connection = connection_for(provider, preferences.connection)?
+    Selection { connection, protocol: model.protocol, model: model.id.clone(), thinking, max_output_tokens: limit }
 }
 
 pub fn resolve(preferences: Preferences) -> Selection fails { InvalidSelection } {

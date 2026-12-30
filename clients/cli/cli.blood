@@ -11,6 +11,9 @@ pub struct Options {
     file: str,
     model: str,
     provider: str,
+    connection: str,
+    bindings: Vec<inference.Binding>,
+    pick: bool,
     live_catalog: bool,
     thinking: str,
     max_output_tokens: str,
@@ -59,7 +62,8 @@ priv fn allows(mode: Mode, flag: str) -> bool {
     match flag {
         "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
-        "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
+        "--pick" => mode == .Edit,
+        "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
         "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
         "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
@@ -68,7 +72,7 @@ priv fn allows(mode: Mode, flag: str) -> bool {
 }
 
 pub fn parse(args: [str]) -> Options fails { Invalid } {
-    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", live_catalog: false, thinking: "", max_output_tokens: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
+    let options = Options { mode: .Help, root: "", file: "", model: "", provider: "", connection: "", bindings: [], pick: false, live_catalog: false, thinking: "", max_output_tokens: "", key_fd: -1, port: inference.DEFAULT_LOOPBACK_PORT, prompt: "", tests: "", compiler: "", scratch: "", output: "" }
     if args.is_empty() { return move options }
     options.mode = match args[0] {
         "--help" => .Help,
@@ -86,13 +90,19 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if args.len() != 1 { fail Invalid { message: "--help and --version accept no arguments." } }
         return move options
     }
-    let descriptor_error = "--key-fd must be a decimal descriptor from ${inference.MIN_KEY_FD} through ${inference.MAX_KEY_FD}."
     let seen = Vec.new<str>()
+    let binding_values = Vec.new<str>()
     let index: u64 = 1
     while index < args.len() {
         let flag = args[index]
         if !allows(options.mode, flag) { fail Invalid { message: "Unexpected flag. Use --help." } }
-        if seen.contains(flag) { fail Invalid { message: "Each flag may appear only once." } }
+        if flag != "--bind" && seen.contains(flag) { fail Invalid { message: "Each flag may appear only once." } }
+        if flag == "--pick" {
+            options.pick = true
+            seen.push(flag.clone())
+            index = index + 1
+            continue
+        }
         if index + 1 == args.len() { fail Invalid { message: "A flag is missing its required value." } }
         let value = args[index + 1]
         if value.is_empty() || has_controls(value) { fail Invalid { message: "Flag values must be nonempty and contain no control characters." } }
@@ -100,6 +110,8 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--root" => options.root = value.clone(),
             "--file" => options.file = value.clone(),
             "--model" => options.model = value.clone(),
+            "--bind" => binding_values.push(value.clone()),
+            "--connection" => options.connection = value.clone(),
             "--provider" => options.provider = value.clone(),
             "--catalog" => {
                 if value != "live" { fail Invalid { message: "--catalog accepts only live." } }
@@ -108,12 +120,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--thinking" => options.thinking = value.clone(),
             "--max-output-tokens" => options.max_output_tokens = value.clone(),
             "--key-fd" => {
-                for byte in std.bytes.of_str(value) {
-                    if !std.text.is_ascii_digit(byte) { fail Invalid { message: descriptor_error.clone() } }
-                }
-                let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail Invalid { message: descriptor_error.clone() } } }
-                if descriptor < inference.MIN_KEY_FD.to_u64() || descriptor > inference.MAX_KEY_FD.to_u64() { fail Invalid { message: descriptor_error.clone() } }
-                options.key_fd = descriptor.to_i32()
+                options.key_fd = inference.parse_key_fd(value) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
             },
             "--port" => {
                 for byte in std.bytes.of_str(value) {
@@ -133,14 +140,42 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         seen.push(flag.clone())
         index = index + 2
     }
+    options.bindings = inference.parse_bindings(binding_values) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
+    let named = !options.bindings.is_empty()
+    if named && (seen.contains("--provider") || seen.contains("--key-fd") || seen.contains("--port")) {
+        fail Invalid { message: "Named connections exclude --provider, --key-fd and --port." }
+    }
+    if !named && (seen.contains("--connection") || options.pick) { fail Invalid { message: "Connection selection requires --bind." } }
+    if options.pick {
+        for flag in ["--connection", "--model", "--thinking", "--max-output-tokens", "--catalog", "--provider", "--key-fd", "--port"] {
+            if seen.contains(flag) { fail Invalid { message: "--pick excludes explicit inference selection and controls." } }
+        }
+        let available = false
+        for binding in options.bindings {
+            if binding.key_fd != -1 { available = true }
+        }
+        if !available { fail Invalid { message: "--pick requires at least one connection with a descriptor." } }
+    } else if named && (options.mode != .Models || options.live_catalog || seen.contains("--connection")) {
+        if !seen.contains("--connection") { fail Invalid { message: "Named inference and live catalogs require --connection." } }
+        let selected = inference.binding_index(options.bindings, options.connection) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
+        options.provider = options.bindings[selected].provider.clone()
+        options.key_fd = options.bindings[selected].key_fd
+        if options.mode != .Models && options.key_fd == -1 { fail Invalid { message: "Named inference requires the selected connection's descriptor." } }
+    }
     if options.mode == .Models {
-        if options.live_catalog {
+        if named {
+            for binding in options.bindings {
+                if binding.key_fd != -1 && (!options.live_catalog || binding.name != options.connection) {
+                    fail Invalid { message: "Model listing permits only the selected live connection's descriptor." }
+                }
+            }
+        } else if options.live_catalog {
             if !seen.contains("--provider") { fail Invalid { message: "Live catalog inspection requires --provider." } }
         } else if seen.contains("--key-fd") { fail Invalid { message: "Credential input requires an explicit live catalog lookup." } }
         return move options
     }
-    if options.live_catalog && (!seen.contains("--provider") || !seen.contains("--key-fd") || !seen.contains("--model")) {
-        fail Invalid { message: "Live catalog inference requires --provider, --key-fd and an explicit --model." }
+    if options.live_catalog && (options.provider.is_empty() || options.key_fd == -1 || !seen.contains("--model")) {
+        fail Invalid { message: "Live catalog inference requires a provider, credential descriptor and explicit --model." }
     }
     for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output"] {
         let required = allows(options.mode, flag) && !(flag == "--prompt" && options.mode == .Edit)
@@ -150,10 +185,10 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     if options.mode == .Inspect { return move options }
     if !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
     if options.mode is .Run | .Edit | .Acp {
-        let hosted = seen.contains("--provider") || seen.contains("--key-fd")
+        let hosted = named || seen.contains("--provider") || seen.contains("--key-fd")
         if hosted {
             if seen.contains("--port") { fail Invalid { message: "--port applies only to local model selection." } }
-            if !seen.contains("--provider") || !seen.contains("--key-fd") { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
+            if !named && (!seen.contains("--provider") || !seen.contains("--key-fd")) { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
         } else {
             if seen.contains("--thinking") || seen.contains("--max-output-tokens") { fail Invalid { message: "Thinking and output-token controls require a hosted provider." } }
             if !seen.contains("--model") { fail Invalid { message: "Select a hosted provider with --key-fd or a local model with --model." } }

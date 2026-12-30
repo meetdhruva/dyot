@@ -1,0 +1,53 @@
+namespace inference
+
+pub const MAX_BINDINGS: u64 = 32
+pub const MAX_CONNECTION_NAME_BYTES: u64 = 32
+
+pub struct Binding { name: str, provider: str, key_fd: i32 }
+pub struct InvalidBinding { message: str }
+
+pub fn is_connection_name(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_CONNECTION_NAME_BYTES || value.byte(0) < 97 || value.byte(0) > 122 { return false }
+    for byte in std.bytes.of_str(value) {
+        if !(byte >= 97 && byte <= 122) && !std.text.is_ascii_digit(byte) && byte != 45 { return false }
+    }
+    true
+}
+
+pub fn parse_key_fd(value: str) -> i32 fails { InvalidBinding } {
+    let message = "A key descriptor must be a decimal integer from ${MIN_KEY_FD} through ${MAX_KEY_FD}."
+    if value.is_empty() { fail InvalidBinding { message: move message } }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(byte) { fail InvalidBinding { message: move message } }
+    }
+    let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail InvalidBinding { message: move message } } }
+    if descriptor < MIN_KEY_FD.to_u64() || descriptor > MAX_KEY_FD.to_u64() { fail InvalidBinding { message: move message } }
+    descriptor.to_i32()
+}
+
+pub fn parse_bindings(values: [str]) -> Vec<Binding> fails { InvalidBinding } {
+    if values.len() > MAX_BINDINGS { fail InvalidBinding { message: "At most ${MAX_BINDINGS} named connections may be bound." } }
+    let bindings = Vec.new<Binding>()
+    for value in values {
+        if value.len() > 128 { fail InvalidBinding { message: "A binding must use name=provider or name=provider:fd." } }
+        let assignment = value.split("=")
+        if assignment.len() != 2 || !is_connection_name(assignment[0]) { fail InvalidBinding { message: "A binding must use a valid connection name and provider." } }
+        let destination = assignment[1].split(":")
+        if destination.len() > 2 || !is_connection_name(destination[0]) { fail InvalidBinding { message: "A binding must use a valid provider identifier and optional descriptor." } }
+        let descriptor = if destination.len() == 2 { parse_key_fd(destination[1])? } else { -1 }
+        for binding in bindings {
+            if binding.name == assignment[0] { fail InvalidBinding { message: "Each connection name must be unique." } }
+            if descriptor != -1 && binding.key_fd == descriptor { fail InvalidBinding { message: "Each named credential descriptor must be unique." } }
+        }
+        bindings.push(Binding { name: assignment[0].clone(), provider: destination[0].clone(), key_fd: descriptor })
+    }
+    move bindings
+}
+
+pub fn binding_index(bindings: [Binding], name: str) -> u64 fails { InvalidBinding } {
+    if !is_connection_name(name) { fail InvalidBinding { message: "The selected connection name is invalid." } }
+    for index in 0..bindings.len() {
+        if bindings[index].name == name { return index }
+    }
+    fail InvalidBinding { message: "The selected connection is not bound." }
+}

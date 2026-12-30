@@ -3,6 +3,7 @@ namespace dyot
 priv fn preferences(options: dyotcli.Options) -> hosted.Preferences {
     hosted.Preferences {
         provider: options.provider.clone()
+        connection: options.connection.clone()
         model: options.model.clone()
         thinking: options.thinking.clone()
         max_output_tokens: options.max_output_tokens.clone()
@@ -13,22 +14,35 @@ priv fn list_models(options: dyotcli.Options) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.os.Libc }
     fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
-    if !options.live_catalog { return hosted.describe(options.provider)? }
+    if !options.live_catalog {
+        if options.bindings.is_empty() { return hosted.describe(options.provider)? }
+        let listing = ""
+        for binding in options.bindings {
+            if !options.connection.is_empty() && options.connection != binding.name { continue }
+            if !listing.is_empty() { listing.push("\n") }
+            listing.push("Connection ${binding.name}   --connection ${binding.name}\n")
+            listing.push(hosted.describe(binding.provider)?)
+        }
+        return listing
+    }
     let route = hosted.catalog_route(options.provider, options.key_fd >= inference.MIN_KEY_FD)?
     let body = if route.catalog_requires_key() {
-        let account = inferencehttp.read_account(route, options.key_fd)?
+        let connection = hosted.Connection { route, name: options.connection.clone() }
+        let account = inferencehttp.read_account(connection, options.key_fd, options.bindings)?
         account.catalog()?
     } else {
         inferencehttp.public_catalog(route)?
     }
-    hosted.describe_live(route, body)?
+    let listing = hosted.describe_live(route, body)?
+    if options.connection.is_empty() { return listing }
+    "Connection ${options.connection}   ${route.provider_id()}\n$listing"
 }
 
-priv fn start_session(plan: hosted.Plan, key_fd: i32) -> inferencehttp.Session
+priv fn start_session(plan: hosted.Plan, options: dyotcli.Options) -> inferencehttp.Session
     needs { std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
     fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
-    let account = inferencehttp.read_account(plan.route(), key_fd)?
+    let account = inferencehttp.read_account(plan.connection(), options.key_fd, options.bindings)?
     let selection = match plan {
         .Ready(known) => known.clone()
         .Discover(query) => query.select(account.catalog()?)?

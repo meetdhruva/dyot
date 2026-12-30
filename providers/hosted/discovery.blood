@@ -1,7 +1,7 @@
 namespace hosted
 
 pub struct LiveQuery {
-    priv provider: Provider
+    priv connection: Connection
     priv model: str
     priv thinking: Option<Thinking>
     priv max_output_tokens: u64
@@ -9,12 +9,14 @@ pub struct LiveQuery {
 
 pub enum Plan { Ready(Selection), Discover(LiveQuery) }
 
-pub fn Plan.route(plan: Plan) -> Route {
+pub fn Plan.connection(plan: Plan) -> Connection {
     match plan {
-        .Ready(selection) => selection.route()
-        .Discover(query) => query.provider.route
+        .Ready(selection) => selection.connection()
+        .Discover(query) => query.connection.clone()
     }
 }
+
+pub fn Plan.route(plan: Plan) -> Route { plan.connection().route }
 
 pub fn Route.catalog_requires_key(route: Route) -> bool {
     match route {
@@ -63,7 +65,8 @@ pub fn prepare(preferences: Preferences, live: bool) -> Plan fails { InvalidSele
             if model.id == id { check_model(model, thinking.unwrap_or(model.default_thinking), limit)? }
         }
     }
-    .Discover(LiveQuery { provider: move provider, model: id.clone(), thinking, max_output_tokens: limit })
+    let connection = connection_for(provider, preferences.connection)?
+    .Discover(LiveQuery { connection, model: id.clone(), thinking, max_output_tokens: limit })
 }
 
 priv fn read_catalog(route: Route, body: str) -> Vec<Model> fails { CatalogError } {
@@ -73,20 +76,20 @@ priv fn read_catalog(route: Route, body: str) -> Vec<Model> fails { CatalogError
 }
 
 pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { InvalidSelection, CatalogError } {
-    let route = query.provider.route
+    let route = query.connection.route
     for model in read_catalog(route, body)? {
         if model.id != query.model { continue }
         let thinking = query.thinking.unwrap_or(model.default_thinking)
         check_model(model, thinking, query.max_output_tokens)?
         return Selection {
-            route
+            connection: query.connection.clone()
             protocol: model.protocol
             model: model.id.clone()
             thinking
             max_output_tokens: query.max_output_tokens
         }
     }
-    fail InvalidSelection { message: "The selected ID is absent or incompatible. Inspect dyot models --provider ${query.provider.id} --catalog live." }
+    fail InvalidSelection { message: "The selected ID is absent or incompatible. Inspect the selected connection with dyot models --catalog live." }
 }
 
 pub fn describe_live(route: Route, body: str) -> str fails { CatalogError } {

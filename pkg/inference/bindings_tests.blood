@@ -1,0 +1,48 @@
+namespace inference
+
+test "connection registry preserves accounts and optional descriptors" {
+    let bindings = parse_bindings(["work=anthropic:3", "home=anthropic", "go=opencode-go:1023"])?
+    assert bindings.len() == 3
+    assert bindings[0].name == "work" && bindings[0].provider == "anthropic" && bindings[0].key_fd == 3
+    assert bindings[1].provider == "anthropic" && bindings[1].key_fd == -1
+    assert binding_index(bindings, "home")? == 1
+    assert (try binding_index(bindings, "missing")).is_err()
+    assert parse_bindings([])?.is_empty()
+}
+
+test "connection names accept only bounded lowercase portable identifiers" {
+    for value in ["a", "work-2", "abcdefghijklmnopqrstuvwxyz123456"] { assert is_connection_name(value) }
+    for value in ["", "A", "1a", "-a", "a_b", "a.b", "a/b", "é", "a\n", "a\u{85}", "abcdefghijklmnopqrstuvwxyz1234567"] {
+        assert !is_connection_name(value)
+        assert (try parse_bindings(["${value}=anthropic"])).is_err()
+        assert (try binding_index([], value)).is_err()
+    }
+}
+
+test "registry rejects malformed duplicate and excessive declarations without echo" {
+    for value in ["sensitive-example-value", "sensitive-example-value=", "sensitive-example-value=anthropic:", "sensitive-example-value=anthropic:2", "sensitive-example-value=anthropic:1024", "sensitive-example-value=anthropic:3:4", "sensitive-example-value=anthropic=3", "sensitive-example-value=UPPER:3", "sensitive-example-value=anthropic:\n3"] {
+        match try parse_bindings([value.clone()]) {
+            .Ok(_) => assert false,
+            .Err(error) => assert !error.message.contains("sensitive-example-value")
+        }
+    }
+    assert (try parse_bindings(["work=anthropic:3", "work=opencode-go:4"])).is_err()
+    assert (try parse_bindings(["work=anthropic:3", "home=opencode-go:0003"])).is_err()
+    let values = Vec.new<str>()
+    for index in 0..MAX_BINDINGS { values.push("account-${index}=anthropic") }
+    assert parse_bindings(values)?.len() == MAX_BINDINGS
+    values.push("extra=anthropic")
+    assert (try parse_bindings(values)).is_err()
+    let oversized = "a"
+    for index in 0..129 { oversized.push("a") }
+    assert (try parse_bindings([oversized])).is_err()
+}
+
+test "registry descriptor parsing shares exact decimal bounds" {
+    for descriptor in 0u64..=1024 {
+        assert (try parse_bindings(["work=anthropic:${descriptor}"])).is_ok() == (descriptor >= 3 && descriptor <= 1023)
+    }
+    for value in ["", "-1", "+3", "3.0", "0x3", " 3", "3 ", "18446744073709551616"] {
+        assert (try parse_key_fd(value)).is_err()
+    }
+}

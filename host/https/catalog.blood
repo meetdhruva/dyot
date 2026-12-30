@@ -10,7 +10,7 @@ priv fn get_catalog(route: hosted.Route, key: str) -> str
 pub fn Account.catalog(account: Account) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
 {
-    get_catalog(account.route, account.key)?
+    get_catalog(account.connection.route, account.key)?
 }
 
 pub fn public_catalog(route: hosted.Route) -> str

@@ -56,7 +56,7 @@ test "anonymous catalog exchange accepts empty key but account reflection still 
 test "account sessions reject a mismatched route and retain the account for fresh sessions" {
     provide { std.os.Libc, std.sys.ProcSys, std.sys.Host, std.tasks.PoolTasks } {
         let raw = dummy_credential_pipe("dummy-account-token")?
-        let account = read_account(.OpenCodeGo, raw)?
+        let account = read_account(hosted.Connection { route: .OpenCodeGo }, raw, [])?
         assert (try std.os.fcntl_nonblocking(raw, true)).is_err()
         let wrong = hosted.resolve(hosted.Preferences { provider: "anthropic" })?
         let .Err(error) = try account.open_session(wrong) else { assert false; return }
@@ -64,10 +64,10 @@ test "account sessions reject a mismatched route and retain the account for fres
         let selected = hosted.resolve(hosted.Preferences { provider: "opencode-go" })?
         let first = account.open_session(selected)?
         let second = account.open_session(selected)?
-        assert first.selection.route() == account.route
-        assert second.selection.route() == account.route
+        assert first.selection.route() == account.connection.route
+        assert second.selection.route() == account.connection.route
         assert first.session_id != second.session_id
         assert first.key == account.key && second.key == account.key
-        assert request_headers(account.route, account.key)? == request_headers(.OpenCodeGo, "")?
+        assert request_headers(account.connection.route, account.key)? == request_headers(.OpenCodeGo, "")?
     }
 }

@@ -83,33 +83,35 @@ priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedRevi
     0
 }
 
-priv fn run(options: dyotcli.Options) -> u8
+priv fn run(move launch: dyotcli.Options) -> u8
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
-    if options.mode == .Help {
+    if launch.mode == .Help {
         print_result(dyotcli.help(hosted.describe("")?))?
         return 0
     }
-    if options.mode == .Models {
-        print_result(list_models(options)?)?
+    for binding in launch.bindings { hosted.validate_provider(binding.provider)? }
+    if launch.mode == .Models {
+        print_result(list_models(launch)?)?
         return 0
     }
-    if options.mode == .Version {
+    if launch.mode == .Version {
         print_result("dyot ${identity.VERSION}")?
         return 0
     }
-    if options.mode == .Inspect {
+    if launch.mode == .Inspect {
         let queries = runtime.read_queries(read_document("inspection request", runtime.MAX_QUERY_BYTES)?)?
-        print_result(inspect_project(options.root, queries)?)?
+        print_result(inspect_project(launch.root, queries)?)?
         return 0
     }
+    validate_paths(launch)?
+    let options = if launch.pick { pick_model(move launch)? } else { move launch }
     let selected: Option<hosted.Plan> = if options.provider.is_empty() {
         .None
     } else {
         .Some(hosted.prepare(preferences(options), options.live_catalog)?)
     }
-    validate_paths(options)?
     if options.mode == .CheckReceipt {
         let input = read_document("receipt", runtime.MAX_RECEIPT_BYTES)?
         check_receipt(options, input)?
@@ -127,7 +129,7 @@ priv fn run(options: dyotcli.Options) -> u8
                 return request_proposal(options, prepared)?
             }
         }
-        let session = start_session(plan, options.key_fd)?
+        let session = start_session(plan, options)?
         provide { HostedModel(session) } {
             request_proposal(options, prepared)?
         }
@@ -143,7 +145,7 @@ pub fn main() -> u8 {
                 return 2
             }
         }
-        run(options) catch {
+        run(move options) catch {
             hosted.InvalidSelection { message } => {
                 std.sys.Stdio.eprintln("dyot: $message")
                 2
