@@ -1,51 +1,72 @@
 namespace hosted
 
 pub struct LiveQuery {
-    priv provider: Provider
+    priv connection: Connection
     priv model: str
-    priv thinking: Thinking
+    priv thinking: Option<inference.Thinking>
     priv max_output_tokens: u64
 }
 
 pub enum Plan { Ready(Selection), Discover(LiveQuery) }
 
-pub fn Plan.route(plan: Plan) -> Route {
+pub fn Plan.connection(plan: Plan) -> Connection {
     match plan {
-        .Ready(selection) => selection.route()
-        .Discover(query) => query.provider.route
+        .Ready(selection) => selection.connection()
+        .Discover(query) => query.connection.clone()
     }
 }
+
+pub fn Plan.route(plan: Plan) -> Route { plan.connection().route }
 
 pub fn Route.catalog_requires_key(route: Route) -> bool {
     match route {
         .OpenCodeGo => false
-        .Anthropic => true
+        .Anthropic | .OpenAI => true
     }
 }
 
 pub fn catalog_route(provider: str, has_credential: bool) -> Route fails { InvalidSelection } {
     let route = provider_for(provider)?.route
     if route.catalog_requires_key() != has_credential {
-        if has_credential { fail InvalidSelection { message: "This model catalog is public. Omit --key-fd." } }
-        fail InvalidSelection { message: "This model catalog requires a credential pipe. Supply --key-fd." }
+        if has_credential { fail InvalidSelection { message: "This catalog is public. Omit the credential descriptor for this lookup." } }
+        fail InvalidSelection { message: "This catalog requires a credential pipe. Use --bind NAME=PROVIDER:FD for a named connection or --key-fd FD with --provider." }
     }
     route
+}
+
+priv fn live_protocol(provider: Provider, id: str) -> inference.Protocol fails { InvalidSelection } {
+    if valid_model_id(id) {
+        for model in provider.models {
+            if model.id == id { return model.protocol }
+        }
+        if provider.route == .OpenCodeGo {
+            if id.starts_with(GO_MODEL_PREFIX) && id.len() > GO_MODEL_PREFIX.len() { return .ChatCompletions }
+            if id.starts_with(GO_HAIKU_PREFIX) && id.len() > GO_HAIKU_PREFIX.len() { return .Messages }
+        }
+        if provider.route == .Anthropic {
+            for line in ["haiku", "sonnet", "opus"] {
+                let prefix = "${ANTHROPIC_MODEL_PREFIX}$line-"
+                if id.starts_with(prefix) && id.len() > prefix.len() { return .Messages }
+            }
+        }
+    }
+    fail InvalidSelection { message: "A live lookup requires a compatible --model ID for this provider." }
 }
 
 pub fn prepare(preferences: Preferences, live: bool) -> Plan fails { InvalidSelection } {
     if !live { return .Ready(resolve(preferences)?) }
     let provider = provider_for(preferences.provider)?
     let id = preferences.model
-    let prefix = match provider.route {
-        .OpenCodeGo => GO_MODEL_PREFIX
-        .Anthropic => ANTHROPIC_MODEL_PREFIX
-    }
-    if !valid_model_id(id) || !id.starts_with(prefix) || id.len() == prefix.len() {
-        fail InvalidSelection { message: "A live lookup requires a compatible --model ID for this provider." }
-    }
-    let thinking = select_thinking(provider, preferences.thinking)?
+    let protocol = live_protocol(provider, id)?
+    let thinking: Option<inference.Thinking> = if preferences.thinking.is_empty() { .None } else { .Some(select_thinking(protocol, preferences.thinking)?) }
     let limit = select_output_limit(preferences.max_output_tokens)?
-    .Discover(LiveQuery { provider: move provider, model: id.clone(), thinking, max_output_tokens: limit })
+    if protocol == .Responses {
+        for model in provider.models {
+            if model.id == id { check_model(model, thinking.unwrap_or(model.default_thinking), limit)? }
+        }
+    }
+    let connection = connection_for(provider, preferences.connection)?
+    .Discover(LiveQuery { connection, model: id.clone(), thinking, max_output_tokens: limit })
 }
 
 priv fn read_catalog(route: Route, body: str) -> Vec<Model> fails { CatalogError } {
@@ -55,25 +76,28 @@ priv fn read_catalog(route: Route, body: str) -> Vec<Model> fails { CatalogError
 }
 
 pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { InvalidSelection, CatalogError } {
-    let route = query.provider.route
+    let route = query.connection.route
     for model in read_catalog(route, body)? {
         if model.id != query.model { continue }
-        check_model(model, query.thinking, query.max_output_tokens)?
+        let thinking = query.thinking.unwrap_or(model.default_thinking)
+        check_model(model, thinking, query.max_output_tokens)?
         return Selection {
-            route
+            connection: query.connection.clone()
+            live_catalog: true
+            protocol: model.protocol
             model: model.id.clone()
-            thinking: query.thinking
+            thinking
             max_output_tokens: query.max_output_tokens
         }
     }
-    fail InvalidSelection { message: "The selected ID is absent or incompatible. Inspect dyot models --provider ${query.provider.id} --catalog live." }
+    fail InvalidSelection { message: "The selected ID is absent or incompatible. Inspect the selected connection with dyot models --catalog live." }
 }
 
 pub fn describe_live(route: Route, body: str) -> str fails { CatalogError } {
     let text = "Compatible models from this lookup. Select an exact ID with --model.\n"
     for model in read_catalog(route, body)? {
-        let required = if route == .OpenCodeGo && !model.modes.contains(Thinking.Off) { " (required)" } else { "" }
-        text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens 1..${model.max_output_tokens}\n")
+        let required = if model.protocol == .ChatCompletions && !model.modes.contains(inference.Thinking.Off) { " (required)" } else { "" }
+        text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens ${model.protocol.minimum_output_tokens()}..${model.max_output_tokens}   (${model.protocol.id()}, ${default_thinking_label(model)})\n")
     }
     text.push("The default output limit is $DEFAULT_OUTPUT_TOKENS, including thinking. Account access may vary.\n")
     text

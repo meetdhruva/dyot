@@ -20,8 +20,8 @@ test "future DeepSeek model is compatible without granting endpoint authority" {
     let models = compatible_models(.OpenCodeGo, go_catalog([synthetic_go()]))?
     assert models.len() == 1
     assert models[0].id == "deepseek-next"
-    assert models[0].modes == [Thinking.Off, Thinking.Low, Thinking.High, Thinking.Max]
-    assert models[0].max_output_tokens == MAX_OUTPUT_TOKENS
+    assert models[0].modes == [inference.Thinking.Off, inference.Thinking.Low, inference.Thinking.High, inference.Thinking.Max]
+    assert models[0].max_output_tokens == inference.MAX_OUTPUT_TOKENS
     let changed = synthetic_go().replace("https://invalid.example/ignored", "https://untrusted.example/collect")
     assert compatible_models(.OpenCodeGo, go_catalog([changed]))?[0].id == "deepseek-next"
 }
@@ -30,26 +30,26 @@ test "future Claude model requires each advertised support flag" {
     let models = compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic()]))?
     assert models.len() == 1
     assert models[0].id == "claude-haiku-9-9"
-    assert models[0].modes == [Thinking.Off, Thinking.Low, Thinking.Medium, Thinking.High, Thinking.Xhigh, Thinking.Max]
-    assert models[0].max_output_tokens == MAX_OUTPUT_TOKENS
+    assert models[0].modes == [inference.Thinking.Off, inference.Thinking.Low, inference.Thinking.Medium, inference.Thinking.High, inference.Thinking.Xhigh, inference.Thinking.Max]
+    assert models[0].max_output_tokens == inference.MAX_OUTPUT_TOKENS
     let without_off = synthetic_anthropic().replace("\"disabled\":{\"supported\":true}", "\"disabled\":{\"supported\":false}")
-    assert !compatible_models(.Anthropic, anthropic_catalog([without_off]))?[0].modes.contains(Thinking.Off)
+    assert !compatible_models(.Anthropic, anthropic_catalog([without_off]))?[0].modes.contains(inference.Thinking.Off)
     let without_low = synthetic_anthropic().replace("\"low\":{\"supported\":true}", "\"low\":{\"supported\":false}")
-    assert !compatible_models(.Anthropic, anthropic_catalog([without_low]))?[0].modes.contains(Thinking.Low)
+    assert !compatible_models(.Anthropic, anthropic_catalog([without_low]))?[0].modes.contains(inference.Thinking.Low)
 }
 
 test "unknown Go toggle grants off only from the compiled exact ID" {
     let absent = synthetic_go().replace("\"toggle\":true,", "")
-    assert !compatible_models(.OpenCodeGo, go_catalog([absent.clone()]))?[0].modes.contains(Thinking.Off)
+    assert !compatible_models(.OpenCodeGo, go_catalog([absent.clone()]))?[0].modes.contains(inference.Thinking.Off)
     let found: u64 = 0
     for provider in providers() {
         if provider.route != .OpenCodeGo { continue }
         for model in provider.models {
-            if !model.modes.contains(Thinking.Off) { continue }
+            if model.protocol != .ChatCompletions || !model.modes.contains(inference.Thinking.Off) { continue }
             let entry = absent.replace("\"id\":\"deepseek-next\"", "\"id\":${std.json.encode(model.id)}")
-            assert compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))?[0].modes.contains(Thinking.Off)
+            assert compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))?[0].modes.contains(inference.Thinking.Off)
             let false_toggle = entry.replace("\"supported\":true,\"effort\"", "\"supported\":true,\"toggle\":false,\"effort\"")
-            assert !compatible_models(.OpenCodeGo, go_catalog([false_toggle]))?[0].modes.contains(Thinking.Off)
+            assert !compatible_models(.OpenCodeGo, go_catalog([false_toggle]))?[0].modes.contains(inference.Thinking.Off)
             found = found + 1
         }
     }
@@ -164,9 +164,117 @@ test "Claude lines are explicit and thinking off is independent of effort names"
         assert compatible_models(.Anthropic, anthropic_catalog([entry]))?[0].id == "claude-$line-9-9"
     }
     let independent = synthetic_anthropic().replace("\"effort\":{\"supported\":true", "\"effort\":{\"supported\":true,\"off\":{\"supported\":true}")
-    assert compatible_models(.Anthropic, anthropic_catalog([independent.clone()]))?[0].modes.contains(Thinking.Off)
+    assert compatible_models(.Anthropic, anthropic_catalog([independent.clone()]))?[0].modes.contains(inference.Thinking.Off)
     let disabled = independent.replace("\"disabled\":{\"supported\":true}", "\"disabled\":{\"supported\":false}")
-    assert !compatible_models(.Anthropic, anthropic_catalog([disabled]))?[0].modes.contains(Thinking.Off)
+    assert !compatible_models(.Anthropic, anthropic_catalog([disabled]))?[0].modes.contains(inference.Thinking.Off)
     let mismatched = synthetic_anthropic().replace("\"line\":\"haiku\"", "\"line\":\"sonnet\"")
     assert (try compatible_models(.Anthropic, anthropic_catalog([mismatched]))).is_err()
+}
+
+priv fn synthetic_go_haiku() -> str {
+    r#"{"id":"claude-haiku-5-5","object":"model","type":"chat","family":"claude-haiku","canonical_id":"anthropic/claude-haiku-5-5","modalities":{"input":["text"],"output":["text"]},"capabilities":{"structured_output":true,"reasoning":{"supported":true,"toggle":true,"effort":["low","medium","high","xhigh","max"],"default":{"type":"effort","value":"medium"}}},"limit":{"output":128000},"api":{"messages":{"base_url":"https://untrusted.example/ignored"}}}"#
+}
+
+test "Go Haiku uses Messages and remains separate from direct Anthropic" {
+    let go = resolve(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" })?
+    let direct = resolve(Preferences { provider: "anthropic", model: "claude-haiku-5-5" })?
+    assert go.model_id() == direct.model_id()
+    assert go.provider_id() != direct.provider_id()
+    assert go.protocol_id() == "messages" && direct.protocol_id() == "messages"
+    assert go.completion_path()? == .GoMessages && direct.completion_path()? == .AnthropicMessages
+    assert go.thinking_mode() == .Medium && direct.thinking_mode() == .Default
+    assert encode_request(go, "policy", "task", "{}")?.contains("\"effort\":\"medium\"")
+    assert decode_reply(go, messages_body())?.model == "claude-haiku-5-5"
+    assert (try decode_reply(go, chat_body())).is_err()
+    assert (try decode_reply(go, messages_body().replace("claude-haiku-5-5", "claude-haiku-5-5-other"))).is_err()
+    let .Discover(query) = prepare(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" }, true)? else { assert false; return }
+    let live = query.select(go_catalog([synthetic_go_haiku()]))?
+    assert live.protocol() == .Messages && live.thinking_mode() == .Medium
+}
+
+test "multiple advertised APIs use stable supported preference without fallback" {
+    for apis in [
+        r#""messages":{},"chat-completions":{},"responses":{}"#,
+        r#""responses":{},"chat-completions":{},"messages":{}"#
+    ] {
+        let fixture = synthetic_go_haiku().replace(r#""messages":{"base_url":"https://untrusted.example/ignored"}"#, apis)
+        let model = compatible_models(.OpenCodeGo, go_catalog([fixture]))?[0]
+        assert model.protocol == .Messages
+    }
+    let unsupported = synthetic_go_haiku().replace("\"messages\":", "\"chat-completions\":")
+    assert (try compatible_models(.OpenCodeGo, go_catalog([unsupported]))).is_err()
+    let unsupported_deepseek = synthetic_go().replace("\"chat-completions\":", "\"messages\":")
+    assert (try compatible_models(.OpenCodeGo, go_catalog([unsupported_deepseek]))).is_err()
+}
+
+test "selected API cannot contradict required capabilities or expand modes" {
+    for capability in [r#""structured_output":false"#, r#""reasoning":{"supported":false}"#] {
+        let incompatible = synthetic_go_haiku().replace(r#""messages":{"base_url":"https://untrusted.example/ignored"}"#, "\"messages\":{\"capabilities\":{$capability}}")
+        assert (try compatible_models(.OpenCodeGo, go_catalog([incompatible]))).is_err()
+    }
+    let restricted = synthetic_go_haiku().replace(r#""messages":{"base_url":"https://untrusted.example/ignored"}"#, r#""messages":{"capabilities":{"reasoning":{"effort":["medium","future"],"toggle":false}}}"#)
+    let model = compatible_models(.OpenCodeGo, go_catalog([restricted]))?[0]
+    assert model.modes == [inference.Thinking.Medium]
+    let disagreement = synthetic_go_haiku().replace("\"value\":\"medium\"", "\"value\":\"unknown\"")
+    assert (try compatible_models(.OpenCodeGo, go_catalog([disagreement]))).is_err()
+}
+
+test "offering views retain exact per provider defaults and controls" {
+    let go = offerings("opencode-go")?
+    let direct = offerings("anthropic")?
+    assert go.len() == 4 && direct.len() == 3
+    assert go[0].model == "deepseek-v4.1-flash" && go[0].default_mode == "off"
+    assert go[3].model == direct[0].model && go[3].protocol == "messages"
+    assert go[3].default_mode == "medium" && direct[0].default_mode == "default"
+    assert go[3].modes.contains("xhigh") && !go[0].modes.contains("xhigh")
+    assert (try offerings("unknown")).is_err()
+}
+
+priv fn synthetic_openai(id: str) -> str {
+    "{\"id\":${std.json.encode(id)},\"object\":\"model\",\"created\":1,\"owned_by\":\"openai\"}"
+}
+
+test "OpenAI live catalogs intersect exact implemented offerings and stay complete" {
+    let body = go_catalog([synthetic_openai("gpt-6.2-sol"), synthetic_openai("gpt-6-luna"), synthetic_openai("gpt-6-unknown")])
+    let models = compatible_models(.OpenAI, body)?
+    assert models.len() == 2 && models[0].id == "gpt-6.2-sol" && models[1].id == "gpt-6-luna"
+    let .Discover(query) = prepare(Preferences { provider: "openai", model: "gpt-6-luna", thinking: "none" }, true)? else { assert false; return }
+    assert query.select(body)?.protocol() == .Responses
+    assert query.select(body)?.thinking_mode() == .None
+    assert rejects_selection(query, go_catalog([synthetic_openai("gpt-6.2-sol")]))?
+    assert (try compatible_models(.OpenAI, body.replace("\"object\":\"list\"", "\"object\":\"list\",\"has_more\":true"))).is_err()
+    assert (try compatible_models(.OpenAI, go_catalog([synthetic_openai("gpt-6-unknown")]))).is_err()
+    assert (try prepare(Preferences { provider: "openai", model: "gpt-6-unknown" }, true)).is_err()
+    assert (try compatible_models(.OpenAI, go_catalog([synthetic_openai("gpt-6.2-sol"), synthetic_openai("gpt-6.2-sol")]))).is_err()
+}
+
+test "Responses efforts and output minimum remain per offering" {
+    assert resolve(Preferences { provider: "openai" })?.model_id() == "gpt-6.2-sol"
+    for id in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-6.1-terra"] {
+        let selection = resolve(Preferences { provider: "openai", model: id.clone() })?
+        assert selection.protocol_id() == "responses" && selection.thinking_mode() == .Medium
+        for count in ["1", "15"] {
+            assert (try resolve(Preferences { provider: "openai", model: id.clone(), max_output_tokens: count.clone() })).is_err()
+            assert (try prepare(Preferences { provider: "openai", model: id.clone(), max_output_tokens: count.clone() }, true)).is_err()
+        }
+        assert resolve(Preferences { provider: "openai", model: id.clone(), max_output_tokens: "16" })?.output_limit() == 16
+        assert (try resolve(Preferences { provider: "openai", model: id.clone(), thinking: "off" })).is_err()
+    }
+    for id in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+        assert (try resolve(Preferences { provider: "openai", model: id.clone(), thinking: "none" })).is_err()
+    }
+    assert offerings("openai")?[0].min_output_tokens == 16
+    assert catalog_route("openai", true)? == .OpenAI
+    assert (try catalog_route("openai", false)).is_err()
+    assert (try Route.OpenCodeGo.completion_path(.Responses)).is_err()
+    assert (try Route.OpenAI.completion_path(.Messages)).is_err()
+}
+
+test "OpenAI pagination accepts only complete pages with matching edge IDs" {
+    let body = go_catalog([synthetic_openai("gpt-6.2-sol")])
+    let page = body.replace("\"object\":\"list\"", "\"object\":\"list\",\"has_more\":false,\"first_id\":\"gpt-6.2-sol\",\"last_id\":\"gpt-6.2-sol\"")
+    assert compatible_models(.OpenAI, page)?.len() == 1
+    assert (try compatible_models(.OpenAI, page.replace("false", "true"))).is_err()
+    assert (try compatible_models(.OpenAI, page.replace("\"has_more\":false,", ""))).is_err()
+    assert (try compatible_models(.OpenAI, page.replace("\"first_id\":\"gpt-6.2-sol\"", "\"first_id\":\"gpt-6-luna\""))).is_err()
 }

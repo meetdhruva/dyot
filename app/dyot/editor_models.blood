@@ -1,0 +1,75 @@
+namespace dyot
+
+priv fn editor_models(selection: hosted.Selection) -> acp.ModelMenu fails { hosted.InvalidSelection } {
+    if !selection.is_bundled() { fail hosted.InvalidSelection { message: "The editor requires a bundled model menu." } }
+    let connection = selection.connection()
+    let provider = selection.provider_id()
+    let account = if connection.name.is_empty() { provider.clone() } else { "${connection.name} / $provider" }
+    let effort = inference.effort_name(selection.thinking_mode())
+    let current = acp.ModelChoice { model: selection.model_id(), thinking: effort }
+    let options = Vec.new<acp.ModelOption>()
+    for offering in hosted.offerings(provider)? {
+        if selection.output_limit() < offering.min_output_tokens || selection.output_limit() > offering.max_output_tokens { continue }
+        let modes = offering.modes.clone()
+        if !modes.contains(offering.default_mode) { modes.push(offering.default_mode.clone()) }
+        options.push(acp.ModelOption {
+            model: offering.model.clone()
+            name: "${offering.model} ($account / ${offering.protocol})"
+            modes
+            default_mode: offering.default_mode.clone()
+        })
+    }
+    acp.ModelMenu { options, current }
+}
+
+priv fn select_turn(initial: hosted.Selection, choice: acp.ModelChoice) -> hosted.Selection fails { hosted.InvalidSelection } {
+    if !initial.is_bundled() || choice.model.is_empty() || choice.thinking.is_empty() {
+        fail hosted.InvalidSelection { message: "Choose a model and effort for the next prompt." }
+    }
+    let implicit = inference.effort_name(.Default)
+    let selection = hosted.resolve(hosted.Preferences {
+        provider: initial.provider_id()
+        connection: initial.connection().name.clone()
+        model: choice.model.clone()
+        thinking: if choice.thinking == implicit { "" } else { choice.thinking.clone() }
+        max_output_tokens: "${initial.output_limit()}"
+    })?
+    if inference.effort_name(selection.thinking_mode()) != choice.thinking {
+        fail hosted.InvalidSelection { message: "This model does not support the requested effort." }
+    }
+    selection
+}
+
+layer ConfiguredEditor(root: str, file: str, session: inferencehttp.Session): acpstdio.Prompt
+    needs { runtime.Source, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    fn select(blocks: Vec<acp.Block>) -> acpstdio.SelectedFile fails { acpstdio.PromptError } {
+        select_editor_file(root, file, blocks)?
+    }
+
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
+        let .Some(picked) = choice else { fail acpstdio.PromptError { message: "A model selection is required for this session." } }
+        let selection = select_turn(session.selection(), picked) catch {
+            hosted.InvalidSelection { message } => fail acpstdio.PromptError { message }
+        }
+        let turn = session.for_turn(selection) catch {
+            inferencehttp.CredentialError { message } => fail acpstdio.PromptError { message }
+        }
+        provide { HostedModel(turn) } {
+            answer_editor(root, file, blocks, expected)?
+        }
+    }
+}
+
+priv fn serve_model_options(options: dyotcli.Options, session: inferencehttp.Session)
+    needs { std.sys.Stdio, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks, runtime.Source }
+    fails { hosted.InvalidSelection, std.sys.IoError, acpstdio.InvalidRoot }
+{
+    let menu = editor_models(session.selection())?
+    provide { ConfiguredEditor(options.root, options.file, session) } {
+        acpstdio.serve_configured(options.root, .Some(menu)) catch {
+            acpstdio.InvalidMenu {} => fail hosted.InvalidSelection { message: "Cannot build valid model options for this session." },
+            _ => ?
+        }
+    }
+}

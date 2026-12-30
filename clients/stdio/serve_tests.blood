@@ -16,7 +16,7 @@ layer Echo: Prompt {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer {
         let answer = ""
         for block in blocks {
             match block { .Text(text) => answer.push(text), .ResourceLink { uri, name, source_json } => answer.push(name) }
@@ -30,7 +30,7 @@ layer Broken: Prompt {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer fails { PromptError } {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer fails { PromptError } {
         fail PromptError { message: "Provider unavailable" }
     }
 }
@@ -124,5 +124,37 @@ test "malformed and incomplete records report errors" {
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("Parse error")
         assert output.contains("Incomplete NDJSON record at EOF")
+    }
+}
+
+layer ChoiceEcho: Prompt {
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile {
+        SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
+    }
+
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer {
+        let .Some(selected) = choice else { assert false; return Answer { text: "missing" } }
+        Answer { text: "Selected ${selected.model} with ${selected.thinking}" }
+    }
+}
+
+test "configured stdio dispatches the current exact model and effort" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, ChoiceEcho } {
+        std.sys.Stdio.Capture.feed_text(seed())
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"session-1","configId":"model","value":"b@exact"}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(prompt_record())
+        let menu = acp.ModelMenu {
+            options: [
+                acp.ModelOption { model: "a", name: "A (work)", modes: ["high"], default_mode: "high" },
+                acp.ModelOption { model: "b@exact", name: "B (work)", modes: ["default", "low"], default_mode: "default" }
+            ],
+            current: acp.ModelChoice { model: "a", thinking: "high" }
+        }
+        serve_configured("/tmp/project", .Some(menu))?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Selected b@exact with default")
+        assert output.contains("\"configOptions\":[")
+        assert output.contains("\"stopReason\":\"end_turn\"")
     }
 }

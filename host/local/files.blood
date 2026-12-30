@@ -1,5 +1,7 @@
 namespace localfiles
 
+priv const MAX_LOCAL_TEXT_BYTES: u64 = 1048576
+
 @derive(std.Show)
 pub struct Refused {
     message: str
@@ -62,7 +64,7 @@ pub fn validate_root(root: str) needs { std.os.Libc } fails { Refused, std.os.Er
 }
 
 priv fn validate_source(source: str, max_bytes: u64) fails { Refused } {
-    if max_bytes == 0 || max_bytes > 1048576 || source.len() > max_bytes {
+    if max_bytes == 0 || max_bytes > MAX_LOCAL_TEXT_BYTES || source.len() > max_bytes {
         refuse("source exceeds the bounded byte limit")?
     }
     for byte in std.bytes.of_str(source) {
@@ -76,11 +78,16 @@ priv fn validate_source(source: str, max_bytes: u64) fails { Refused } {
 priv fn read_at(dir: std.os.DirFd, leaf: str, max_bytes: u64) -> str
     needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
 {
-    if max_bytes == 0 || max_bytes > 1048576 { refuse("invalid bounded byte limit")? }
+    if max_bytes == 0 || max_bytes > MAX_LOCAL_TEXT_BYTES { refuse("invalid bounded byte limit")? }
     let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0)?
     defer std.os.close_quiet(move fd)
-    let stat = fd.fstat()?
+    read_open_file(fd, fd.fstat()?, max_bytes)?
+}
+
+priv fn read_open_file(fd: std.os.Fd, stat: std.sys.CStat, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
     if (std.sys.stat_mode(stat).to_u32() & 61440) != 32768 { refuse("target is not a regular file")? }
     let size = std.sys.stat_size(stat)
     if size < 0 || size.to_u64() > max_bytes { refuse("source exceeds the bounded byte limit")? }

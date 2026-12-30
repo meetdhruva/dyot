@@ -1,0 +1,121 @@
+namespace terminal
+
+priv fn pick_choices() -> Vec<Choice> {
+    [
+        Choice { connection: "home", provider: "direct", model: "exact-Haiku", protocol: "messages", modes: ["low", "high"], default_mode: "low", available: true },
+        Choice { connection: "work", provider: "direct", model: "exact-Haiku", protocol: "messages", modes: ["off"], default_mode: "off", available: true },
+        Choice { connection: "spare", provider: "gateway", model: "another", protocol: "chat", modes: [], default_mode: "off", available: false }
+    ]
+}
+
+test "picker keeps account identity and exact default after mixed case search" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("/HAIKU\n2\n\nyes\nremaining\n")
+        let picked = pick(pick_choices(), "saved.blood", "repair threshold")?
+        assert picked.index == 1
+        assert picked.thinking == ""
+        assert std.sys.Stdio.Capture.stdin_left() == 10
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("Connection: work")
+        assert output.contains("Provider:   direct")
+        assert output.contains("Model:      exact-Haiku")
+        assert output.contains("Effort:     off")
+        assert output.contains("Saved file: saved.blood")
+        assert output.contains("Task:       repair threshold")
+    }
+}
+
+test "picker rejects incompatible effort and supports backing out twice" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("1\nb\n2\nhigh\noff\nb\n1\nhigh\nyes\n")
+        let picked = pick(pick_choices(), "saved", "task")?
+        assert picked.index == 0
+        assert picked.thinking == "high"
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("That effort is unavailable")
+    }
+}
+
+test "picker refuses cancellation EOF malformed UTF8 and missing choices" {
+    for input in ["", "q\n", "1\nq\n", "1\n\nq\n", "1\n\nyes", "1\n\n", "1\n"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(input)
+            let refused: Option<Pick> = try pick(pick_choices(), "saved", "task")
+            assert refused.is_none()
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed([255u8, 10u8])
+        let invalid: Option<Pick> = try pick(pick_choices(), "saved", "task")
+        assert invalid.is_none()
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("1\n")
+        let absent: Option<Pick> = try pick([], "saved", "task")
+        assert absent.is_none()
+        assert std.sys.Stdio.Capture.stdin_left() == 2
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+test "picker refuses unavailable invisible overflow and unknown numbers" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("3\n0\n18446744073709551616\n99\n/work\n1\n2\n\nyes\n")
+        let picked = pick(pick_choices(), "saved", "task")?
+        assert picked.index == 1
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("[unavailable]")
+        assert output.contains("This destination is unavailable")
+        assert output.contains("Choose a number displayed on this page")
+    }
+}
+
+test "picker search includes connection provider and model without reordering ties" {
+    let keys = search_keys(pick_choices())
+    assert matching_rows(keys, "WORK") == [1u64]
+    assert matching_rows(keys, "DIRECT") == [0u64, 1u64]
+    assert matching_rows(keys, "haiku") == [0u64, 1u64]
+    assert matching_rows(keys, "missing").is_empty()
+    assert matching_rows(keys, "") == [0u64, 1u64, 2u64]
+}
+
+test "picker pages clamp reset on search and preserve original numbers" {
+    let choices = pick_choices()
+    for _ in 0..5 {
+        choices.push(Choice { connection: "more", provider: "other", model: "extra", protocol: "chat", modes: [], default_mode: "off", available: true })
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("p\nn\nn\n1\n/absent\nn\n/\nn\n8\n\nyes\n")
+        let picked = pick(choices, "saved", "task")?
+        assert picked.index == 7
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert output.contains("Already on the first page")
+        assert output.contains("Already on the last page")
+        assert output.contains("page 2 of 2")
+        assert output.contains("0 matches / page 1 of 1")
+    }
+}
+
+test "picker escapes all untrusted fields and requires exact final yes" {
+    let choices: Vec<Choice> = [Choice {
+        connection: "account\u{1b}[31m"
+        provider: "provider\u{202e}"
+        model: "model\nforged"
+        protocol: "chat\t"
+        modes: ["high"]
+        default_mode: "high\r"
+        available: true
+    }]
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("/\u{1b}\n/\n1\n\nYES\n yes\nyes \nyes\n")
+        let picked = pick(choices, "saved\u{1b}", "task\u{202e}")?
+        assert picked.index == 0
+        let output = std.sys.Stdio.Capture.stderr_text()?
+        assert !output.contains("\u{1b}")
+        assert !output.contains("\u{202e}")
+        assert output.contains("\\x1B")
+        assert output.contains("\\nforged")
+        assert output.contains("Nothing sent. Type yes, b or q.")
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}

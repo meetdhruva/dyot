@@ -1,0 +1,67 @@
+namespace dyot
+
+test "an offline catalog names each account and explains limits once" {
+    let args = ["models", "--bind", "work=openai", "--bind", "home=openai"]
+    let listing = bundled_catalog(dyotcli.parse(args)?)?
+    assert listing.contains("--connection work") && listing.contains("--connection home")
+    assert listing.contains("credential pipe required") && !listing.contains("--key-fd")
+    assert listing.split("--max-output-tokens").len() == 2
+    let .Err(hosted.InvalidSelection { message }) = try hosted.catalog_route("openai", false) else { assert false; return }
+    assert message.contains("--bind NAME=PROVIDER:FD") && message.contains("--key-fd FD with --provider")
+}
+
+test "every editor option round trips through the same resolver without replacing the connection" {
+    for provider in ["opencode-go", "anthropic", "openai"] {
+        let initial = hosted.resolve(hosted.Preferences { provider: provider.clone(), connection: "studio", max_output_tokens: "593" })?
+        let menu = editor_models(initial)?
+        assert menu.valid()
+        assert menu.current.model == initial.model_id()
+        assert menu.current.thinking == inference.effort_name(initial.thinking_mode())
+        for option in menu.options {
+            assert option.name.contains("studio") && option.name.contains(provider)
+            for mode in option.modes {
+                let chosen = acp.ModelChoice { model: option.model.clone(), thinking: mode.clone() }
+                let turn = select_turn(initial, chosen)?
+                assert turn.connection() == initial.connection()
+                assert turn.output_limit() == initial.output_limit()
+                assert turn.model_id() == chosen.model
+                assert option.name.contains(turn.protocol_id())
+                assert inference.effort_name(turn.thinking_mode()) == mode
+            }
+        }
+        let missing = acp.ModelChoice { model: "", thinking: menu.current.thinking.clone() }
+        assert (try select_turn(initial, missing)).is_err()
+    }
+}
+
+test "the picker and exact launch resolve the same account model and effort" {
+    let launch = ["edit", "--root", "/project", "--file", "rule.blood", "--tests", "rule_tests.blood", "--compiler", "/bin/blood", "--scratch", "/trial", "--output", "fixed.blood", "--bind", "alpha=opencode-go:3", "--bind", "beta=opencode-go:4", "--bind", "other=anthropic", "--pick"]
+    let options = dyotcli.parse(launch)?
+    let choices = model_choices(options.bindings)?
+    let checked: u64 = 0
+    for index in 0..choices.len() {
+        let choice = choices[index]
+        if choice.model != hosted.resolve(hosted.Preferences { provider: "anthropic" })?.model_id() { continue }
+        let pick = terminal.Pick { index, thinking: "medium" }
+        if choice.connection == "other" {
+            assert !choice.available
+            assert (try apply_pick(options.clone(), choices, pick)).is_err()
+        } else {
+            let picked = apply_pick(options.clone(), choices, pick)?
+            let actual = hosted.resolve(preferences(picked))?
+            let explicit = hosted.resolve(hosted.Preferences {
+                provider: choice.provider.clone()
+                connection: choice.connection.clone()
+                model: choice.model.clone()
+                thinking: "medium"
+            })?
+            assert actual.connection() == explicit.connection()
+            assert actual.model_id() == explicit.model_id()
+            assert actual.thinking_mode() == explicit.thinking_mode()
+            assert actual.protocol() == explicit.protocol()
+            assert picked.key_fd == if choice.connection == "alpha" { 3 } else { 4 }
+        }
+        checked += 1
+    }
+    assert checked == 3
+}

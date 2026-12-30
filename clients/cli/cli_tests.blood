@@ -1,5 +1,21 @@
 namespace dyotcli
 
+test "only an explicitly enabled ACP launch can switch models on its hosted account" {
+    let args: Vec<str> = ["acp", "--root", "/project", "--file", "rule.blood", "--bind", "work=openai:3", "--connection", "work"]
+    assert !parse(args)?.allow_model_switch
+    args.push("--allow-model-switch")
+    assert parse(args)?.allow_model_switch
+    args.push("--allow-model-switch")
+    assert (try parse(args)).is_err()
+    let local = ["acp", "--root", "/project", "--file", "rule.blood", "--model", "model", "--allow-model-switch"]
+    assert (try parse(local)).is_err()
+    let live = ["acp", "--root", "/project", "--file", "rule.blood", "--model", "model", "--provider", "openai", "--key-fd", "3", "--catalog", "live", "--allow-model-switch"]
+    assert (try parse(live)).is_err()
+    let run = run_args()
+    run.push("--allow-model-switch")
+    assert (try parse(run)).is_err()
+}
+
 priv fn run_args() -> Vec<str> { ["run", "--root", "/work/demo", "--file", "rules.blood", "--model", "qwen2.5-coder:7b", "--prompt", "Fix threshold"] }
 priv fn verify_args() -> Vec<str> { ["verify", "--root", "/work/demo", "--file", "rules.blood", "--tests", "rules_tests.blood", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--output", "reviewed.blood"] }
 
@@ -396,4 +412,214 @@ test "live catalog flags cannot broaden local verify help or version commands" {
     assert text.contains("no task or source file")
     assert text.contains("default model or output budget")
     assert text.contains("/usr/bin/curl")
+}
+
+priv fn named_args(command: str) -> Vec<str> {
+    let args: Vec<str> = [command.clone(), "--root", "/work/demo", "--file", "rules.blood"]
+    if command == "edit" { args = verify_args() }
+    args[0] = command.clone()
+    for value in ["--bind", "work=anthropic:3", "--bind", "home=anthropic", "--connection", "work", "--model", "opaque/model", "--thinking", "high", "--max-output-tokens", "1234"] { args.push(value.clone()) }
+    if command == "run" {
+        args.push("--prompt")
+        args.push("Fix threshold")
+    }
+    move args
+}
+
+test "named inference keeps selected account provider descriptor and controls" {
+    for command in ["run", "acp", "edit"] {
+        let args = named_args(command)
+        let options = parse(args)?
+        assert options.connection == "work" && options.bindings.len() == 2
+        assert options.provider == "anthropic" && options.key_fd == 3
+        assert options.model == "opaque/model" && options.thinking == "high" && options.max_output_tokens == "1234"
+        assert !options.pick
+        for value in ["--catalog", "live"] { args.push(value.clone()) }
+        assert parse(args)?.live_catalog
+    }
+}
+
+test "named inference refuses missing unknown or uncredentialed selection and mixed syntax" {
+    for command in ["run", "acp", "edit"] {
+        let args = named_args(command)
+        for flag in ["--connection", "--provider", "--key-fd", "--port"] {
+            let mixed = args.clone()
+            mixed.push(flag.clone())
+            mixed.push("3")
+            assert (try parse(mixed)).is_err()
+        }
+        for replacement in ["missing", "home", "Work", "work\n"] {
+            let changed = args.clone()
+            for index in 0..changed.len() {
+                if changed[index] == "--connection" { changed[index + 1] = replacement.clone() }
+            }
+            assert (try parse(changed)).is_err()
+        }
+        let missing = Vec.new<str>()
+        for index in 0..args.len() {
+            if args[index] != "--connection" && args[index] != "work" { missing.push(args[index].clone()) }
+        }
+        assert (try parse(missing)).is_err()
+    }
+    assert (try parse(["models", "--connection", "work"])).is_err()
+    for command in ["verify", "check-receipt", "inspect", "--help", "--version"] {
+        assert (try parse([command.clone(), "--bind", "work=anthropic"])).is_err()
+    }
+}
+
+test "named listing enforces offline and selected live descriptor scope" {
+    let offline = parse(["models", "--bind", "work=anthropic", "--bind", "home=anthropic"])?
+    assert offline.bindings.len() == 2 && offline.connection.is_empty() && offline.provider.is_empty()
+    let filtered = parse(["models", "--bind", "work=anthropic", "--connection", "work"])?
+    assert filtered.provider == "anthropic" && filtered.key_fd == -1
+    for binding in ["work=anthropic", "work=anthropic:3"] {
+        let selected = parse(["models", "--bind", binding.clone(), "--connection", "work", "--catalog", "live"])?
+        assert selected.connection == "work" && selected.live_catalog
+        assert (try parse(["models", "--bind", binding.clone(), "--catalog", "live"])).is_err()
+    }
+    assert (try parse(["models", "--bind", "work=anthropic:3"])).is_err()
+    assert (try parse(["models", "--bind", "work=anthropic:3", "--connection", "work"])).is_err()
+    assert (try parse(["models", "--bind", "work=anthropic:3", "--bind", "home=anthropic:4", "--connection", "work", "--catalog", "live"])).is_err()
+    assert (try parse(["models", "--bind", "work=anthropic", "--connection", "missing"])).is_err()
+}
+
+test "interactive picking is explicit edit only and excludes inference controls" {
+    let args = verify_args()
+    args[0] = "edit"
+    for value in ["--bind", "work=anthropic:3", "--bind", "home=anthropic", "--pick"] { args.push(value.clone()) }
+    let selected = parse(args)?
+    assert selected.pick && selected.connection.is_empty() && selected.provider.is_empty() && selected.key_fd == -1
+    for flag in ["--connection", "--model", "--thinking", "--max-output-tokens", "--catalog", "--provider", "--key-fd", "--port"] {
+        let mixed = args.clone()
+        mixed.push(flag.clone())
+        mixed.push(if flag == "--catalog" { "live" } else { "3" })
+        assert (try parse(mixed)).is_err()
+    }
+    let repeated = args.clone()
+    repeated.push("--pick")
+    assert (try parse(repeated)).is_err()
+    for command in ["run", "acp", "models", "verify"] {
+        let changed = args.clone()
+        changed[0] = command.clone()
+        assert (try parse(changed)).is_err()
+    }
+    for binding in ["work=anthropic", "work=anthropic:3"] {
+        let changed = verify_args()
+        changed[0] = "edit"
+        changed.push("--bind")
+        changed.push(binding.clone())
+        changed.push("--pick")
+        assert (try parse(changed)).is_ok() == binding.contains(":3")
+    }
+    let missing = verify_args()
+    missing[0] = "edit"
+    missing.push("--pick")
+    assert (try parse(missing)).is_err()
+    assert help("catalog").contains("--bind NAME=PROVIDER[:FD]")
+    assert help("catalog").contains("--pick")
+}
+
+priv fn connections_text() -> str { "{\"version\":1,\"connections\":[{\"name\":\"work\",\"provider\":\"anthropic\"},{\"name\":\"home\",\"provider\":\"anthropic\"}]}" }
+
+priv fn file_args(command: str) -> Vec<str> {
+    let args: Vec<str> = [command.clone(), "--connections", "/accounts/connections.json", "--connection", "work"]
+    if command != "models" {
+        if command == "edit" { args = verify_args(); args[0] = "edit" }
+        else { args = [command.clone(), "--root", "/work/demo", "--file", "rules.blood"] }
+        for value in ["--connections", "/accounts/connections.json", "--connection", "work", "--key-fd", "3"] { args.push(value.clone()) }
+        if command == "run" { args.push("--prompt"); args.push("Fix threshold") }
+    }
+    move args
+}
+
+test "explicit connections file completes selected account and keeps output controls" {
+    for command in ["run", "edit", "acp", "models"] {
+        let args = file_args(command)
+        if command != "models" {
+            for value in ["--model", "opaque/model", "--thinking", "high", "--max-output-tokens", "1234"] { args.push(value.clone()) }
+        }
+        let parsed = parse(args)?
+        assert parsed.connections_path == "/accounts/connections.json"
+        let options = with_connections(move parsed, connections_text())?
+        assert options.connection == "work" && options.provider == "anthropic" && options.bindings.len() == 2
+        assert options.bindings[1].key_fd == -1
+        assert options.key_fd == if command == "models" { -1 } else { 3 }
+        if command != "models" { assert options.max_output_tokens == "1234" && options.thinking == "high" }
+    }
+    let parsed = parse(["models", "--connections", "/accounts/connections.json"])?
+    let options = with_connections(move parsed, connections_text())?
+    assert options.bindings.len() == 2 && options.connection.is_empty()
+}
+
+test "file launches reject unsafe paths mixed selection and incomplete arguments early" {
+    for path in ["relative.json", "/", "/a/../b", "/a//b", "/a/", "/a\nb"] {
+        assert (try parse(["models", "--connections", path.clone()])).is_err()
+    }
+    for command in ["verify", "check-receipt", "inspect", "--help", "--version"] {
+        assert (try parse([command.clone(), "--connections", "/accounts/connections.json"])).is_err()
+    }
+    for flag in ["--provider", "--port", "--connections"] {
+        let args = file_args("run")
+        args.push(flag.clone())
+        args.push("3")
+        assert (try parse(args)).is_err()
+    }
+    assert (try parse(["run", "--connections", "/accounts/connections.json", "--connection", "work", "--key-fd", "3"])).is_err()
+    assert (try parse(["models", "--connections", "/accounts/connections.json", "--catalog", "live"])).is_err()
+    let args = file_args("run")
+    args.push("--bind")
+    args.push("work=anthropic:3")
+    assert (try parse(args)).is_err()
+}
+
+test "file credential overlays must match names and providers without replacing entries" {
+    for binding in ["missing=anthropic:3", "work=opencode-go:3"] {
+        let args = file_args("models")
+        for value in ["--bind", binding.clone(), "--catalog", "live"] { args.push(value.clone()) }
+        let options = parse(args)?
+        assert (try with_connections(move options, connections_text())).is_err()
+    }
+    let args = file_args("edit")
+    let filtered = Vec.new<str>()
+    for index in 0..args.len() {
+        if args[index] != "--connection" && args[index] != "work" && args[index] != "--key-fd" && args[index] != "3" { filtered.push(args[index].clone()) }
+    }
+    for value in ["--bind", "work=anthropic:3", "--bind", "home=anthropic:4", "--pick"] { filtered.push(value.clone()) }
+    let parsed = parse(filtered)?
+    let options = with_connections(move parsed, connections_text())?
+    assert options.pick && options.bindings[0].key_fd == 3 && options.bindings[1].key_fd == 4
+    let unknown = parse(["models", "--connections", "/accounts/connections.json", "--connection", "missing"])?
+    assert (try with_connections(move unknown, connections_text())).is_err()
+}
+
+test "file listings enforce offline and selected live descriptor scope after completion" {
+    let anonymous = parse(["models", "--connections", "/accounts/connections.json", "--connection", "work", "--catalog", "live"])?
+    assert with_connections(move anonymous, connections_text())?.key_fd == -1
+    let authenticated = parse(["models", "--connections", "/accounts/connections.json", "--connection", "work", "--catalog", "live", "--key-fd", "3"])?
+    assert with_connections(move authenticated, connections_text())?.key_fd == 3
+    let offline = parse(["models", "--connections", "/accounts/connections.json", "--connection", "work", "--key-fd", "3"])?
+    assert (try with_connections(move offline, connections_text())).is_err()
+    let other = parse(["models", "--connections", "/accounts/connections.json", "--connection", "work", "--catalog", "live", "--bind", "home=anthropic:3"])?
+    assert (try with_connections(move other, connections_text())).is_err()
+    let missing = file_args("run")
+    let filtered = Vec.new<str>()
+    for index in 0..missing.len() {
+        if missing[index] != "--key-fd" && missing[index] != "3" { filtered.push(missing[index].clone()) }
+    }
+    let uncredentialed = parse(filtered)?
+    assert (try with_connections(move uncredentialed, connections_text())).is_err()
+    let local = parse(run_args())?
+    assert (try with_connections(move local, connections_text())).is_err()
+}
+
+test "repeated bindings stop at the registry limit" {
+    let args: Vec<str> = ["models"]
+    for index in 0..inference.MAX_BINDINGS {
+        args.push("--bind")
+        args.push("account-${index}=anthropic")
+    }
+    assert parse(args)?.bindings.len() == inference.MAX_BINDINGS
+    args.push("--bind")
+    args.push("extra=anthropic")
+    assert (try parse(args)).is_err()
 }

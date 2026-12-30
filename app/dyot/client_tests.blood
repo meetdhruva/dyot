@@ -9,6 +9,15 @@ test "only failed lookups can promise the task was never sent" {
     assert catalog_error(.HttpStatus(503)).contains("503")
 }
 
+test "provider failures distinguish authentication from account access" {
+    let unauthenticated = transport_error(.HttpStatus(401))
+    let denied = transport_error(.HttpStatus(403))
+    assert unauthenticated.contains("HTTP 401") && unauthenticated.contains("credential")
+    assert denied.contains("HTTP 403") && denied.contains("workspace permissions")
+    assert !denied.contains("credential")
+    assert catalog_error(.HttpStatus(403)).contains(denied)
+}
+
 test "a rejected test report identifies the version and scratch copy" {
     let message = explain_trial(.Candidate { baseline_directory: "/private/other" }, "/private/example/.candidate-7-1", .InvalidReport)
     assert message.contains("candidate in --scratch/.candidate-7-1")
@@ -30,7 +39,7 @@ test "a resource link can select only the preauthorized source" {
 
 test "an editor proposal remains one copyable JSON object inside the code block" {
     provide { EditorSource, EditorModel, Editor("/project", "example.blood") } {
-        let answer = acpstdio.Prompt.run([.Text("Update the value")], .None)?
+        let answer = acpstdio.Prompt.run([.Text("Update the value")], .None, .None)?
         let .Some(counts) = answer.usage else { assert false; return }
         assert counts.input_tokens == 10 && counts.output_tokens == 2
         let parts = answer.text.split("```")
@@ -88,8 +97,8 @@ test "an editor can only compare the approved file and inference rejects a stale
         let file = acpstdio.Prompt.select(blocks)?
         assert file.path == "/project/example.blood"
         assert file.saved == "pub const VALUE: u64 = 1"
-        assert (try acpstdio.Prompt.run(blocks, .Some("older contents"))).is_err()
-        assert acpstdio.Prompt.run(blocks, .Some(file.saved))?.text.contains("matched at both checks")
+        assert (try acpstdio.Prompt.run(blocks, .Some("older contents"), .None)).is_err()
+        assert acpstdio.Prompt.run(blocks, .Some(file.saved), .None)?.text.contains("matched at both checks")
         let link = acp.Block.ResourceLink { uri: "file:///project/other.blood", name: "other", source_json: "{}" }
         assert (try acpstdio.Prompt.select([.Text("fix"), link])).is_err()
     }

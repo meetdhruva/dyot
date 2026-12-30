@@ -1,0 +1,150 @@
+namespace terminal
+
+pub struct Choice {
+    connection: str
+    provider: str
+    model: str
+    protocol: str
+    modes: Vec<str>
+    default_mode: str
+    available: bool
+}
+
+pub struct Pick {
+    index: u64
+    thinking: str
+}
+
+priv const PICK_PAGE_ROWS: u64 = 6
+
+priv fn folded(text: str) -> str {
+    let bytes = std.bytes.Bytes.with_capacity(text.len())
+    for byte in std.bytes.of_str(text) {
+        bytes.push_byte(if byte >= 65 && byte <= 90 { byte + 32 } else { byte })
+    }
+    let result: Option<str> = try bytes.to_str()
+    result.unwrap_or("")
+}
+
+priv fn search_keys(choices: Vec<Choice>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    for choice in choices {
+        keys.push(folded("${choice.connection}\n${choice.provider}\n${choice.model}"))
+    }
+    keys
+}
+
+priv fn matching_rows(keys: Vec<str>, query: str) -> Vec<u64> {
+    let matches = Vec.new<u64>()
+    let needle = folded(query)
+    for index in 0..keys.len() {
+        if keys[index].contains(needle) { matches.push(index) }
+    }
+    matches
+}
+
+priv fn pick_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    let line = read_line()?
+    if !line.ended || line.text.trim() == "q" {
+        fail Refused { message: "Destination selection cancelled. Nothing sent." }
+    }
+    line.text
+}
+
+priv fn show_destination(choice: Choice) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("Connection: ${safe_text(choice.connection)}")?
+    print_line("Provider:   ${safe_text(choice.provider)}")?
+    print_line("Model:      ${safe_text(choice.model)}")?
+    print_line("Protocol:   ${safe_text(choice.protocol)}")?
+}
+
+pub fn pick(choices: Vec<Choice>, file: str, task: str) -> Pick needs { std.sys.Stdio } fails { std.sys.IoError, Refused } {
+    if choices.is_empty() { fail Refused { message: "No model choices are available. Nothing sent." } }
+    let keys = search_keys(choices)
+    let rows = matching_rows(keys, "")
+    let query = ""
+    let page = 0u64
+    print_line("Dyot / Choose destination")?
+    print_line("Numbers keep their identity when searching.")?
+    loop {
+        let pages = if rows.is_empty() { 1 } else { (rows.len() - 1) / PICK_PAGE_ROWS + 1 }
+        print_line("\nSearch: ${safe_text(query)}")?
+        print_line("${rows.len()} matches / page ${page + 1} of $pages")?
+        let start = page * PICK_PAGE_ROWS
+        let end = std.num.min(start + PICK_PAGE_ROWS, rows.len())
+        for position in start..end {
+            let index = rows[position]
+            let choice = choices[index]
+            let state = if choice.available { "" } else { " [unavailable]" }
+            print_line("${index + 1}. ${safe_text(choice.connection)} / ${safe_text(choice.provider)}$state")?
+            print_line("   ${safe_text(choice.model)}")?
+            let label = if choice.default_mode == "default" { "provider default" } else { "default ${safe_text(choice.default_mode)}" }
+            print_line("   ${safe_text(choice.protocol)} / $label")?
+        }
+        if rows.is_empty() { print_line("No matches. Use / to clear the search.")? }
+        print_line("Choose a number   /text search   n next   p previous   q cancel")?
+        let input = pick_line()?.trim()
+        if input.starts_with("/") {
+            query = input[1..input.len()].clone()
+            rows = matching_rows(keys, query)
+            page = 0
+            continue
+        }
+        if input == "n" {
+            if page + 1 < pages { page += 1 } else { print_line("Already on the last page.")? }
+            continue
+        }
+        if input == "p" {
+            if page > 0 { page -= 1 } else { print_line("Already on the first page.")? }
+            continue
+        }
+        let number: Option<u64> = try std.num.parse_u64(input)
+        let .Some(number) = number else {
+            print_line("Enter a displayed number or a command.")?
+            continue
+        }
+        let selected: Option<u64> = .None
+        for position in start..end {
+            let index = rows[position]
+            if number == index + 1 { selected = .Some(index) }
+        }
+        let .Some(index) = selected else {
+            print_line("Choose a number displayed on this page.")?
+            continue
+        }
+        let choice = choices[index]
+        if !choice.available {
+            print_line("This destination is unavailable. Choose another number.")?
+            continue
+        }
+        print_line("\nSelected destination")?
+        show_destination(choice)?
+        let thinking: Option<str> = .None
+        loop {
+            let label = if choice.default_mode == "default" { "the provider default" } else { safe_text(choice.default_mode) }
+            print_line("Press Enter to use $label.")?
+            print_line("Available: ${safe_text(std.text.join(choice.modes, ", "))}")?
+            print_line("Enter an exact effort / b: back / q: cancel")?
+            let effort = pick_line()?
+            if effort == "b" { break }
+            if effort.is_empty() { thinking = .Some(""); break }
+            if choice.modes.contains(effort) { thinking = .Some(effort); break }
+            print_line("That effort is unavailable for this destination.")?
+        }
+        let .Some(thinking) = thinking else { continue }
+        print_line("\nConfirm destination")?
+        show_destination(choice)?
+        let effort = if thinking.is_empty() { choice.default_mode.clone() } else { thinking.clone() }
+        print_line("Effort:     ${safe_text(effort)}")?
+        print_line("Saved file: ${safe_text(file)}")?
+        print_line("Task:       ${safe_text(task)}")?
+        loop {
+            print_line("Send this task and saved file to this destination?")?
+            print_line("Type yes to send / b: back / q: cancel")?
+            let answer = pick_line()?
+            if answer == "yes" { return Pick { index, thinking } }
+            if answer == "b" { break }
+            print_line("Nothing sent. Type yes, b or q.")?
+        }
+    }
+}

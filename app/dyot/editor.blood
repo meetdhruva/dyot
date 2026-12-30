@@ -65,7 +65,7 @@ priv fn render_proposal(proposal: runtime.Proposal, editor_checked: bool) -> str
         text.push("\n\n**After** ${preview_value(proposal.replacement, start)}")
     }
     text.push("\n\n**Model summary** ${preview_value(proposal.summary, 0)}")
-    text.push("\n\n${preview_value(proposal.model, 0)} used ${proposal.prompt_tokens} input and ${proposal.output_tokens} output tokens.")
+    text.push("\n\n${preview_value(model_label(proposal), 0)} used ${proposal.prompt_tokens} input and ${proposal.output_tokens} output tokens.")
     if editor_checked {
         text.push("\n\nThe editor and saved file matched at both checks.")
     } else {
@@ -76,23 +76,36 @@ priv fn render_proposal(proposal: runtime.Proposal, editor_checked: bool) -> str
     text
 }
 
+priv fn select_editor_file(root: str, file: str, blocks: Vec<acp.Block>) -> acpstdio.SelectedFile
+    needs { runtime.Source } fails { acpstdio.PromptError }
+{
+    let _ = prompt_text(blocks, root, file)?
+    let saved = runtime.Source.read(file) catch {
+        runtime.Rejected { message } => fail acpstdio.PromptError { message }
+    }
+    acpstdio.SelectedFile { path: std.path.join(root, file), saved }
+}
+
+priv fn answer_editor(root: str, file: str, blocks: Vec<acp.Block>, expected: Option<str>) -> acpstdio.Answer
+    needs { runtime.Source, runtime.Model } fails { acpstdio.PromptError }
+{
+    let instruction = prompt_text(blocks, root, file)?
+    let proposal = runtime.suggest_matching(file, instruction, expected) catch {
+        runtime.Rejected { message } => fail acpstdio.PromptError { message }
+    }
+    acpstdio.Answer {
+        text: render_proposal(proposal, expected.is_some())
+        usage: .Some(acpstdio.Usage { input_tokens: proposal.prompt_tokens, output_tokens: proposal.output_tokens })
+    }
+}
+
 layer Editor(root: str, file: str): acpstdio.Prompt needs { runtime.Source, runtime.Model } {
     fn select(blocks: Vec<acp.Block>) -> acpstdio.SelectedFile fails { acpstdio.PromptError } {
-        let _ = prompt_text(blocks, root, file)?
-        let saved = runtime.Source.read(file) catch {
-            runtime.Rejected { message } => fail acpstdio.PromptError { message }
-        }
-        acpstdio.SelectedFile { path: std.path.join(root, file), saved }
+        select_editor_file(root, file, blocks)?
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> acpstdio.Answer fails { acpstdio.PromptError } {
-        let instruction = prompt_text(blocks, root, file)?
-        let proposal = runtime.suggest_matching(file, instruction, expected) catch {
-            runtime.Rejected { message } => fail acpstdio.PromptError { message }
-        }
-        acpstdio.Answer {
-            text: render_proposal(proposal, expected.is_some())
-            usage: .Some(acpstdio.Usage { input_tokens: proposal.prompt_tokens, output_tokens: proposal.output_tokens })
-        }
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
+        if choice.is_some() { fail acpstdio.PromptError { message: "This launch has a fixed model." } }
+        answer_editor(root, file, blocks, expected)?
     }
 }

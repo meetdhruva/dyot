@@ -1,0 +1,94 @@
+namespace inference
+
+pub const MAX_BINDINGS: u64 = 32
+pub const MAX_CONNECTION_NAME_BYTES: u64 = 32
+
+pub struct Binding { name: str, provider: str, key_fd: i32 }
+pub struct InvalidBinding { message: str }
+
+pub fn is_connection_name(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_CONNECTION_NAME_BYTES || value.byte(0) < 97 || value.byte(0) > 122 { return false }
+    for byte in std.bytes.of_str(value) {
+        if !(byte >= 97 && byte <= 122) && !std.text.is_ascii_digit(byte) && byte != 45 { return false }
+    }
+    true
+}
+
+pub fn parse_key_fd(value: str) -> i32 fails { InvalidBinding } {
+    let message = "A key descriptor must be a decimal integer from ${MIN_KEY_FD} through ${MAX_KEY_FD}."
+    if value.is_empty() { fail InvalidBinding { message: move message } }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(byte) { fail InvalidBinding { message: move message } }
+    }
+    let descriptor = std.num.parse_u64(value) catch { std.Malformed | std.Overflow => { fail InvalidBinding { message: move message } } }
+    if descriptor < MIN_KEY_FD.to_u64() || descriptor > MAX_KEY_FD.to_u64() { fail InvalidBinding { message: move message } }
+    descriptor.to_i32()
+}
+
+pub fn parse_bindings(values: [str]) -> Vec<Binding> fails { InvalidBinding } {
+    if values.len() > MAX_BINDINGS { fail InvalidBinding { message: "At most ${MAX_BINDINGS} named connections may be bound." } }
+    let bindings = Vec.new<Binding>()
+    for value in values {
+        if value.len() > 128 { fail InvalidBinding { message: "A binding must use name=provider or name=provider:fd." } }
+        let assignment = value.split("=")
+        if assignment.len() != 2 || !is_connection_name(assignment[0]) { fail InvalidBinding { message: "A binding must use a valid connection name and provider." } }
+        let destination = assignment[1].split(":")
+        if destination.len() > 2 || !is_connection_name(destination[0]) { fail InvalidBinding { message: "A binding must use a valid provider identifier and optional descriptor." } }
+        let descriptor = if destination.len() == 2 { parse_key_fd(destination[1])? } else { -1 }
+        for binding in bindings {
+            if binding.name == assignment[0] { fail InvalidBinding { message: "Each connection name must be unique." } }
+            if descriptor != -1 && binding.key_fd == descriptor { fail InvalidBinding { message: "Each named credential descriptor must be unique." } }
+        }
+        bindings.push(Binding { name: assignment[0].clone(), provider: destination[0].clone(), key_fd: descriptor })
+    }
+    move bindings
+}
+
+pub fn binding_index(bindings: [Binding], name: str) -> u64 fails { InvalidBinding } {
+    if !is_connection_name(name) { fail InvalidBinding { message: "The selected connection name is invalid." } }
+    for index in 0..bindings.len() {
+        if bindings[index].name == name { return index }
+    }
+    fail InvalidBinding { message: "The selected connection is not bound." }
+}
+
+pub const MAX_CONNECTIONS_BYTES: u64 = 16384
+
+priv fn connections_fields(cursor: std.json.Cursor, expected: Vec<str>) fails { InvalidBinding, std.json.Bad } {
+    if cursor.kind()? != .Object { fail InvalidBinding { message: "The connections file must contain the exact versioned schema." } }
+    let fields = cursor
+    let keys: Vec<str> = []
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?
+        if !expected.contains(key) || keys.contains(key) { fail InvalidBinding { message: "The connections file contains unknown or repeated fields." } }
+        keys.push(key)
+    }
+    if keys.len() != expected.len() { fail InvalidBinding { message: "The connections file is missing required fields." } }
+}
+
+pub fn parse_connections(text: str) -> Vec<Binding> fails { InvalidBinding } {
+    if text.is_empty() || text.len() > MAX_CONNECTIONS_BYTES { fail InvalidBinding { message: "The connections file must contain 1 through ${MAX_CONNECTIONS_BYTES} bytes." } }
+    try {
+        let validation = std.json.Cursor.new(std.bytes.of_str(text))
+        validation.skip_value()?
+        if !validation.at_end() { fail InvalidBinding { message: "The connections file must contain one JSON object." } }
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        connections_fields(root, ["version", "connections"])?
+        if root.field("version")?.as_u64()? != 1 { fail InvalidBinding { message: "The connections file version is unsupported." } }
+        let entries = root.field("connections")?
+        if entries.kind()? != .Array { fail InvalidBinding { message: "The connections file requires a connections array." } }
+        let values: Vec<str> = []
+        loop {
+            let .Some(entry) = entries.next_elem()? else { break }
+            if values.len() >= MAX_BINDINGS { fail InvalidBinding { message: "The connections file has too many connections." } }
+            connections_fields(entry, ["name", "provider"])?
+            let name = entry.field("name")?.as_str()?
+            let provider = entry.field("provider")?.as_str()?
+            if !is_connection_name(name) || !is_connection_name(provider) { fail InvalidBinding { message: "The connections file contains an invalid name or provider identifier." } }
+            values.push("${name}=${provider}")
+        }
+        if values.is_empty() { fail InvalidBinding { message: "The connections file must declare at least one connection." } }
+        parse_bindings(values)?
+    } catch { std.json.Bad { .. } => fail InvalidBinding { message: "The connections file is malformed JSON or has invalid field types." }, _ => ? }
+}

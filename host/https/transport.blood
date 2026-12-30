@@ -42,6 +42,10 @@ priv fn quote_config(value: str) -> str fails { Error } {
 
 priv fn request_headers(route: hosted.Route, key: str) -> str fails { Error } {
     let config = "header = \"Accept: application/json\"\nheader = \"User-Agent: Dyot/${identity.VERSION}\"\n"
+    if route == .OpenAI {
+        if !valid_key(key) { fail Error.InvalidInput }
+        config.push("header = ${quote_config("Authorization: Bearer $key")?}\n")
+    }
     if route == .Anthropic {
         if !valid_key(key) { fail Error.InvalidInput }
         config.push("header = ${quote_config("x-api-key: $key")?}\n")
@@ -67,12 +71,15 @@ priv fn encode_config(route: hosted.Route, key: str, session_id: str, body: str)
 }
 
 @derive(Copy)
-priv enum Operation { Completion(hosted.Route), Catalog(hosted.Route) }
+priv enum Operation { Completion(hosted.CompletionPath), Catalog(hosted.Route) }
 
 priv fn request_command(operation: Operation) -> std.sys.Command {
     let endpoint = match operation {
-        .Completion(.OpenCodeGo) => "https://opencode.ai/inference/go/openai/v1/chat/completions",
-        .Completion(.Anthropic) => "https://api.anthropic.com/v1/messages",
+        .Completion(.GoChatCompletions) => "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        .Completion(.OpenAIResponses) => "https://api.openai.com/v1/responses",
+        .Completion(.GoMessages) => "https://opencode.ai/inference/go/anthropic/v1/messages",
+        .Completion(.AnthropicMessages) => "https://api.anthropic.com/v1/messages",
+        .Catalog(.OpenAI) => "https://api.openai.com/v1/models",
         .Catalog(.OpenCodeGo) => "https://opencode.ai/inference/go/v1/models",
         .Catalog(.Anthropic) => "https://api.anthropic.com/v1/models?limit=${hosted.MAX_CATALOG_ENTRIES}&lifecycle%5B%5D=active"
     }
@@ -159,11 +166,12 @@ priv fn exchange(move child: std.sys.IoChild, config: str, key: str) -> str
     decode_response(response, key)?
 }
 
-priv fn post(route: hosted.Route, key: str, session_id: str, body: str) -> str
+priv fn post(selection: hosted.Selection, key: str, session_id: str, body: str) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
 {
-    let config = encode_config(route, key, session_id, body)?
-    send_request(request_command(.Completion(route)), config, key)?
+    let config = encode_config(selection.route(), key, session_id, body)?
+    let path = selection.completion_path() catch { hosted.InvalidSelection { .. } => fail Error.InvalidInput }
+    send_request(request_command(.Completion(path)), config, key)?
 }
 
 priv fn send_request(command: std.sys.Command, config: str, key: str) -> str
@@ -187,7 +195,7 @@ pub fn Session.complete(session: Session, system_prompt: str, request: str, sche
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { hosted.Error, Error }
 {
     let body = hosted.encode_request(session.selection, system_prompt, request, schema)?
-    let response = post(session.selection.route(), session.key, session.session_id, body)?
+    let response = post(session.selection, session.key, session.session_id, body)?
     let reply = hosted.decode_reply(session.selection, response)?
     check_content(reply.content, session.key)?
     move reply

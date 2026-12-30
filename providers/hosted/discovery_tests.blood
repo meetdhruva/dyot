@@ -1,5 +1,17 @@
 namespace hosted
 
+test "live lookup keeps the selected connection on the same offering" {
+    let query = Preferences { provider: "opencode-go", connection: "research", model: "deepseek-next", thinking: "low" }
+    let .Discover(request) = prepare(query, true)? else { assert false; return }
+    let selection = request.select(go_catalog([synthetic_go()]))?
+    assert selection.connection().name == "research"
+    assert selection.route() == .OpenCodeGo
+    for live in [true, false] {
+        let invalid = Preferences { provider: "opencode-go", connection: "wrong/name", model: "deepseek-v4.1-flash" }
+        assert (try prepare(invalid, live)).is_err()
+    }
+}
+
 priv fn rejects_selection(query: LiveQuery, body: str) -> bool fails { CatalogError } {
     let _ = query.select(body) catch { InvalidSelection { .. } => { return true }, _ => ? }
     false
@@ -72,7 +84,7 @@ test "catalog access and input validation precede credential or network effects"
     assert (try catalog_route("opencode-go", true)).is_err()
     assert (try catalog_route("anthropic", false)).is_err()
     assert (try catalog_route("unknown", false)).is_err()
-    for id in ["", "deepseek-", "deepseek-../next", "deepseek-\n", "claude-haiku-5-5"] {
+    for id in ["", "deepseek-", "deepseek-../next", "deepseek-\n", "claude-"] {
         assert (try prepare(Preferences { provider: "opencode-go", model: id.clone() }, true)).is_err()
     }
     assert (try prepare(Preferences { provider: "opencode-go", model: "deepseek-next", thinking: "medium" }, true)).is_err()

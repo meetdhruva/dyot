@@ -1,11 +1,11 @@
 namespace hosted
 
 test "each offered model has one spelling and each provider has one explicit default" {
-    let names = Set.new<str>()
     let routes = Set.new<str>()
     let all = describe("")?
     for provider in providers() {
         assert routes.insert(provider.id.clone())
+        let names = Set.new<str>()
         let listing = describe(provider.id)?
         assert all.contains(listing.split("\n")[0])
         let defaults: u64 = 0
@@ -20,7 +20,7 @@ test "each offered model has one spelling and each provider has one explicit def
             }
             let modes = Set.new<str>()
             for level in model.modes {
-                let value = effort_name(level)
+                let value = inference.effort_name(level)
                 assert modes.insert(value.clone())
                 let selected = resolve(Preferences { provider: provider.id.clone(), model: model.id.clone(), thinking: value.clone() })?
                 assert selected.route() == provider.route
@@ -44,14 +44,14 @@ test "output token limits are positive bounded decimal counts" {
 }
 
 test "model identities are exact and scoped to their provider" {
-    assert !describe("opencode-go")?.contains("claude-")
+    assert describe("opencode-go")?.contains("claude-haiku-5-5")
     assert !describe("anthropic")?.contains("deepseek-")
     for alias in ["DeepSeek", "OpenCode-Go", "anthropic ", "untrusted"] {
         assert (try describe(alias)).is_err()
         assert (try resolve(Preferences { provider: alias.clone() })).is_err()
     }
     assert (try resolve(Preferences { provider: "anthropic", model: "deepseek-v4-pro" })).is_err()
-    assert (try resolve(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" })).is_err()
+    assert resolve(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" })?.protocol() == .Messages
     assert (try resolve(Preferences { provider: "opencode-go", model: "deepseek-v4.1-flash-1214" })).is_err()
     assert (try resolve(Preferences { provider: "anthropic", model: "claude-sonnet-5-6", thinking: "off" })).is_err()
     assert (try resolve(Preferences { provider: "anthropic", model: "claude-opus-5-6", thinking: "off" })).is_err()

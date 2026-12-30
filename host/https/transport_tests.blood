@@ -14,7 +14,8 @@ priv fn fake_child(script: str) -> std.sys.IoChild needs { std.sys.Process } fai
 
 test "curl command pins endpoints and excludes inherited context" {
     for route in [hosted.Route.OpenCodeGo, hosted.Route.Anthropic] {
-        let command = request_command(.Completion(route))
+        let selection = hosted.resolve(hosted.Preferences { provider: route.provider_id() })?
+        let command = request_command(.Completion(selection.completion_path()?))
         assert command.program == "/usr/bin/curl"
         assert command.cwd == "/"
         assert command.env is .Some(values) && values.is_empty()
@@ -120,4 +121,33 @@ test "cancellation promptly stops and reaps an unresponsive fake child" {
         assert (try std.sys.Process.kill(child_pid.to_u64(), 0)).is_err()
         assert std.sys.Clock.now() - started_ns < 1000000000
     }
+}
+
+test "Go Messages pins its own endpoint and preserves Go authorization policy" {
+    let selection = hosted.resolve(hosted.Preferences { provider: "opencode-go", model: "claude-haiku-5-5" })?
+    let command = request_command(.Completion(selection.completion_path()?))
+    assert command.args.contains("https://opencode.ai/inference/go/anthropic/v1/messages")
+    assert !command.args.contains("https://api.anthropic.com/v1/messages")
+    let body = hosted.encode_request(selection, "policy", "task", "{}")?
+    let config = encode_config(selection.route(), FAKE_KEY, FAKE_SESSION, body)?
+    assert config.contains("Authorization: Bearer $FAKE_KEY") && config.contains("x-opencode-session: $FAKE_SESSION")
+    assert !config.contains("x-api-key:") && !config.contains("anthropic-version:")
+    assert config.contains("output_config") && !config.contains("response_format")
+}
+
+test "OpenAI pins Responses and authenticated catalog without foreign headers or task input" {
+    let selection = hosted.resolve(hosted.Preferences { provider: "openai" })?
+    let completion = request_command(.Completion(selection.completion_path()?))
+    assert completion.args.contains("https://api.openai.com/v1/responses")
+    let catalog = request_command(.Catalog(.OpenAI))
+    assert catalog.args.contains("https://api.openai.com/v1/models") && catalog.args.contains("GET")
+    let headers = request_headers(.OpenAI, FAKE_KEY)?
+    let body = hosted.encode_request(selection, "policy", "task-marker", "{}")?
+    let config = encode_config(.OpenAI, FAKE_KEY, FAKE_SESSION, body)?
+    assert headers.contains("Authorization: Bearer $FAKE_KEY") && config.contains("Authorization: Bearer $FAKE_KEY")
+    assert !headers.contains("task-marker") && !headers.contains("data-raw")
+    for forbidden in ["x-api-key:", "anthropic-version:", "x-opencode-session:"] {
+        assert !headers.contains(forbidden) && !config.contains(forbidden)
+    }
+    assert (try request_headers(.OpenAI, "")).is_err()
 }

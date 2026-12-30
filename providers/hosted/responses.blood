@@ -1,0 +1,76 @@
+namespace hosted
+
+fn encode_responses(selection: Selection, system_prompt: str, request: str, schema: str) -> str fails { Error } {
+    let thinking = selection.thinking_mode()
+    if thinking is .Default | .Off { fail Error.InvalidRequest }
+    let effort = inference.effort_name(thinking)
+    let model = std.json.encode(selection.model_id())
+    let system = std.json.encode(system_prompt)
+    let user = std.json.encode(request)
+    let limit = selection.output_limit()
+    let wire = "{\"model\":$model,\"instructions\":$system,\"input\":$user,\"max_output_tokens\":$limit,\"store\":false,\"stream\":false,\"reasoning\":{\"effort\":${std.json.encode(effort)}},\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"dyot_proposal\",\"strict\":true,\"schema\":$schema}}}"
+    if wire.len() > inference.MAX_REQUEST_BYTES { fail Error.Limit }
+    wire
+}
+
+priv fn validate_reasoning_parts(parts: std.json.Cursor, expected: str) fails { Error, std.json.Bad } {
+    let items = parts
+    loop {
+        let .Some(part) = items.next_elem()? else { break }
+        if part.field("type")?.as_str()? != expected { fail Error.MalformedReply }
+        let _ = part.field("text")?.as_str()?
+    }
+}
+
+priv fn discard_reasoning(item: std.json.Cursor) fails { Error, std.json.Bad } {
+    if item.get_field("status")? is .Some(status) {
+        if status.as_str()? != "completed" { fail Error.MalformedReply }
+    }
+    validate_reasoning_parts(item.field("summary")?, "summary_text")?
+    if item.get_field("content")? is .Some(content) { validate_reasoning_parts(content, "reasoning_text")? }
+    if item.get_field("encrypted_content")? is .Some(encrypted) {
+        if encrypted.kind()? != .Null { let _ = encrypted.as_str()? }
+    }
+}
+
+priv fn response_message(item: std.json.Cursor) -> str fails { Error, std.json.Bad } {
+    if item.field("role")?.as_str()? != "assistant" || item.field("status")?.as_str()? != "completed" { fail Error.MalformedReply }
+    reject_tool_fields(item)?
+    if item.get_field("phase")? is .Some(phase) {
+        if phase.kind()? != .Null && phase.as_str()? != "final_answer" { fail Error.MalformedReply }
+    }
+    let content = item.field("content")?
+    let .Some(part) = content.next_elem()? else { fail Error.MalformedReply }
+    if content.next_elem()?.is_some() || part.field("type")?.as_str()? != "output_text" { fail Error.MalformedReply }
+    reject_tool_fields(part)?
+    let text = part.field("text")?.as_str()?
+    if text.is_empty() { fail Error.MalformedReply }
+    text
+}
+
+fn decode_responses(root: std.json.Cursor) -> Reply fails { Error, std.json.Bad } {
+    if root.field("object")?.as_str()? != "response" || root.field("status")?.as_str()? != "completed" { fail Error.MalformedReply }
+    if root.get_field("incomplete_details")? is .Some(details) {
+        if details.kind()? != .Null { fail Error.MalformedReply }
+    }
+    reject_tool_fields(root)?
+    let items = root.field("output")?
+    let content: Option<str> = .None
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        let kind = item.field("type")?.as_str()?
+        if kind == "reasoning" { discard_reasoning(item)? }
+        else if kind == "message" {
+            if content.is_some() { fail Error.MalformedReply }
+            content = .Some(response_message(item)?)
+        } else { fail Error.MalformedReply }
+    }
+    let .Some(content) = content else { fail Error.MalformedReply }
+    let usage = root.field("usage")?
+    let prompt_tokens = usage.field("input_tokens")?.as_u64()?
+    let output_tokens = usage.field("output_tokens")?.as_u64()?
+    if usage.field("total_tokens")?.as_u64()? != usage_sum(prompt_tokens, output_tokens)? { fail Error.MalformedReply }
+    validate_output_breakdown(usage, "input_tokens_details", "cached_tokens", prompt_tokens)?
+    validate_output_breakdown(usage, "output_tokens_details", "reasoning_tokens", output_tokens)?
+    Reply { model: root.field("model")?.as_str()?, content, prompt_tokens, output_tokens }
+}

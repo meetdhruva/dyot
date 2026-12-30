@@ -1,0 +1,131 @@
+namespace acp
+
+fn model_menu() -> ModelMenu {
+    ModelMenu {
+        options: [
+            ModelOption { model: "vendor/a:exact", name: "A (messages, work)", modes: ["default", "high"], default_mode: "default" },
+            ModelOption { model: "vendor/b@v2", name: "B (chat, work)", modes: ["off", "low"], default_mode: "off" }
+        ],
+        current: ModelChoice { model: "vendor/a:exact", thinking: "high" }
+    }
+}
+
+fn configured_opened() -> Adapter {
+    let .Some(adapter) = Adapter.configured(.Some(model_menu())) else { assert false; return Adapter.new() }
+    adapter.accept(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#)
+    adapter.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}"#)
+    let .Some(response) = adapter.open_session("s1") else { assert false; return adapter }
+    assert response.contains("\"configOptions\":[")
+    assert response.contains("A (messages, work)")
+    assert response.contains("\"category\":\"thought_level\"")
+    adapter
+}
+
+fn configure(mut adapter: Adapter, config: str, value: str) -> str {
+    reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"s1\",\"configId\":${std.json.encode(config)},\"value\":${std.json.encode(value)}}}"))
+}
+
+test "configuration advertises exact ids and dependent modes" {
+    let adapter = configured_opened()
+    let same = configure(mut adapter, "model", "vendor/a:exact")
+    assert same.contains("\"currentValue\":\"high\"")
+    let changed = configure(mut adapter, "model", "vendor/b@v2")
+    assert changed.contains("\"currentValue\":\"off\"")
+    assert changed.contains("\"currentValue\":\"vendor/b@v2\"")
+    assert !changed.contains("\"value\":\"high\"")
+    assert configure(mut adapter, "thought_level", "low").contains("\"currentValue\":\"low\"")
+    assert configure(mut adapter, "model", "vendor/b@v2").contains("\"currentValue\":\"low\"")
+    assert configure(mut adapter, "model", "vendor/a:exact").contains("\"currentValue\":\"default\"")
+    assert adapter.model_choice() == .Some(ModelChoice { model: "vendor/a:exact", thinking: "default" })
+}
+
+test "invalid configuration never changes the active choice" {
+    let adapter = configured_opened()
+    let before = adapter.model_choice()
+    assert configure(mut adapter, "model", "A (messages, work)").contains("-32602")
+    assert configure(mut adapter, "model", "other-account/model").contains("-32602")
+    assert configure(mut adapter, "thought_level", "off").contains("-32602")
+    assert configure(mut adapter, "connection", "personal").contains("-32602")
+    for params in [
+        r#"{"sessionId":"stale","configId":"model","value":"vendor/b@v2"}"#,
+        r#"{"sessionId":"s1","configId":"model","value":true}"#,
+        r#"{"sessionId":"s1","configId":"model","value":"vendor/b@v2","extra":0}"#,
+        r#"{"sessionId":"s1","configId":"model","configId":"model","value":"vendor/b@v2"}"#,
+        r#"{"sessionId":"s1","configId":"model","value":"vendor/b@v2","value":"vendor/a:exact"}"#,
+        r#"{"sessionId":"s1","configId":"model"}"#
+    ] {
+        assert reply(adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":$params}")).contains("-32602")
+        assert adapter.model_choice() == before
+    }
+    assert adapter.phase == .Idle
+    adapter.accept(r#"{"jsonrpc":"2.0","method":"session/set_config_option","params":{"sessionId":"s1","configId":"model","value":"vendor/b@v2"}}"#)
+    assert adapter.model_choice() == before
+    assert reply(adapter.accept(r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s1","configId":"model","value":"vendor/b@v2"},"extra":true}"#)).contains("-32602")
+    assert adapter.model_choice() == before
+}
+
+test "an editor can set options only after the session opens" {
+    let .Some(adapter) = Adapter.configured(.Some(model_menu())) else { assert false; return }
+    adapter.accept(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#)
+    assert configure(mut adapter, "model", "vendor/b@v2").contains("-32600")
+    adapter.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}"#)
+    assert configure(mut adapter, "model", "vendor/b@v2").contains("-32600")
+    assert adapter.open_session("s1").is_some()
+    let response = reply(adapter.accept(r#"{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"s1","configId":"model","value":"vendor/b@v2","_meta":{"custom":"private"}}}"#))
+    assert response.contains("\"currentValue\":\"vendor/b@v2\"")
+    assert !response.contains("private")
+}
+
+test "configuration for the next prompt survives reads and cancellation" {
+    let adapter = configured_opened()
+    start_prompt(mut adapter)
+    assert configure(mut adapter, "model", "vendor/b@v2").contains("\"currentValue\":\"off\"")
+    assert adapter.phase == .Prompting
+    adapter.reads_enabled = true
+    assert adapter.request_read("/tmp/project/a").is_some()
+    assert configure(mut adapter, "thought_level", "default").contains("-32602")
+    assert configure(mut adapter, "thought_level", "low").contains("\"currentValue\":\"low\"")
+    assert adapter.pending_read.is_some()
+    adapter.accept(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#)
+    assert configure(mut adapter, "model", "vendor/b@v2").contains("\"currentValue\":\"low\"")
+    assert adapter.phase == .Cancelling
+    assert adapter.complete_prompt("s1", .EndTurn).is_some()
+    assert adapter.model_choice() == .Some(ModelChoice { model: "vendor/b@v2", thinking: "low" })
+}
+
+test "ordinary adapters have no model configuration" {
+    let adapter = opened()
+    assert adapter.model_choice().is_none()
+    assert configure(mut adapter, "model", "vendor/b@v2").contains("-32601")
+    let plain = initialized()
+    plain.accept(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}"#)
+    assert plain.open_session("s1") == .Some(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}"#)
+}
+
+test "menus reject duplicates unsafe labels and unavailable defaults" {
+    assert model_menu().valid()
+    let menu = model_menu()
+    menu.options.push(menu.options[0].clone())
+    assert Adapter.configured(.Some(menu)).is_none()
+    let menu = model_menu()
+    menu.options[0].modes.push("high")
+    assert !menu.valid()
+    let menu = model_menu()
+    menu.options[0].default_mode = "off"
+    assert !menu.valid()
+    let menu = model_menu()
+    menu.current.thinking = "off"
+    assert !menu.valid()
+    let menu = model_menu()
+    menu.current.model = "missing"
+    assert !menu.valid()
+    let menu = model_menu()
+    menu.options[0].name = "unsafe\u{1b}"
+    assert !menu.valid()
+    let menu = model_menu()
+    menu.options[0].modes = []
+    assert !menu.valid()
+    let menu = model_menu()
+    menu.options = []
+    assert !menu.valid()
+}

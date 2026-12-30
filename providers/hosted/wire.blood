@@ -56,23 +56,24 @@ pub fn encode_request(selection: Selection, system_prompt: str, request: str, sc
     let max_tokens = selection.max_output_tokens
     let system = std.json.encode(system_prompt)
     let user = std.json.encode(request)
-    let wire = match selection.route {
-        .OpenCodeGo => {
+    let wire = match selection.protocol {
+        .Responses => encode_responses(selection, system_prompt, request, schema)?
+        .ChatCompletions => {
             let thinking = if selection.thinking is .Default | .Off {
                 "\"thinking\":{\"type\":\"disabled\"}"
             } else {
-                "\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":${std.json.encode(effort_name(selection.thinking))}"
+                "\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":${std.json.encode(inference.effort_name(selection.thinking))}"
             }
             "{\"model\":$selected_model,\"max_tokens\":$max_tokens,\"messages\":[{\"role\":\"system\",\"content\":$system},{\"role\":\"user\",\"content\":$user}],\"stream\":false,$thinking,\"response_format\":{\"type\":\"json_object\"}}"
         }
-        .Anthropic => {
+        .Messages => {
             let thinking = match selection.thinking {
                 .Default => ""
                 .Off => ",\"thinking\":{\"type\":\"disabled\"}"
                 _ => ",\"thinking\":{\"type\":\"adaptive\",\"display\":\"omitted\"}"
             }
             let effort = if selection.thinking is .Default | .Off { "" } else {
-                "\"effort\":${std.json.encode(effort_name(selection.thinking))},"
+                "\"effort\":${std.json.encode(inference.effort_name(selection.thinking))},"
             }
             "{\"model\":$selected_model,\"max_tokens\":$max_tokens,\"system\":$system,\"messages\":[{\"role\":\"user\",\"content\":$user}]$thinking,\"output_config\":{$effort\"format\":{\"type\":\"json_schema\",\"schema\":$schema}}}"
         }
@@ -168,11 +169,14 @@ pub fn decode_reply(selection: Selection, body: str) -> Reply fails { Error } {
     try {
         validate_json(body)?
         let root = std.json.Cursor.new(std.bytes.of_str(body))
-        if root.get_field("error")?.is_some() { fail Error.Upstream }
+        if root.get_field("error")? is .Some(value) {
+            if selection.protocol != .Responses || value.kind()? != .Null { fail Error.Upstream }
+        }
         if root.field("model")?.as_str()? != selection.model { fail Error.MalformedReply }
-        let reply = match selection.route {
-            .OpenCodeGo => decode_chat(root)?
-            .Anthropic => decode_messages(root)?
+        let reply = match selection.protocol {
+            .ChatCompletions => decode_chat(root)?
+            .Messages => decode_messages(root)?
+            .Responses => decode_responses(root)?
         }
         if reply.output_tokens > selection.max_output_tokens {
             fail Error.OutputLimitExceeded {

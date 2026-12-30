@@ -5,7 +5,7 @@ layer Slow: Prompt needs { std.tasks.Tasks } {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer fails { PromptError } {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer fails { PromptError } {
         std.tasks.sleep(std.time.seconds(10)) catch {
             std.tasks.Cancelled { .. } => { fail PromptError { message: "Cancelled" } }
         }
@@ -39,7 +39,7 @@ layer NoInference: Prompt {
         SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
     }
 
-    fn run(blocks: Vec<acp.Block>, expected: Option<str>) -> Answer {
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer {
         assert false
         Answer { text: "" }
     }
@@ -123,5 +123,36 @@ test "cancellation and a finite deadline release a pending editor read" {
         std.sys.Clock.TestControl.set_step(std.time.seconds(2))
         check_blocked_read("")?
         assert std.sys.Stdio.Capture.stdout_text()?.contains("timed out")
+    }
+}
+
+test "an editor read completes while the next model changes" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Poll.Test } {
+        let menu = acp.ModelMenu {
+            options: [
+                acp.ModelOption { model: "a", name: "A (work)", modes: ["high"], default_mode: "high" },
+                acp.ModelOption { model: "b", name: "B (work)", modes: ["default"], default_mode: "default" }
+            ],
+            current: acp.ModelChoice { model: "a", thinking: "high" }
+        }
+        let .Some(adapter) = acp.Adapter.configured(.Some(menu)) else { assert false; return }
+        for line in seed().lines() {
+            if !line.is_empty() { adapter.accept(line) }
+        }
+        adapter.open_session("session-1")
+        adapter.reads_enabled = true
+        let .Prompt { session_id, .. } = adapter.accept(prompt_record()) else { assert false; return }
+        let reader = Reader.new()
+        reader.chunk.push_str(r#"{"jsonrpc":"2.0","id":10,"method":"session/set_config_option","params":{"sessionId":"session-1","configId":"model","value":"b"}}"#)
+        reader.chunk.push_str("\n")
+        reader.chunk.push_str(r#"{"jsonrpc":"2.0","id":"dyot-read-1","result":{"content":"saved"}}"#)
+        reader.chunk.push_str("\n")
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let file = SelectedFile { path: "/tmp/project/rules.blood", saved: "saved" }
+        assert compare_editor(mut adapter, session_id, file, .None, mut reader, mut poller)? is .Matched
+        assert adapter.model_choice() == .Some(acp.ModelChoice { model: "b", thinking: "default" })
+        assert adapter.phase == .Prompting
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"currentValue\":\"b\"")
     }
 }
