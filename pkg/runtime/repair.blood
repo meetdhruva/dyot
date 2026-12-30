@@ -120,37 +120,29 @@ priv fn verify_tests(experiment: Experiment) -> Evidence needs { Verifier } fail
 pub fn verify(selection: Selection, proposal: Proposal, approved: bool) -> Receipt
     needs { Source, Verifier, Output } fails { Rejected, RegressionRefusal }
 {
-    if !approved { reject("verification declined")? }
     if proposal.file != selection.file || selection.file == selection.tests || selection.output == selection.tests || selection.file == selection.output {
         reject("select the proposed file, a separate suite and a new output")?
     }
     let candidate = apply_edit(proposal)?
-    let .Ok(attempt) = domain.Attempt.new(selection.output, proposal.baseline, candidate) else {
-        fail Rejected { message: "select a new output" }
+    let suite = if approved { Source.read(selection.tests)? } else { "" }
+    let binding = publication_binding(PublicationInputs { candidate: candidate.clone(), originals: "${std.json.encode(proposal.baseline)}\n${std.json.encode(suite)}", target: selection.output.clone(), caller: selection.file.clone() })
+    let .Ok(owner) = domain.Publication.new(binding, false) else { fail Rejected { message: "select a new output" } }
+    defer owner.finish()
+    let .Ok(_) = owner.advance(binding, .Decision(approved)) else { fail Rejected { message: "output declined" } }
+    if owner.next() == .Declined { reject("verification declined")? }
+    let evidence = verify_publication(selection, proposal.baseline, candidate, suite)?
+    let live = Source.read(selection.file)?
+    if live != proposal.baseline { reject("source changed during verification")? }
+    let live_suite = Source.read(selection.tests)?
+    if live_suite != suite { reject("regression suite changed during verification")? }
+    let current = publication_binding(PublicationInputs { candidate: candidate.clone(), originals: "${std.json.encode(live)}\n${std.json.encode(live_suite)}", target: selection.output.clone(), caller: selection.file.clone() })
+    if std.tasks.scope_cancelled() {
+        let _ = owner.advance(binding, .Stop)
+        reject("publication stopped before output creation")?
     }
-    let revision = attempt.state().revision
-    let .Ok(_) = attempt.decide(revision, approved) else {
-        let _ = attempt.finish()
-        fail Rejected { message: "output declined" }
-    }
-    let evidence = verify_attempt(attempt, selection) catch {
-        Rejected { message } => {
-            let _ = attempt.finish()
-            fail Rejected { message }
-        },
-        RegressionRefusal { assessment, baseline_directory, candidate_directory } => {
-            let _ = attempt.finish()
-            fail RegressionRefusal { assessment, baseline_directory, candidate_directory }
-        }
-    }
-    let live = Source.read(selection.file) catch {
-        Rejected { message } => {
-            let _ = attempt.finish()
-            fail Rejected { message }
-        }
-    }
-    let state = create_verified(move attempt, live)?
-    if state.disposition != .Some(.Confirmed) || state.effect_revision != .Some(revision) {
+    let .Ok(permit) = owner.dispatch(current) else { fail Rejected { message: "source or suite changed during verification" } }
+    let outcome = create_publication(move permit, current, selection.output, candidate)?
+    if outcome != .Verified {
         reject("output creation unconfirmed. Inspect the target before retrying")?
     }
     Receipt {
@@ -163,18 +155,14 @@ pub fn verify(selection: Selection, proposal: Proposal, approved: bool) -> Recei
     }
 }
 
-priv fn verify_attempt(attempt: domain.Attempt, selection: Selection) -> Evidence
+priv fn verify_publication(selection: Selection, baseline: str, candidate: str, suite: str) -> Evidence
     needs { Source, Verifier } fails { Rejected, RegressionRefusal }
 {
-    let baseline = Source.read(selection.file)?
-    let .Ok(_) = attempt.validate(baseline) else {
-        fail Rejected { message: "proposal does not match the current source" }
-    }
-    let suite = Source.read(selection.tests)?
+    if Source.read(selection.file)? != baseline { reject("proposal does not match the current source")? }
     let experiment = Experiment {
         selection: selection.clone()
         baseline: baseline.clone()
-        candidate: attempt.replacement().to_owned()
+        candidate: candidate.clone()
         suite: suite.clone()
     }
     let evidence = verify_tests(experiment)?

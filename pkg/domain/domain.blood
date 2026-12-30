@@ -50,28 +50,8 @@ pub fn assess_verdict(criteria: [EvidenceState], obligations_clear: bool) -> Ver
 @derive(Copy, Eq, Show)
 pub struct Revision { value: u64 }
 
-pub struct ProposedChange {
-    revision: Revision,
-    target: str,
-    baseline: str,
-    replacement: str
-}
-
-pub linear struct PossibleDispatch { priv owner: Attempt, priv proposal: ProposedChange, priv disposition: Disposition }
-
 @derive(Copy, Eq, Show)
 pub enum Rejection {
     StaleRevision, StaleBaseline, Stopped, Refused, EmptyTarget,
     DecisionRequired, DecisionResolved, RevisionExhausted
 }
-
-pub fn PossibleDispatch.target(change: PossibleDispatch) -> view str { change.proposal.target }
-pub fn PossibleDispatch.baseline(change: PossibleDispatch) -> view str { change.proposal.baseline }
-pub fn PossibleDispatch.replacement(change: PossibleDispatch) -> view str { change.proposal.replacement }
-pub fn PossibleDispatch.revision(change: PossibleDispatch) -> Revision { change.proposal.revision }
-
-@derive(Copy, Eq, Show)
-pub enum Confirmation { Applied, Lost }
-
-@derive(Copy, Eq, Show)
-pub enum Disposition { Confirmed, Unresolved }

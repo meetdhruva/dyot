@@ -1,0 +1,52 @@
+namespace runtime
+
+pub struct PublicationInputs { candidate: str, originals: str, target: str, caller: str }
+
+pub fn publication_binding(inputs: PublicationInputs) -> domain.PublicationBinding {
+    domain.PublicationBinding {
+        candidate: identity.sha256(inputs.candidate)
+        originals: identity.sha256(inputs.originals)
+        target: inputs.target.clone()
+        caller: inputs.caller.clone()
+        revision: domain.Revision { value: 0 }
+    }
+}
+
+pub fn project_publication_binding(record: str, root: str, caller: str) -> domain.PublicationBinding fails { Rejected } {
+    let offer = std.json.decode<ProjectOffer>(record) catch { std.json.Bad { .. } => fail Rejected { message: "incomplete publication review" } }
+    let plan = read_approved(record, offer.approval_sha256)?
+    if plan.root != root { reject("the publication review belongs to another root")? }
+    domain.PublicationBinding {
+        candidate: plan.evidence.candidate_sha256.clone()
+        originals: identity.sha256("${plan.project_sha256}\n${plan.compiler_sha256}\n${plan.digest()}")
+        target: root.clone()
+        caller: caller.clone()
+        revision: domain.Revision { value: 0 }
+    }
+}
+
+pub fn validate_publication_changes(record: str, root: str, changes: Vec<domain.Change>) fails { Rejected } {
+    let offer = std.json.decode<ProjectOffer>(record) catch { std.json.Bad { .. } => fail Rejected { message: "incomplete publication review" } }
+    let plan = read_approved(record, offer.approval_sha256)?
+    if plan.root != root || plan.changes.len() != changes.len() { reject("the displayed changes differ from the approved candidate")? }
+    for index in 0..changes.len() {
+        let expected = plan.changes[index]
+        let shown = changes[index]
+        if shown.path != std.path.join(root, expected.path) || shown.before != expected.before || shown.after != expected.after {
+            reject("the displayed changes differ from the approved candidate")?
+        }
+    }
+}
+
+pub fn publication_status(outcome: domain.PublicationOutcome) -> str {
+    match outcome { .Uncertain => "uncertain", .SavedUnverified => "saved_unverified", .Verified => "verified" }
+}
+
+pub fn publication_outcome(status: str) -> domain.PublicationOutcome fails { Rejected } {
+    match status {
+        "uncertain" => .Uncertain,
+        "saved_unverified" => .SavedUnverified,
+        "verified" => .Verified,
+        _ => fail Rejected { message: "unknown publication outcome" }
+    }
+}

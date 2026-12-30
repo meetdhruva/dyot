@@ -92,8 +92,9 @@ test "EOF interrupts saved verification without replaying a save" {
 }
 
 layer SavedResult: Approval {
-    fn apply(payload: str) -> SavedChange {
-        assert payload == "opaque-private-payload"
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        permit.discard()
+        assert payload == review_payload()
         SavedChange { record: "opaque-saved-result", notice: "Recovery in review.json" }
     }
 }
@@ -123,8 +124,9 @@ test "review summary and usage precede permission and confirmation follows save"
 }
 
 layer CancelAfterSave: Approval needs { std.sys.Stdio.CaptureControl } {
-    fn apply(payload: str) -> SavedChange {
-        assert payload == "opaque-private-payload"
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        permit.discard()
+        assert payload == review_payload()
         std.sys.Stdio.Capture.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session-1\"}}\n")
         SavedChange { record: "opaque-saved-result", notice: "Recovery in review.json" }
     }

@@ -13,14 +13,39 @@ priv fn approve_answer(root: str, mut adapter: acp.Adapter, session_id: str, ans
 }
 
 layer ApplyReviewed: Approval {
-    fn apply(payload: str) -> SavedChange {
-        assert payload == "opaque-private-payload"
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        permit.discard()
+        assert payload == review_payload()
         SavedChange { record: "Applied two reviewed saved-file changes." }
     }
 }
 
 layer NeverApply: Approval {
-    fn apply(payload: str) -> SavedChange { assert false; SavedChange { record: "" } }
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        permit.discard(); assert false; SavedChange { record: "" } }
+}
+
+priv fn review_payload() -> str {
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let plan = runtime.RepairPlan {
+        root: "/tmp/project"
+        project_sha256: digest.clone()
+        compiler_sha256: digest.clone()
+        tests: "rules_tests.blood"
+        changes: [domain.Change { path: "a.blood", before: "first saved", after: "first changed" }, domain.Change { path: "b.blood", before: "second saved", after: "second changed" }]
+        evidence: runtime.ProjectProof { baseline_sha256: digest.clone(), candidate_sha256: digest.clone(), suites: ["rules_tests.blood"], tests: ["boundary"], failed_before: ["boundary"] }
+    }
+    std.json.encode(runtime.ProjectOffer {
+        status: "ready_for_review"
+        summary: "opaque-private-payload"
+        model: "fixture"
+        model_calls: 1
+        prompt_tokens: 0
+        output_tokens: 0
+        route: .None
+        review: .Some(plan.clone())
+        approval_sha256: plan.digest()
+    })
 }
 
 priv fn review_answer() -> Answer {
@@ -31,7 +56,7 @@ priv fn review_answer() -> Answer {
                 Change { path: "/tmp/project/a.blood", before: "first saved", after: "first changed" },
                 Change { path: "/tmp/project/b.blood", before: "second saved", after: "second changed" }
             ],
-            payload: "opaque-private-payload"
+            payload: review_payload()
         })
     }
 }
@@ -203,7 +228,8 @@ test "empty investigation outcomes are errors" {
 }
 
 layer EmptyApply: Approval {
-    fn apply(payload: str) -> SavedChange { SavedChange { record: "" } }
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> SavedChange {
+        permit.discard(); SavedChange { record: "" } }
 }
 
 test "empty apply outcome is an error without claiming no changes" {
@@ -213,5 +239,24 @@ test "empty apply outcome is an error without claiming no changes" {
         assert output.contains("apply operation returned no outcome")
         assert !output.contains("end_turn")
         assert !output.contains("No saved changes were applied")
+    }
+}
+
+test "the editor cannot approve a displayed diff that differs from the reviewed payload" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply } {
+        let adapter = review_adapter()
+        let reader = Reader.new()
+        reader.chunk.push_str(all_reads())
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let answer = review_answer()
+        let .Some(review) = answer.review else { assert false; return }
+        review.changes[0].after = "a different candidate"
+        answer.review = .Some(review.clone())
+        assert !approve_answer("/tmp/project", mut adapter, "session-1", answer, mut reader, mut poller)?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("displayed changes differ")
+        assert !output.contains("session/request_permission")
+        assert !output.contains("fs/read_text_file")
     }
 }

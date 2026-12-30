@@ -59,11 +59,18 @@ priv fn solve_terminal(options: dyotcli.Options, session: inferencehttp.Session)
         if offer.status == "blocked" { return 1 }
         return 0
     }
-    if !terminal.approve_project(offer, paths.compiler, paths.scratch)? {
+    let binding = runtime.project_publication_binding(record, paths.root, "local")?
+    let .Ok(owner) = domain.Publication.new(binding, false) else { fail runtime.Rejected { message: "invalid publication binding" } }
+    defer owner.finish()
+    let approved = terminal.approve_project(offer, paths.compiler, paths.scratch)?
+    let .Ok(_) = owner.advance(binding, .Decision(approved)) else { fail runtime.Rejected { message: "publication decision is stale" } }
+    if !approved {
         print_result("{\"status\":\"declined\"}")?
         return 3
     }
-    let saved = save_approved(paths, record, offer.approval_sha256, .InProcess)?
+    check_cancellation()?
+    let .Ok(permit) = owner.dispatch(binding) else { fail runtime.Rejected { message: "publication was stopped" } }
+    let saved = verify_saved(paths, move write_reviewed(paths, record, offer.approval_sha256, .InProcess, move permit)?)?
     print_result(std.json.encode(saved))?
     0
 }

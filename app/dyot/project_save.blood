@@ -55,10 +55,16 @@ priv fn confirm_imported(input: CapturedProject, plan: runtime.RepairPlan)
     }
 }
 
-priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource)
+priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, move permit: domain.PublicationPermit)
     -> SaveResult needs { std.os.Libc, std.sys.Process }
     fails { runtime.Rejected }
 {
+    let binding = permit.binding()
+    let current = runtime.project_publication_binding(record, paths.root, binding.caller) catch {
+        runtime.Rejected { message } => { permit.discard(); fail runtime.Rejected { message } }
+    }
+    let .Ok(effect) = permit.consume(current) else { fail runtime.Rejected { message: "the publication permit does not match the reviewed change" } }
+    defer { let _ = effect.finish() }
     let plan = runtime.read_approved(record, approval)?
     let input = capture_inputs(paths)?
     plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
@@ -71,8 +77,9 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
         localfiles.Refused { message } => fail runtime.Rejected { message },
         std.os.Errno { .. } => fail runtime.Rejected { message: "could not confirm the save. Check the project and its recovery marker before retrying" }
     }
+    let _ = effect.observe(.SavedUnverified)
     SaveResult {
-        status: "saved_unverified"
+        status: runtime.publication_status(.SavedUnverified)
         approval_sha256: approval.clone()
         initial_project_sha256: plan.project_sha256.clone()
         saved_project_sha256: plan.evidence.candidate_sha256.clone()
@@ -86,19 +93,22 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
 priv fn verify_saved(paths: ProjectPaths, move saved: SaveResult) -> SaveResult
     needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
 {
+    if runtime.publication_outcome(saved.status)? != .SavedUnverified {
+        fail runtime.Rejected { message: "verification requires the saved, unverified publication record" }
+    }
     confirm_saved(paths, saved) catch {
         runtime.Rejected { message } => fail runtime.Rejected {
             message: "Files were saved but verification is incomplete. $message. Review retained copies in ${saved.recovery} before taking further action."
         }
     }
-    saved.status = "verified"
+    saved.status = runtime.publication_status(.Verified)
     move saved
 }
 
 priv fn save_approved(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource)
     -> SaveResult needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
 {
-    verify_saved(paths, move write_reviewed(paths, record, approval, source)?)?
+    save_decided(paths, record, approval, source, true)?
 }
 
 priv fn recover_interrupted(root: str, record: str, approval: str) -> RecoveryResult
@@ -112,4 +122,17 @@ priv fn recover_interrupted(root: str, record: str, approval: str) -> RecoveryRe
         std.os.Errno { .. } => fail runtime.Rejected { message: "check the pending recovery marker and retained copies before retrying" }
     }
     RecoveryResult { status: "restored", project_sha256: plan.project_sha256.clone(), recovery }
+}
+
+priv fn save_decided(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, approved: bool)
+    -> SaveResult needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+{
+    let _ = runtime.read_approved(record, approval)?
+    let binding = runtime.project_publication_binding(record, paths.root, "local")?
+    let .Ok(owner) = domain.Publication.new(binding, false) else { fail runtime.Rejected { message: "invalid publication binding" } }
+    defer owner.finish()
+    let .Ok(_) = owner.advance(binding, .Decision(approved)) else { fail runtime.Rejected { message: "publication decision is stale" } }
+    check_cancellation()?
+    let .Ok(permit) = owner.dispatch(binding) else { fail runtime.Rejected { message: "publication was declined or stopped" } }
+    verify_saved(paths, move write_reviewed(paths, record, approval, source, move permit)?)?
 }

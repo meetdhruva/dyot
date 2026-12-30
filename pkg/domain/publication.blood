@@ -1,0 +1,110 @@
+namespace domain
+
+@derive(Eq)
+pub struct PublicationBinding {
+    candidate: str
+    originals: str
+    target: str
+    caller: str
+    revision: Revision
+}
+
+@derive(Copy, Eq, Show)
+pub enum PublicationStep { ReadBeforeDecision, AskDecision, ReadBeforeDispatch, Ready, Declined, Stopped, Dispatched }
+
+@derive(Copy, Eq, Show)
+pub enum PublicationOutcome { Uncertain, SavedUnverified, Verified }
+
+@derive(Copy)
+pub enum PublicationInput { BuffersMatched, Decision(bool), Stop }
+
+pub linear struct Publication {
+    priv binding: PublicationBinding
+    priv step: PublicationStep
+    priv editor: bool
+}
+
+pub linear struct PublicationPermit { priv binding: PublicationBinding }
+
+pub linear struct PublicationEffect {
+    priv binding: PublicationBinding
+    priv outcome: PublicationOutcome
+}
+
+pub fn Publication.new(binding: PublicationBinding, editor: bool) -> Result<Publication, Rejection> {
+    if binding.target.is_empty() || binding.candidate.is_empty() || binding.originals.is_empty() || binding.caller.is_empty() { return .Err(.EmptyTarget) }
+    .Ok(Publication { binding: binding.clone(), step: if editor { .ReadBeforeDecision } else { .AskDecision }, editor })
+}
+
+pub fn Publication.next(owner: Publication) -> PublicationStep { owner.step }
+
+pub fn Publication.advance(mut owner: Publication, expected: PublicationBinding, input: PublicationInput) -> Result<PublicationStep, Rejection> {
+    if input is .Stop { owner.step = .Stopped; return .Ok(.Stopped) }
+    if owner.step == .Stopped { return .Err(.Stopped) }
+    if owner.binding.revision != expected.revision { return .Err(.StaleRevision) }
+    if owner.binding != expected { return .Err(.StaleBaseline) }
+    match input {
+        .BuffersMatched => {
+            if owner.step == .ReadBeforeDecision { owner.step = .AskDecision }
+            else if owner.step == .ReadBeforeDispatch { owner.step = .Ready }
+            else { return .Err(.DecisionRequired) }
+        },
+        .Decision(approved) => {
+            if owner.step != .AskDecision { return .Err(.DecisionResolved) }
+            owner.step = if !approved { .Declined } else if owner.editor { .ReadBeforeDispatch } else { .Ready }
+        },
+        .Stop => {}
+    }
+    .Ok(owner.step)
+}
+
+pub fn Publication.dispatch(mut owner: Publication, current: PublicationBinding) -> Result<PublicationPermit, Rejection> {
+    if owner.step == .Stopped { return .Err(.Stopped) }
+    if owner.binding.revision != current.revision { return .Err(.StaleRevision) }
+    if owner.binding != current { return .Err(.StaleBaseline) }
+    if owner.step == .Declined || owner.step == .Dispatched { return .Err(.DecisionResolved) }
+    if owner.step != .Ready { return .Err(.DecisionRequired) }
+    owner.step = .Dispatched
+    .Ok(PublicationPermit { binding: owner.binding.clone() })
+}
+
+pub fn PublicationPermit.binding(permit: PublicationPermit) -> PublicationBinding { permit.binding.clone() }
+
+pub fn PublicationPermit.consume(move permit: PublicationPermit, current: PublicationBinding) -> Result<PublicationEffect, Rejection> {
+    let PublicationPermit { binding } = move permit
+    if binding.revision != current.revision { return .Err(.StaleRevision) }
+    if binding != current { return .Err(.StaleBaseline) }
+    .Ok(PublicationEffect { binding: move binding, outcome: .Uncertain })
+}
+
+pub fn PublicationPermit.discard(move permit: PublicationPermit) {
+    let PublicationPermit { binding } = move permit
+}
+
+pub fn PublicationEffect.observe(mut effect: PublicationEffect, outcome: PublicationOutcome) -> PublicationOutcome {
+    if outcome == .Verified || (outcome == .SavedUnverified && effect.outcome == .Uncertain) { effect.outcome = outcome }
+    effect.outcome
+}
+
+pub fn PublicationEffect.finish(move effect: PublicationEffect) -> PublicationOutcome {
+    let PublicationEffect { binding, outcome } = move effect
+    outcome
+}
+
+pub fn Publication.finish(move owner: Publication) {
+    let Publication { binding, step, editor } = move owner
+}
+
+pub fn Publication.correct(mut owner: Publication, expected: Revision, replacement: PublicationBinding) -> Result<PublicationBinding, Rejection> {
+    if owner.step == .Stopped { return .Err(.Stopped) }
+    if owner.binding.revision != expected { return .Err(.StaleRevision) }
+    if replacement.caller != owner.binding.caller { return .Err(.StaleBaseline) }
+    if replacement.target.is_empty() || replacement.candidate.is_empty() || replacement.originals.is_empty() { return .Err(.EmptyTarget) }
+    let next = expected.value.checked_add(1) catch { std.Overflow { .. } => { return .Err(.RevisionExhausted) } }
+    owner.binding = replacement.clone()
+    owner.binding.revision = Revision { value: next }
+    if owner.step != .Dispatched { owner.step = if owner.editor { .ReadBeforeDecision } else { .AskDecision } }
+    .Ok(owner.binding.clone())
+}
+
+pub fn PublicationEffect.binding(effect: PublicationEffect) -> PublicationBinding { effect.binding.clone() }

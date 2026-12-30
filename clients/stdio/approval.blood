@@ -91,34 +91,72 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
         stop_review(mut adapter, session_id, "The editor must support fs/read_text_file to review saved-file changes.", answer.usage)?
         return false
     }
-    match compare_review(mut adapter, session_id, review, answer.usage, mut reader, mut poller)? {
-        .Matched => (), .Stopped => { return false }, .Closed => { return true }
+    let shown: Vec<domain.Change> = []
+    for change in review.changes { shown.push(domain.Change { path: change.path.clone(), before: change.before.clone(), after: change.after.clone() }) }
+    runtime.validate_publication_changes(review.payload, root, shown) catch {
+        runtime.Rejected { .. } => {
+            stop_review(mut adapter, session_id, "The displayed changes differ from the approved candidate.", answer.usage)?
+            return false
+        }
     }
-    if !answer.text.is_empty() { write_line(acp.encode_text_update(session_id, with_usage(answer.text, answer.usage)))? }
-    let .Some(request) = adapter.request_permission(content) else {
-        stop_review(mut adapter, session_id, "Could not request permission.", answer.usage)?
+    let binding = runtime.project_publication_binding(review.payload, root, session_id) catch {
+        runtime.Rejected { .. } => {
+            stop_review(mut adapter, session_id, "The publication review is invalid.", answer.usage)?
+            return false
+        }
+    }
+    let .Ok(owner) = domain.Publication.new(binding, true) else {
+        stop_review(mut adapter, session_id, "The publication binding is invalid.", answer.usage)?
         return false
     }
-    write_line(request)?
-    match await_permission(mut adapter, session_id, answer.usage, mut reader, mut poller)? {
-        .Matched => (), .Stopped => { return false }, .Closed => { return true }
-    }
-    match compare_review(mut adapter, session_id, review, answer.usage, mut reader, mut poller)? {
-        .Matched => (), .Stopped => { return false }, .Closed => { return true }
+    defer owner.finish()
+    loop {
+        match owner.next() {
+            .ReadBeforeDecision | .ReadBeforeDispatch => {
+                match compare_review(mut adapter, session_id, review, answer.usage, mut reader, mut poller)? {
+                    .Matched => {
+                        let .Ok(_) = owner.advance(binding, .BuffersMatched) else { return false }
+                    },
+                    .Stopped => { let _ = owner.advance(binding, .Stop); return false },
+                    .Closed => { let _ = owner.advance(binding, .Stop); return true }
+                }
+            },
+            .AskDecision => {
+                if !answer.text.is_empty() { write_line(acp.encode_text_update(session_id, with_usage(answer.text, answer.usage)))? }
+                let .Some(request) = adapter.request_permission(content) else {
+                    let _ = owner.advance(binding, .Stop)
+                    stop_review(mut adapter, session_id, "Could not request permission.", answer.usage)?
+                    return false
+                }
+                write_line(request)?
+                match await_permission(mut adapter, session_id, answer.usage, mut reader, mut poller)? {
+                    .Matched => { let .Ok(_) = owner.advance(binding, .Decision(true)) else { return false } },
+                    .Stopped => { let _ = owner.advance(binding, .Decision(false)); return false },
+                    .Closed => { let _ = owner.advance(binding, .Stop); return true }
+                }
+            },
+            .Ready => break,
+            .Declined | .Stopped | .Dispatched => return false
+        }
     }
     loop {
         match poll_active(mut adapter, mut reader, mut poller, 0)? {
             .Waiting => { if reader.at == reader.chunk.len() { break } },
             .EditorRead(_) | .Permission(_) => (),
-            .Closed => { return true },
+            .Closed => { let _ = owner.advance(binding, .Stop); return true },
             .Cancel { eof } => {
+                let _ = owner.advance(binding, .Stop)
                 write_line(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
                 if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { write_line(json)? }
                 return eof
             }
         }
     }
-    let applied = Approval.apply(review.payload) catch {
+    let .Ok(permit) = owner.dispatch(binding) else {
+        stop_review(mut adapter, session_id, "The publication is no longer authorized.", answer.usage)?
+        return false
+    }
+    let applied = Approval.apply(review.payload, move permit) catch {
         PromptError { message } => {
             if adapter.fail_prompt(session_id, message) is .Some(json) { write_line(json)? }
             return false

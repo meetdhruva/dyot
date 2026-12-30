@@ -62,11 +62,11 @@ layer ProjectEditor(paths: ProjectPaths, session: inferencehttp.Session, selecta
 layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
     needs { std.os.Libc, std.sys.Process }
 {
-    fn apply(payload: str) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
+    fn apply(payload: str, move permit: domain.PublicationPermit) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
         let offer = std.json.decode<runtime.ProjectOffer>(payload) catch {
-            std.json.Bad { .. } => fail acpstdio.PromptError { message: "Incomplete editor review." }
+            std.json.Bad { .. } => { permit.discard(); fail acpstdio.PromptError { message: "Incomplete editor review." } }
         }
-        let saved = write_reviewed(paths, payload, offer.approval_sha256, .InProcess) catch {
+        let saved = write_reviewed(paths, payload, offer.approval_sha256, .InProcess, move permit) catch {
             runtime.Rejected { message } => fail acpstdio.PromptError { message }
         }
         let location = escape_markdown_json(std.json.encode(std.path.join(saved.recovery, "review.json")))
