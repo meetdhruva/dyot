@@ -46,7 +46,7 @@ test "new provider models resolve only inside the selected live lookup" {
     assert (try decode_reply(chat, chat_body())).is_err()
     assert (try decode_reply(messages, messages_body())).is_err()
     assert decode_reply(chat, chat_body().replace("deepseek-v4.1-flash", go.model))?.model == go.model
-    assert decode_reply(messages, messages_body().replace("claude-haiku-5-5", anthropic.model))?.model == anthropic.model
+    assert decode_reply(messages, messages_body(anthropic.model))?.model == anthropic.model
     assert !describe("")?.contains(go.model)
     assert !describe("")?.contains(anthropic.model)
 }
@@ -90,5 +90,5 @@ test "catalog access and input validation precede credential or network effects"
     assert (try prepare(Preferences { provider: "opencode-go", model: "deepseek-next", thinking: "medium" }, true)).is_err()
     assert (try prepare(Preferences { provider: "anthropic", model: "claude-haiku-9-9", max_output_tokens: "9000" }, true)).is_err()
     let .Ready(selection) = prepare(Preferences { provider: "anthropic" }, false)? else { assert false; return }
-    assert selection.model_id() == "claude-haiku-5-5"
+    assert selection.model_id() == DEFAULT_MESSAGES_MODEL
 }

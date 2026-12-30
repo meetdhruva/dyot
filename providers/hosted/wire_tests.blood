@@ -8,13 +8,24 @@ fn chat_body() -> str {
     r#"{"model":"deepseek-v4.1-flash","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"proposal","reasoning_content":"not returned"}}],"usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}}"#
 }
 
-fn messages_body() -> str {
-    r#"{"model":"claude-haiku-5-5","role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"not returned","signature":"synthetic"},{"type":"redacted_thinking","data":"synthetic"},{"type":"text","text":"proposal"}],"usage":{"input_tokens":7,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":2}}"#
+priv const DEFAULT_MESSAGES_MODEL: str = "claude-sonnet-5-6"
+
+fn messages_body(model: str = DEFAULT_MESSAGES_MODEL) -> str {
+    let body = "{\"model\":${std.json.encode(model)}"
+    body.push(r#","role":"assistant","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"not returned","signature":"synthetic"},{"type":"redacted_thinking","data":"synthetic"},{"type":"text","text":"proposal"}],"usage":{"input_tokens":7,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":2}}"#)
+    move body
 }
 
-test "default models preserve the existing routes" {
+test "bundled direct Anthropic defaults to Sonnet and Go keeps DeepSeek" {
     assert default_selection(.OpenCodeGo)?.model == "deepseek-v4.1-flash"
-    assert default_selection(.Anthropic)?.model == "claude-haiku-5-5"
+    let direct = default_selection(.Anthropic)?
+    assert direct.model == DEFAULT_MESSAGES_MODEL && direct.thinking_mode() == .Default
+    assert direct.completion_path()? == .AnthropicMessages
+    let named = resolve(Preferences { provider: "anthropic", connection: "work", thinking: "low" })?
+    assert named.model == DEFAULT_MESSAGES_MODEL && named.thinking_mode() == .Low
+    assert (try resolve(Preferences { provider: "anthropic", thinking: "off" })).is_err()
+    let alternate = resolve(Preferences { provider: "anthropic", model: "claude-haiku-5-5", thinking: "off" })?
+    assert alternate.thinking_mode() == .Off && alternate.model == "claude-haiku-5-5"
 }
 
 test "chat request encodes exact nonstreaming options and quoted messages" {
@@ -23,7 +34,8 @@ test "chat request encodes exact nonstreaming options and quoted messages" {
     assert root.field("model")?.as_str()? == default_selection(.OpenCodeGo)?.model
     assert root.field("max_tokens")?.as_u64()? == 768
     assert !root.field("stream")?.as_bool()?
-    assert root.field("thinking")?.field("type")?.as_str()? == "disabled"
+    assert root.field("thinking")?.field("type")?.as_str()? == "enabled"
+    assert root.field("reasoning_effort")?.as_str()? == "high"
     assert root.field("response_format")?.field("type")?.as_str()? == "json_object"
     let messages = root.field("messages")?
     assert messages.index(0)?.field("role")?.as_str()? == "system"
@@ -31,6 +43,14 @@ test "chat request encodes exact nonstreaming options and quoted messages" {
     assert messages.index(1)?.field("role")?.as_str()? == "user"
     assert messages.index(1)?.field("content")?.as_str()? == "request\"\n"
     assert root.get_field("tools")?.is_none()
+}
+
+test "explicit off disables DeepSeek thinking and omits the effort" {
+    let selection = resolve(Preferences { provider: "opencode-go", thinking: "off" })?
+    let text = encode_request(selection, "policy", "request", "{}")?
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    assert root.field("thinking")?.field("type")?.as_str()? == "disabled"
+    assert root.get_field("reasoning_effort")?.is_none()
 }
 
 test "messages request carries schema and one user message" {
@@ -174,9 +194,9 @@ fn selected(route: Route, model_id: str, thinking: inference.Thinking, limit: u6
     })?
 }
 
-test "default request bytes retain the original profiles" {
-    assert encode_request(default_selection(.OpenCodeGo)?, "policy", "request", "{}")? == r#"{"model":"deepseek-v4.1-flash","max_tokens":768,"messages":[{"role":"system","content":"policy"},{"role":"user","content":"request"}],"stream":false,"thinking":{"type":"disabled"},"response_format":{"type":"json_object"}}"#
-    assert encode_request(default_selection(.Anthropic)?, "policy", "request", "{}")? == r#"{"model":"claude-haiku-5-5","max_tokens":768,"system":"policy","messages":[{"role":"user","content":"request"}],"output_config":{"format":{"type":"json_schema","schema":{}}}}"#
+test "default request bytes use the preferred model and its provider settings" {
+    assert encode_request(default_selection(.OpenCodeGo)?, "policy", "request", "{}")? == r#"{"model":"deepseek-v4.1-flash","max_tokens":768,"messages":[{"role":"system","content":"policy"},{"role":"user","content":"request"}],"stream":false,"thinking":{"type":"enabled"},"reasoning_effort":"high","response_format":{"type":"json_object"}}"#
+    assert encode_request(default_selection(.Anthropic)?, "policy", "request", "{}")? == r#"{"model":"claude-sonnet-5-6","max_tokens":768,"system":"policy","messages":[{"role":"user","content":"request"}],"output_config":{"format":{"type":"json_schema","schema":{}}}}"#
 }
 
 test "each protocol encodes two explicit model identities and output limits" {
@@ -197,7 +217,7 @@ test "each protocol encodes two explicit model identities and output limits" {
         let root = std.json.Cursor.new(std.bytes.of_str(wire))
         assert root.field("model")?.as_str()? == model_id
         assert root.field("max_tokens")?.as_u64()? == 4096
-        let response = messages_body().replace("claude-haiku-5-5", model_id)
+        let response = messages_body(model_id)
         assert decode_reply(selection, response)?.model == model_id
         let other = if model_id == "claude-haiku-5-5" { "claude-sonnet-5-6" } else { "claude-haiku-5-5" }
         assert (try decode_reply(selection, response.replace(model_id, other))).is_err()
@@ -258,8 +278,8 @@ test "all Haiku efforts merge adaptive hidden display with structured format" {
 test "wrong response protocol cannot pass an otherwise matching identity" {
     let go = default_selection(.OpenCodeGo)?
     let claude = default_selection(.Anthropic)?
-    assert (try decode_reply(go, messages_body().replace("claude-haiku-5-5", "deepseek-v4.1-flash"))).is_err()
-    assert (try decode_reply(claude, chat_body().replace("deepseek-v4.1-flash", "claude-haiku-5-5"))).is_err()
+    assert (try decode_reply(go, messages_body(go.model_id()))).is_err()
+    assert (try decode_reply(claude, chat_body().replace("deepseek-v4.1-flash", claude.model_id()))).is_err()
 }
 
 test "optional reasoning breakdowns validate without increasing output totals" {

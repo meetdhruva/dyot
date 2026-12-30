@@ -38,14 +38,15 @@ test "the picker and exact launch resolve the same account model and effort" {
     let launch = ["edit", "--root", "/project", "--file", "rule.blood", "--tests", "rule_tests.blood", "--compiler", "/bin/blood", "--scratch", "/trial", "--output", "fixed.blood", "--bind", "alpha=opencode-go:3", "--bind", "beta=opencode-go:4", "--bind", "other=anthropic", "--pick"]
     let options = dyotcli.parse(launch)?
     let choices = model_choices(options.bindings)?
-    let checked: u64 = 0
+    let available: u64 = 0
+    let unavailable: u64 = 0
     for index in 0..choices.len() {
         let choice = choices[index]
-        if choice.model != hosted.resolve(hosted.Preferences { provider: "anthropic" })?.model_id() { continue }
-        let pick = reviewterminal.Pick { index, thinking: "medium" }
+        let pick = reviewterminal.Pick { index, thinking: choice.modes[0].clone() }
         if choice.connection == "other" {
             assert !choice.available
             assert (try apply_pick(options.clone(), choices, pick)).is_err()
+            unavailable += 1
         } else {
             let picked = apply_pick(options.clone(), choices, pick)?
             let actual = hosted.resolve(preferences(picked))?
@@ -53,15 +54,16 @@ test "the picker and exact launch resolve the same account model and effort" {
                 provider: choice.provider.clone()
                 connection: choice.connection.clone()
                 model: choice.model.clone()
-                thinking: "medium"
+                thinking: choice.modes[0].clone()
             })?
             assert actual.connection() == explicit.connection()
             assert actual.model_id() == explicit.model_id()
             assert actual.thinking_mode() == explicit.thinking_mode()
             assert actual.protocol() == explicit.protocol()
             assert picked.key_fd == if choice.connection == "alpha" { 3 } else { 4 }
+            available += 1
         }
-        checked += 1
     }
-    assert checked == 3
+    assert available == 2 * hosted.offerings("opencode-go")?.len()
+    assert unavailable == hosted.offerings("anthropic")?.len()
 }
