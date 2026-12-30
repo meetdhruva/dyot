@@ -1,0 +1,63 @@
+namespace sessionstore
+
+layer DispatchAllowed: DispatchControl {
+    fn cancelled() -> bool { false }
+}
+
+test "an acknowledged stop before provider dispatch retires one hold and leaves no retry" {
+    provide { std.os.Libc, std.sys.Host, DispatchAllowed } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "dispatch-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "dispatch-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 12000)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let input = request_for(store, "first")
+        let start = admit(store, writer, input)?.state.clone()
+        let hold = record(store, start, .Reserve(8000))?
+        let stopped = record(open(directory)?, hold, .Stop)?
+        assert stopped.pending == "model" && stopped.held_tokens == 8000
+        assert (try check_current(store, hold)).is_err()
+        let result = show(open(directory)?, start.objective_id)?
+        assert result.stopped && result.status == "stopped" && result.pending.is_empty() && result.held_tokens == 0
+        assert result.observed_usage.is_none() && result.model_calls == 0
+        assert result.sequence == stopped.sequence + 1 && result.activity == "stopped_before_dispatch"
+        assert (try require_dispatch(store, hold)).is_err()
+        assert admit(store, writer, input)?.replay
+        assert history(store, start.objective_id, 0)?.len() == result.sequence
+        let second = admit(store, writer, request_for(store, "second"))?
+        let issued = reserve_for_dispatch(store, second.state, 12000)?
+        let _ = record(store, issued, .Stop)?
+        assert (try require_dispatch(store, issued)).is_err()
+        assert show(store, issued.objective_id)?.held_tokens == 12000
+        let lost = record(store, issued, .Failure("lost reply"))?
+        assert lost.held_tokens == 12000 && !lost.usage_complete
+        assert (try require_dispatch(store, issued)).is_err()
+        assert show(store, issued.objective_id)?.held_tokens == 12000
+    }
+}
+
+layer DispatchCancelled: DispatchControl {
+    fn cancelled() -> bool { true }
+}
+
+test "local cancellation closes a new reservation before the caller can exchange it" {
+    provide { std.os.Libc, std.sys.Host, DispatchCancelled } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "cancel-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "cancel-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 12000)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let input = request_for(store, "cancelled")
+        let start = admit(store, writer, input)?.state.clone()
+        assert (try reserve_for_dispatch(store, start, 12000)).is_err()
+        let cancelled = show(open(directory)?, start.objective_id)?
+        assert cancelled.stopped && cancelled.usage_complete && cancelled.model_calls == 0
+        assert cancelled.held_tokens == 0 && cancelled.observed_usage.is_none()
+        assert cancelled.sequence == start.sequence + 2 && cancelled.pending.is_empty()
+        assert admit(store, writer, input)?.replay
+    }
+}

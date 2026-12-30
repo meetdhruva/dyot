@@ -1,0 +1,19 @@
+namespace dyot
+
+test "checking a client pipe sends no bytes and detects a disconnected reader" {
+    provide { std.os.Libc, std.sys.ProcSys } {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut pair)?
+        let writer = std.os.from_raw(pair.write)
+        defer std.os.close_quiet(move writer)
+        assert output_connected(pair.write)
+        let batch = std.os.poll_batch(pair.read, std.os.POLLIN)
+        assert std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? == 0
+        std.os.close(std.os.from_raw(pair.read))?
+        assert !output_connected(pair.write)
+        assert !output_connected(pair.read)
+        let output = std.os.open("/dev/null", std.os.O_WRONLY, 0)?
+        defer std.os.close_quiet(move output)
+        assert output_connected(output.borrow().raw_fd())
+    }
+}

@@ -189,6 +189,10 @@ priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, b
                         return false
                     }
                 }
+                if answer.cancelled {
+                    finish_cancelled(mut adapter, session_id, answer)?
+                    return false
+                }
                 return approve_project_answer(root, mut adapter, session_id, answer, mut reader, mut poller)?
             }
             match poll_active(mut adapter, mut reader, mut poller, 10000000)? {

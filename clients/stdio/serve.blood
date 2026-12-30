@@ -17,6 +17,7 @@ pub struct Usage {
 
 pub struct Answer {
     text: str
+    cancelled: bool = false
     usage: Option<Usage> = .None
     review: Option<Review> = .None
 }

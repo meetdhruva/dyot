@@ -63,10 +63,12 @@ priv fn publish_session(attempt: RecordedAttempt, paths: ProjectPaths, body: str
     check_cancellation()?
     let dispatch = sessionstore.record(attempt.store, state, .SaveStarted(state.approval_sha256.clone()))?
     let .Ok(permit) = owner.dispatch(binding) else { fail runtime.Rejected { message: "this save was stopped" } }
-    let saved = write_reviewed(paths, body, state.approval_sha256, .InProcess, move permit)?
+    let saved = write_retained(attempt.store, dispatch, paths, body, move permit)?
     let saved_body = std.json.encode(saved)
     let digest = identity.sha256(saved_body)
     let observed = sessionstore.record(attempt.store, dispatch, .Saved { receipt: digest.clone(), verified: false }, saved_body)?
+    if observed.stopped { return move observed }
+    confirm_dispatch(attempt.store, observed)?
     let checked = verify_saved(paths, move saved)?
     let result = std.json.encode(checked)
     sessionstore.record(attempt.store, observed, .Confirmed { saved: digest, verified: identity.sha256(result) }, result)?

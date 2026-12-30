@@ -1,0 +1,38 @@
+namespace runtime
+
+pub fn check_undispatched(intent: SessionState, current: SessionState, cancelled: bool) -> Option<SessionState> fails { Rejected } {
+    if current.session_id != intent.session_id || current.objective_id != intent.objective_id || current.attempt_id != intent.attempt_id || current.revision != intent.revision {
+        reject("the action belongs to another attempt")?
+    }
+    if intent.stopped || current.pending != intent.pending || current.pending_sequence != intent.pending_sequence || current.sequence < intent.sequence {
+        reject("the pending action changed before dispatch")?
+    }
+    if intent.pending.is_empty() {
+        if intent.status != "running" && intent.status != "saved_unverified" { reject("this action is no longer eligible for dispatch")? }
+        if !current.stopped && (current.activity != intent.activity || current.status != intent.status || current.save_sha256 != intent.save_sha256) {
+            reject("the action changed before dispatch")?
+        }
+    } else {
+        if intent.pending_sequence != intent.sequence || current.status != intent.status || current.activity != intent.activity { reject("this intent is no longer awaiting dispatch")? }
+        if intent.pending == "save" {
+            if current.status != "approved" || current.approval_sha256 != intent.approval_sha256 || current.review_sha256 != intent.review_sha256 { reject("the pending save approval changed")? }
+        } else if intent.pending == "model" {
+            if current.status != "running" || current.held_tokens == 0 || current.held_tokens != intent.held_tokens || current.model_calls == 0 { reject("the pending model request changed")? }
+        } else { reject("unknown pending action")? }
+    }
+    if !current.stopped && current.sequence != intent.sequence { reject("the action is no longer current")? }
+    if !current.stopped && !cancelled { return .None }
+    let stopped = advance_session(current, .Stop)?
+    if current.pending == "model" {
+        stopped.held_tokens = 0
+        stopped.usage_complete = true
+        stopped.model_calls -= 1
+    }
+    if !current.pending.is_empty() {
+        stopped.pending = ""
+        stopped.pending_sequence = 0
+        stopped.status = "stopped"
+        stopped.activity = "stopped_before_dispatch"
+    }
+    .Some(move stopped)
+}

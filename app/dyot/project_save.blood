@@ -58,8 +58,36 @@ priv fn confirm_imported(input: CapturedProject, plan: runtime.RepairPlan)
     }
 }
 
+priv shareable service SaveDispatch {
+    fn require_current() fails { runtime.Rejected }
+}
+
+layer StandaloneSave: SaveDispatch {
+    fn require_current() fails { runtime.Rejected } { check_cancellation()? }
+}
+
+layer RetainedSave(store: sessionstore.Store, intent: runtime.SessionState): SaveDispatch
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+{
+    fn require_current() fails { runtime.Rejected } { confirm_dispatch(store, intent)? }
+}
+
 priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, move permit: domain.PublicationPermit)
     -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { runtime.Rejected }
+{
+    provide { StandaloneSave } { write_current(paths, record, approval, source, move permit)? }
+}
+
+priv fn write_retained(store: sessionstore.Store, intent: runtime.SessionState, paths: ProjectPaths, record: str, move permit: domain.PublicationPermit)
+    -> SaveResult needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+    fails { runtime.Rejected }
+{
+    provide { RetainedSave(store, intent) } { write_current(paths, record, intent.approval_sha256, .InProcess, move permit)? }
+}
+
+priv fn write_current(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, move permit: domain.PublicationPermit)
+    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks, SaveDispatch }
     fails { runtime.Rejected }
 {
     let binding = permit.binding()
@@ -68,6 +96,7 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
     }
     let .Ok(effect) = permit.consume(current) else { fail runtime.Rejected { message: "the publication permit does not match the reviewed change" } }
     defer { let _ = effect.finish() }
+    SaveDispatch.require_current()?
     let plan = runtime.read_approved(record, approval)?
     let input = capture_inputs(paths)?
     plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
@@ -75,8 +104,8 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
     recheck_required_verifier(paths, record, plan)?
     let changed_files: Vec<str> = []
     for change in plan.changes { changed_files.push(change.path.clone()) }
-    check_cancellation()?
     confirm_inputs(input)?
+    SaveDispatch.require_current()?
     let recovery = input.files.apply_reviewed_with_record(paths.root, paths.scratch, plan.changes, record) catch {
         localfiles.Refused { message } => fail runtime.Rejected { message },
         std.os.Errno { .. } => fail runtime.Rejected { message: "could not confirm the save. Check the project and its recovery marker before retrying" }

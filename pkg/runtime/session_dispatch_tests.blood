@@ -1,0 +1,59 @@
+namespace runtime
+
+test "a late acknowledgement cannot start a stopped save or consume its approval twice" {
+    let proposal = sample_offer()?
+    let ready = advance_session(session_fixture(), .Offer { review: proposal.clone(), digest: identity.sha256(std.json.encode(proposal)) })?
+    let approved = advance_session(ready, .Approve(proposal.approval_sha256.clone()))?
+    let intent = advance_session(approved, .SaveStarted(proposal.approval_sha256.clone()))?
+    assert check_undispatched(intent, intent, false)?.is_none()
+    let waiting = advance_session(intent, .Stop)?
+    assert waiting.pending == "save"
+    let .Some(stopped) = check_undispatched(intent, waiting, false)? else { assert false; return }
+    assert stopped.status == "stopped" && stopped.stopped && stopped.pending.is_empty() && stopped.save_sha256.is_empty()
+    assert stopped.activity == "stopped_before_dispatch" && stopped.approval_sha256 == proposal.approval_sha256
+    assert (try advance_session(stopped, .SaveStarted(proposal.approval_sha256.clone()))).is_err()
+    assert (try check_undispatched(intent, stopped, false)).is_err()
+    let .Some(cancelled) = check_undispatched(intent, intent, true)? else { assert false; return }
+    assert cancelled.stopped && cancelled.pending.is_empty()
+    let observed = advance_session(waiting, .Saved { receipt: identity.sha256("observed"), verified: false })?
+    assert observed.status == "saved_unverified" && observed.stopped
+    assert (try check_undispatched(intent, observed, true)).is_err()
+}
+
+test "a withheld request keeps prior reported usage without inventing a provider response" {
+    let previous = advance_session(session_fixture(), .Reserve(100))?
+    let settled = advance_session(previous, .Settle(inference.TokenUsage { input_tokens: 12, output_tokens: 4 }))?
+    let next = advance_session(settled, .Reserve(200))?
+    let stopped = advance_session(next, .Stop)?
+    let .Some(skipped) = check_undispatched(next, stopped, false)? else { assert false; return }
+    assert skipped.observed_usage.is_none() && skipped.usage_complete
+    assert skipped.model_calls == 1 && skipped.held_tokens == 0 && session_charge(skipped)? == 16
+    assert skipped.prompt_tokens == 12 && skipped.output_tokens == 4 && skipped.pending_sequence == 0
+    assert (try check_undispatched(previous, stopped, true)).is_err()
+    let lost = advance_session(stopped, .Failure("reply lost"))?
+    assert (try check_undispatched(next, lost, true)).is_err()
+    assert lost.held_tokens == 200 && !lost.usage_complete
+    let late = advance_session(lost, .Settle(inference.TokenUsage { input_tokens: 3, output_tokens: 1 }))?
+    assert late.stopped && late.status == "stopped" && session_charge(late)? == 20
+}
+
+test "stale progress and changed attempts cannot dispatch and cancellation preserves a saved receipt" {
+    let next = advance_session(session_fixture(), .Activity("list"))?
+    let later = advance_session(next, .Activity("read"))?
+    assert check_undispatched(next, next, false)?.is_none()
+    assert (try check_undispatched(next, later, false)).is_err()
+    let replaced = next.clone()
+    replaced.revision += 1
+    assert (try check_undispatched(next, replaced, true)).is_err()
+    let another = next.clone()
+    another.attempt_id = "another"
+    assert (try check_undispatched(next, another, true)).is_err()
+    let proposal = sample_offer()?
+    let ready = advance_session(later, .Offer { review: proposal.clone(), digest: identity.sha256(std.json.encode(proposal)) })?
+    assert (try check_undispatched(ready, ready, false)).is_err()
+    let approved = advance_session(ready, .Approve(proposal.approval_sha256.clone()))?
+    let intent = advance_session(approved, .SaveStarted(proposal.approval_sha256.clone()))?
+    let saved = advance_session(intent, .Saved { receipt: identity.sha256("receipt"), verified: false })?
+    let .Some(stopped) = check_undispatched(saved, saved, true)? else { assert false; return }
+    assert stopped.stopped && stopped.status == "saved_unverified" && stopped.save_sha256 == saved.save_sha256
+}
