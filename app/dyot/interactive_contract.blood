@@ -49,6 +49,7 @@ pub fn InteractiveProgress.emit(progress: InteractiveProgress, move event: Inter
 
 pub shareable service InteractiveWork {
     fn initial() -> InteractiveSnapshot fails { InteractiveFailure }
+    fn browse(query: interactive.SessionQuery) -> interactive.SessionPage fails { InteractiveFailure }
     fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
     fn reconcile(request: InteractiveRequest) -> InteractiveSnapshot fails { InteractiveFailure }
     fn accept(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure }

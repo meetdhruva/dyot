@@ -84,7 +84,7 @@ priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedRevi
 }
 
 priv fn run(move launch: dyotcli.Options) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
     fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
     if launch.mode == .Help {
@@ -141,6 +141,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
             } else {
                 .Some(start_session(hosted.prepare(preferences(launch), false)?, launch)?)
             }
+            prepare_terminal_signals()?
             return serve_persistent_interactive(launch, session)?
         }
         fail runtime.Rejected { message: "this client does not support a session directory" }
@@ -202,7 +203,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup } {
         let args = std.os.args()
         if !args.is_empty() && args[0] == "tools" { return tools_command(args) }
         let options = launch_options(args) catch {

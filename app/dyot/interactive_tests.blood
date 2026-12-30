@@ -11,6 +11,7 @@ priv fn interactive_fixture_snapshot() -> InteractiveSnapshot {
 
 priv layer InteractiveFixture(log: std.sync.Channel<str>, first_admission: bool, reconciliation: u64): InteractiveWork needs { terminal.TermWakeSys, std.tasks.Tasks } {
     fn initial() -> InteractiveSnapshot { interactive_fixture_snapshot() }
+    fn browse(query: interactive.SessionQuery) -> interactive.SessionPage { interactive.SessionPage { request: query.request, rows: [] } }
     fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot {
         let _ = log.try_send("inspect")
         let snapshot = interactive_fixture_snapshot()

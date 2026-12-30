@@ -3,7 +3,26 @@ namespace interactive
 @derive(std.Show, std.Eq)
 pub enum Command {
     Submit(str), Steer(str), Queue(str), SelectRoute(str), InspectSession(str),
-    Resume(str), Approve(str), Decline(str), Stop, Quit
+    BrowseSessions(SessionQuery), Resume(str), Approve(str), Decline(str), Stop, Quit
+}
+
+@derive(std.Eq, std.Show)
+pub struct SessionPosition { objective_id: str, updated_ms: u64 }
+
+@derive(std.Eq, std.Show)
+pub struct SessionQuery {
+    request: u64
+    filter: str
+    anchor: Option<SessionPosition> = .None
+    newer: bool = false
+}
+
+pub struct SessionPage {
+    request: u64
+    rows: Vec<Choice>
+    older: Option<SessionPosition> = .None
+    newer: Option<SessionPosition> = .None
+    scanned: u64 = 0
 }
 
 pub struct Choice { id: str, label: str }
@@ -13,7 +32,8 @@ pub struct Review { id: str, title: str, diff: str }
 pub enum Message {
     Activity(str), Draft(str), Status { text: str, busy: bool }, Usage(str), Fault(str),
     Routes(Vec<Choice>), Sessions(Vec<Choice>), RouteSelected(str), Review(Review),
-    ResumePreview { id: str, text: str }, ClearResume, ClearReview, Noop
+    SessionPage(SessionPage), SessionsUnavailable { request: u64, reason: str },
+    ResumePreview { id: str, text: str }, ClearResume, ClearReview, Shutdown(u8), Noop
 }
 
 @derive(Copy, std.Eq)
@@ -31,13 +51,22 @@ pub struct State {
     routes: Vec<Choice> = [],
     sessions: Vec<Choice> = [],
     selection: u64 = 0,
+    session_request: u64 = 0,
+    session_pending: bool = false,
+    session_selection_valid: bool = true,
+    session_older: Option<SessionPosition> = .None,
+    session_newer: Option<SessionPosition> = .None,
+    session_scanned: u64 = 0,
+    session_select_first: bool = false,
+    choice_rows: u64 = 1,
     scroll: u32 = 0,
     activity_scroll: u32 = 0,
     follow_activity: bool = true,
     review: Option<Review> = .None,
     resume_id: str = "",
     resume_preview: str = "",
-    route: str = "No route selected"
+    route: str = "No route selected",
+    exit_code: u8 = 0
 }
 
 pub fn State.new() -> State { State { composer: tui.TextInputState.multiline(), filter: tui.TextInputState.single_line() } }
@@ -58,10 +87,53 @@ priv fn matches(state: State) -> Vec<u64> {
     } else {
         for i in 0..state.sessions.len() {
             let row = state.sessions[i]
-            if query.is_empty() || row.label.lower().contains(query) || row.id.lower().contains(query) { indices.push(i) }
+            if (state.session_request > 0 && !state.session_pending) || query.is_empty() || row.label.lower().contains(query) || row.id.lower().contains(query) { indices.push(i) }
         }
     }
     move indices
+}
+
+priv fn replace_sessions(mut state: State, rows: Vec<Choice>, select_first: bool) {
+    if state.panel != .Sessions {
+        state.sessions = rows.clone()
+        return
+    }
+    let before = matches(state)
+    let selected = if state.session_selection_valid && state.selection < before.len() && state.panel != .Routes {
+        state.sessions[before[state.selection]].id.clone()
+    } else { "" }
+    let initially_empty = state.sessions.is_empty()
+    state.sessions = rows.clone()
+    let after = matches(state)
+    state.selection = 0
+    state.session_selection_valid = false
+    for index in 0..after.len() {
+        if state.sessions[after[index]].id == selected {
+            state.selection = index
+            state.session_selection_valid = true
+            return
+        }
+    }
+    if !after.is_empty() && (select_first || initially_empty) { state.session_selection_valid = true }
+}
+
+priv fn failed_session_lookup(mut state: State, request: u64, reason: str) {
+    if request != state.session_request || !state.session_pending { return }
+    state.session_pending = false
+    state.session_selection_valid = false
+    state.session_scanned = 0
+    state.session_older = .None
+    state.session_newer = .None
+    state.sessions.clear()
+    if state.panel == .Sessions { state.selection = 0 }
+    state.fault = "History lookup unavailable. Ctrl+S retries. $reason"
+}
+
+priv fn browse_sessions(mut state: State, anchor: Option<SessionPosition>, newer: bool, select_first: bool) -> Option<Command> {
+    state.session_request += 1
+    state.session_pending = true
+    state.session_select_first = select_first
+    .Some(.BrowseSessions(SessionQuery { request: state.session_request, filter: state.filter.text().clone(), anchor: anchor.clone(), newer }))
 }
 
 pub fn update(mut state: State, move message: Message) -> tui.Action {
@@ -76,7 +148,19 @@ pub fn update(mut state: State, move message: Message) -> tui.Action {
         .Fault(text) => state.fault = text,
         .RouteSelected(label) => state.route = label,
         .Routes(rows) => { state.routes = rows; state.selection = 0 }
-        .Sessions(rows) => { state.sessions = rows; state.selection = 0 }
+        .Sessions(rows) => {
+            if state.session_request == 0 { replace_sessions(mut state, rows, false) }
+        }
+        .SessionPage(page) => {
+            if page.request != state.session_request || !state.session_pending { return .None }
+            state.session_pending = false
+            replace_sessions(mut state, page.rows, state.session_select_first)
+            state.session_older = page.older
+            state.session_newer = page.newer
+            state.session_scanned = page.scanned
+            if state.fault.starts_with("History lookup unavailable.") { state.fault = "" }
+        }
+        .SessionsUnavailable { request, reason } => failed_session_lookup(mut state, request, reason),
         .Review(review) => { state.review = .Some(review); state.scroll = 0 }
         .ResumePreview { id, text } => {
             state.resume_id = id
@@ -86,6 +170,7 @@ pub fn update(mut state: State, move message: Message) -> tui.Action {
         }
         .ClearResume => { state.resume_id = ""; state.resume_preview = "Resume unavailable. Inspect current state." }
         .ClearReview => { state.review = .None; if state.panel == .Diff { state.panel = .Compose } }
+        .Shutdown(exit_code) => { state.exit_code = exit_code; return .Quit }
         .Noop => return .None
     }
     .Redraw
@@ -106,7 +191,11 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
         return .Some(.Stop)
     }
     if ctrl && code == 'q' { return .Some(.Quit) }
-    if ctrl && code == 's' { open_panel(mut state, .Sessions); return .None }
+    if ctrl && code == 's' {
+        let refresh = state.panel == .Sessions
+        if !refresh { open_panel(mut state, .Sessions) }
+        return browse_sessions(mut state, .None, false, !refresh)
+    }
     if ctrl && code == 'r' { open_panel(mut state, .Routes); return .None }
     if ctrl && code == 'd' { open_panel(mut state, .Diff); return .None }
     if code == terminal.KEY_ESCAPE {
@@ -115,17 +204,39 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
         return .None
     }
     if state.panel == .Routes || state.panel == .Sessions {
-        if code != terminal.KEY_DOWN && code != terminal.KEY_UP && code != terminal.KEY_ENTER {
-            if state.filter.text().len() < 256 || code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
+        if state.panel == .Sessions && (code == terminal.KEY_PAGE_DOWN || code == terminal.KEY_PAGE_UP) {
+            if state.session_pending { return .None }
+            let anchor = if code == terminal.KEY_PAGE_UP { state.session_newer.clone() } else { state.session_older.clone() }
+            if anchor.is_some() { return browse_sessions(mut state, anchor, code == terminal.KEY_PAGE_UP, true) }
+            return .None
+        }
+        if code != terminal.KEY_DOWN && code != terminal.KEY_UP && code != terminal.KEY_ENTER && code != terminal.KEY_PAGE_DOWN && code != terminal.KEY_PAGE_UP {
+            let before = state.filter.text().clone()
+            if before.len() < 256 || code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
                 let _ = state.filter.handle_key(tui.KeyEvent { code, mods, kind })
+                if state.filter.text().len() > 256 {
+                    state.filter.set_text(before)
+                    state.fault = "Search accepts up to 256 bytes."
+                    return .None
+                }
                 state.selection = 0
             }
+            if state.panel == .Sessions && state.filter.text() != before { return browse_sessions(mut state, .None, false, true) }
             return .None
         }
         let visible = matches(state)
         let rows = visible.len()
-        if code == terminal.KEY_DOWN && state.selection + 1 < rows { state.selection += 1 }
-        if code == terminal.KEY_UP && state.selection > 0 { state.selection -= 1 }
+        if state.panel == .Sessions && state.session_pending { return .None }
+        if code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN {
+            if !state.session_selection_valid { state.selection = 0 }
+            else if state.selection + 1 < rows { state.selection += 1 }
+            state.session_selection_valid = rows > 0
+        }
+        if code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP {
+            if !state.session_selection_valid { state.selection = 0 }
+            else if state.selection > 0 { state.selection -= 1 }
+            state.session_selection_valid = rows > 0
+        }
         if code == terminal.KEY_ENTER && state.selection < rows {
             if state.panel == .Routes {
                 let row = state.routes[visible[state.selection]]
@@ -133,7 +244,7 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
                 state.panel = .Compose
                 return .Some(.SelectRoute(id))
             }
-            return .Some(.InspectSession(state.sessions[visible[state.selection]].id.clone()))
+            if state.session_selection_valid { return .Some(.InspectSession(state.sessions[visible[state.selection]].id.clone())) }
         }
         return .None
     }
@@ -172,11 +283,13 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
     .None
 }
 
-pub fn paste(mut state: State, text: str) {
+pub fn paste(mut state: State, text: str) -> Option<Command> {
     if state.panel == .Compose { let _ = state.composer.paste(text) }
     if state.panel == .Sessions || state.panel == .Routes {
-        if state.filter.text().len() + text.len() > 256 { state.fault = "Search accepts up to 256 bytes."; return }
+        if state.filter.text().len() + text.len() > 256 { state.fault = "Search accepts up to 256 bytes."; return .None }
         let _ = state.filter.paste(text)
         state.selection = 0
+        if state.panel == .Sessions { return browse_sessions(mut state, .None, false, true) }
     }
+    .None
 }

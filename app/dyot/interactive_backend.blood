@@ -34,11 +34,20 @@ priv fn backend_selection(initial: hosted.Selection, route: str) -> hosted.Selec
     fail InteractiveFailure { message: "Select a displayed model and effort on the bound connection." }
 }
 
+priv fn backend_session_choice(state: runtime.SessionState) -> interactive.Choice {
+    let heading = dyotcli.plain(state.task)
+    let end = std.num.min(heading.len(), 100)
+    while !std.text.is_char_boundary(heading, end) { end -= 1 }
+    let title = if end == heading.len() { heading.clone() } else { "${heading[0..end]}…" }
+    let phase = if state.pending.is_empty() { state.status.clone() } else { "pending ${state.pending}" }
+    interactive.Choice { id: state.objective_id.clone(), label: "$title | $phase | r${state.revision} | ${state.objective_id}" }
+}
+
 priv fn backend_rows(store: sessionstore.Store) -> Vec<interactive.Choice>
 needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { InteractiveFailure } {
     let rows: Vec<interactive.Choice> = []
     let sessions = sessionstore.sessions(store, 0) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-    for state in sessions { rows.push(interactive.Choice { id: state.objective_id.clone(), label: dyotcli.session_row(state) }) }
+    for state in sessions { rows.push(backend_session_choice(state)) }
     rows
 }
 
@@ -115,6 +124,25 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 .Activity(if session.is_none() { "Offline review. Inspect a session with Ctrl+S. No model calls are available." } else { "Inspect a session with Ctrl+S or describe a new task. No work has started." })]
         }
         snapshot
+    }
+
+    fn browse(query: interactive.SessionQuery) -> interactive.SessionPage fails { InteractiveFailure } {
+        let anchor: Option<sessionstore.SessionPosition> = match query.anchor {
+            .Some(position) => .Some(sessionstore.SessionPosition { objective_id: position.objective_id.clone(), updated_ms: position.updated_ms }),
+            .None => .None
+        }
+        let page = sessionstore.browse(store, query.filter, anchor, query.newer) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        let rows: Vec<interactive.Choice> = []
+        for state in page.rows { rows.push(backend_session_choice(state)) }
+        let older: Option<interactive.SessionPosition> = match page.older {
+            .Some(position) => .Some(interactive.SessionPosition { objective_id: position.objective_id.clone(), updated_ms: position.updated_ms }),
+            .None => .None
+        }
+        let newer: Option<interactive.SessionPosition> = match page.newer {
+            .Some(position) => .Some(interactive.SessionPosition { objective_id: position.objective_id.clone(), updated_ms: position.updated_ms }),
+            .None => .None
+        }
+        interactive.SessionPage { request: query.request, rows, older, newer, scanned: page.scanned }
     }
 
     fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure } {
@@ -210,13 +238,13 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
 }
 
 pub fn serve_persistent_interactive(options: dyotcli.Options, session: Option<inferencehttp.Session>) -> u8
-needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
+needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
 fails { runtime.Rejected, hosted.InvalidSelection } {
     if options.scope.is_empty() { fail runtime.Rejected { message: "Select an explicit session scope before opening the terminal." } }
     let store = sessionstore.open(options.session_dir)?
     require_scope(store, options)?
     let initial = hosted.resolve(preferences(options))?
     let last_request = std.sync.Mutex.new<InteractiveDispatch>(InteractiveDispatch {})
-    let result = provide { PersistentInteractive(options, store, initial, session, move last_request) } { interactive_terminal() }
+    let result = provide { PersistentInteractive(options, store, initial, session, move last_request) } { interactive_terminal()? }
     result
 }

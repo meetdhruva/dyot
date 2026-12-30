@@ -1,0 +1,70 @@
+namespace sessionstore
+
+pub const SESSION_PAGE_ROWS: u64 = 50
+pub const SESSION_SCAN_ROWS: u64 = 256
+
+@derive(std.Eq, std.Show)
+pub struct SessionPosition { objective_id: str, updated_ms: u64 }
+
+pub struct SessionPage {
+    rows: Vec<runtime.SessionState>
+    older: Option<SessionPosition>
+    newer: Option<SessionPosition>
+    scanned: u64
+}
+
+priv fn session_position(state: runtime.SessionState) -> SessionPosition {
+    SessionPosition { objective_id: state.objective_id.clone(), updated_ms: state.updated_ms }
+}
+
+priv fn session_matches(state: runtime.SessionState, needle: str) -> bool {
+    needle.is_empty() || state.task.lower().contains(needle) || state.objective_id.lower().contains(needle)
+        || state.session_id.lower().contains(needle) || state.status.lower().contains(needle)
+}
+
+pub fn browse(store: Store, filter: str, anchor: Option<SessionPosition>, newer: bool) -> SessionPage
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    if filter.len() > 256 { error("session search exceeds 256 bytes")? }
+    if newer && anchor.is_none() { error("newer history requires a position")? }
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    let prefix = "SELECT state, id, session_id FROM objectives INDEXED BY recent"
+    let order = if newer { " ORDER BY updated ASC, id DESC LIMIT ?" } else { " ORDER BY updated DESC, id LIMIT ?" }
+    let records = if anchor is .Some(position) {
+        if position.objective_id.is_empty() || position.objective_id.len() > 128 || position.updated_ms > runtime.MAX_EXACT_INTEGER {
+            error("invalid session history position")?
+        }
+        let side = if newer { " WHERE updated=? AND id<?" } else { " WHERE updated=? AND id>?" }
+        let same = query(mut db, "$prefix$side$order", [.Int(position.updated_ms.to_i64()), string(position.objective_id), .Int((SESSION_SCAN_ROWS + 1).to_i64())])?
+        if same.len() <= SESSION_SCAN_ROWS {
+            let range = if newer { " WHERE updated>?" } else { " WHERE updated<?" }
+            let remaining = SESSION_SCAN_ROWS + 1 - same.len()
+            let rest = query(mut db, "$prefix$range$order", [.Int(position.updated_ms.to_i64()), .Int(remaining.to_i64())])?
+            for row in rest.rows { same.rows.push(row.clone()) }
+        }
+        same
+    } else {
+        query(mut db, "$prefix$order", [.Int((SESSION_SCAN_ROWS + 1).to_i64())])?
+    }
+    let rows: Vec<runtime.SessionState> = []
+    let first: Option<SessionPosition> = .None
+    let last: Option<SessionPosition> = .None
+    let scanned = 0u64
+    let needle = filter.trim().lower()
+    for index in 0..std.num.min(records.len(), SESSION_SCAN_ROWS) {
+        let state = decode_state(records, index)?
+        let position = session_position(state)
+        if first.is_none() { first = .Some(position.clone()) }
+        last = .Some(position)
+        scanned += 1
+        if session_matches(state, needle) { rows.push(state) }
+        if rows.len() == SESSION_PAGE_ROWS { break }
+    }
+    let more = scanned < records.len()
+    let opposite = if first.is_some() { first.clone() } else { anchor.clone() }
+    let older: Option<SessionPosition> = if newer { opposite.clone() } else if more { last.clone() } else { .None }
+    let recent: Option<SessionPosition> = if newer && more { last.clone() } else if !newer && anchor.is_some() { opposite } else { .None }
+    if newer { rows.reverse() }
+    SessionPage { rows, older, newer: recent, scanned }
+}

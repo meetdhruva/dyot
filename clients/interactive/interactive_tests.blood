@@ -57,6 +57,7 @@ test "session inspection never resumes and stale preview clears explicitly" {
     let state = State.new()
     let _ = update(mut state, .Sessions([Choice { id: "s1", label: "Repair | interrupted | writer unresolved" }]))
     let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = update(mut state, .SessionPage(SessionPage { request: state.session_request, rows: [Choice { id: "s1", label: "Repair | interrupted | writer unresolved" }] }))
     assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("s1"))
     let _ = update(mut state, .ResumePreview { id: "s1", text: "Saved edit; check missing. Inspect ownership." })
     assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
@@ -139,9 +140,11 @@ test "filtered choices dispatch only the visible identity and preserve an unsent
     paste(mut state, "keep this draft")
     let _ = update(mut state, .Sessions([Choice { id: "first", label: "Rules" }, Choice { id: "second", label: "Résumé invoices" }]))
     let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
-    paste(mut state, "INVOICE")
+    let _ = paste(mut state, "INVOICE")
+    let _ = update(mut state, .SessionPage(SessionPage { request: state.session_request, rows: [Choice { id: "second", label: "Résumé invoices" }] }))
     assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("second"))
-    paste(mut state, "missing")
+    let _ = paste(mut state, "missing")
+    let _ = update(mut state, .SessionPage(SessionPage { request: state.session_request, rows: [] }))
     assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
     let _ = update(mut state, .Routes([Choice { id: "low", label: "Default" }, Choice { id: "high", label: "Max" }]))
     let _ = key(mut state, 'r', terminal.MOD_CTRL, terminal.KEY_PRESS)
@@ -162,4 +165,15 @@ test "a narrow terminal shows wrapped evidence and the end of a reviewed line" {
     let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
     let _ = app.draw() { v => draw(mut state, mut v) }
     assert app.contains("END")
+}
+
+
+test "external shutdown keeps its exit status without approving a proposal" {
+    let state = State.new()
+    let _ = state.composer.insert("unsent draft")
+    state.review = .Some(Review { id: "approval", title: "file", diff: "changed" })
+    assert update(mut state, .Shutdown(143)) == .Quit
+    assert state.exit_code == 143
+    assert state.composer.text() == "unsent draft"
+    assert state.review is .Some(_)
 }

@@ -173,7 +173,9 @@ needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } 
 }
 
 pub fn interactive_terminal() -> u8
-needs { InteractiveWork, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+needs { InteractiveWork, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.sys.ProcSys, std.sys.Signals }
+fails { runtime.Rejected } {
+    let watcher = open_terminal_watcher()?
     let commands = std.sync.Channel.new<interactive.Command>(32)
     let output = std.sync.Channel.new<interactive.Message>(128)
     let wake = terminal.WakeChannel.open()
@@ -183,20 +185,54 @@ needs { InteractiveWork, terminal.HostSys, terminal.TermWakeCtlSys, terminal.Ter
         output.close()
         std.sync.Channel.release(move commands)
         std.sync.Channel.release(move output)
+        close_terminal_watcher(move watcher)?
         return 4
     }
     let waker = wake.waker()
     let state = interactive.State.new()
     let result = 1i32
+    let finished = std.sync.WaitFlag.new()
+    let ownership = std.sync.Channel.new<std.sys.SignalWatcher>(1)
+    let watcher_queued = false
+    match move watcher {
+        .Some(owned) => match move ownership.send(move owned) {
+            .Ok(_) => watcher_queued = true,
+            .Err(error) => match move error {
+                .Full { item } | .Closed { item } => {
+                    std.sys.Signals.close(move item) catch { std.sys.IoError { .. } => result = 4 }
+                    result = 4
+                }
+            }
+        },
+        .None => ()
+    }
     scope {
-        let worker = fork { interactive_worker(commands, output, waker) }
-        result = interactive.run(mut state, commands, output, wake, terminal.caps_from_env())
-        output.close()
-        commands.close()
-        let _ = std.tasks.Task.join(move worker)
+        let signal_task: Option<std.tasks.Task<u8, std.tasks.NoError>> = if watcher_queued {
+            .Some(fork { receive_terminal_signals(ownership, finished, output, waker) })
+        } else { .None }
+        if result != 4 {
+            let worker = fork { interactive_worker(commands, output, waker) }
+            result = interactive.run(mut state, commands, output, wake, terminal.caps_from_env())
+            output.close()
+            commands.close()
+            let _ = std.tasks.Task.join(move worker)
+        } else {
+            output.close()
+            commands.close()
+        }
+        finished.notify_all()
+        match move signal_task {
+            .Some(task) => result = select_terminal_exit_code(result, std.tasks.Task.join_ok(move task)),
+            .None => ()
+        }
     }
     terminal.WakeChannel.close(move wake)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move output)
-    if result == 0 { 0u8 } else { 4u8 }
+    std.sync.WaitFlag.close(move finished)
+    ownership.close_drain(|move pending: std.sys.SignalWatcher| {
+        std.sys.Signals.close(move pending) catch { std.sys.IoError { .. } => result = 4 }
+        result = 4
+    })
+    if result >= 128 && result <= 255 { result.to_u8() } else if result == 0 { 0u8 } else { 4u8 }
 }

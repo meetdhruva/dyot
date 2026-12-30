@@ -12,7 +12,12 @@ priv fn deliver(mut state: State, command: Command, outgoing: std.sync.Channel<C
             }
             if quit { .Quit } else { .Redraw }
         }
-        .Err(_) => { state.fault = "Runtime command queue unavailable. Nothing dispatched. Retry or quit."; .Redraw }
+        .Err(_) => {
+            if command is .BrowseSessions(query) {
+                failed_session_lookup(mut state, query.request, "Command queue unavailable. Nothing dispatched.")
+            } else { state.fault = "Runtime command queue unavailable. Nothing dispatched. Retry or quit." }
+            .Redraw
+        }
     }
 }
 
@@ -30,7 +35,9 @@ pub fn event(mut state: State, ev: terminal.Event, rx: [u8], outgoing: std.sync.
             if end > rx.len() { state.fault = "Invalid terminal paste span"; return .Redraw }
             let text: Option<str> = try std.text.from_utf8_slice(rx[start..end])
             match text {
-                .Some(value) => paste(mut state, value),
+                .Some(value) => {
+                    if paste(mut state, value) is .Some(command) { return deliver(mut state, command, outgoing) }
+                }
                 .None => state.fault = "Paste must use UTF-8. Your draft is unchanged."
             }
         }
@@ -55,5 +62,5 @@ needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitClean
         update,
         { mut s, ev, rx => event(mut s, ev, rx, outgoing) })
     let _ = outgoing.try_send(.Stop)
-    status
+    if status == 0 { state.exit_code.to_i32() } else { status }
 }

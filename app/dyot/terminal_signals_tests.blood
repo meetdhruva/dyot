@@ -1,0 +1,20 @@
+namespace dyot
+
+test "default terminal dispositions remove inherited siginfo without changing other flags" {
+    for siginfo in [DARWIN_TERMINAL_SIGINFO, LINUX_TERMINAL_SIGINFO] {
+        assert terminal_default_flags(std.os.SIG_DFL, siginfo, siginfo) == 0
+        assert terminal_default_flags(std.os.SIG_DFL, siginfo | 2, siginfo) == 2
+        assert terminal_default_flags(std.os.SIG_DFL, 2, siginfo) == 2
+        assert terminal_default_flags(std.os.SIG_DFL, 0, siginfo) == 0
+    }
+}
+
+test "ignored and custom terminal dispositions keep every flag" {
+    for siginfo in [DARWIN_TERMINAL_SIGINFO, LINUX_TERMINAL_SIGINFO] {
+        for handler in [std.os.SIG_IGN, 4096u64] {
+            for flags in [0i32, 2i32, siginfo, siginfo | 2] {
+                assert terminal_default_flags(handler, flags, siginfo) == flags
+            }
+        }
+    }
+}

@@ -136,6 +136,15 @@ priv fn interactive_command(mut controller: InteractiveController, move command:
                 let _ = interactive_notice(output, waker, .Activity("Selected $id for the next turn. The active request keeps its route."))
             } else { interactive_route(mut controller, id, output, waker) }
         }
+        .BrowseSessions(query) => {
+            let page = InteractiveWork.browse(query) catch {
+                InteractiveFailure { message } => {
+                    let _ = interactive_notice(output, waker, .SessionsUnavailable { request: query.request, reason: message })
+                    return false
+                }
+            }
+            let _ = interactive_notice(output, waker, .SessionPage(page))
+        }
         .InspectSession(id) => {
             let preview = InteractiveWork.inspect(controller.snapshot.context, id) catch {
                 InteractiveFailure { message } => { interactive_fault(output, waker, message); return false }

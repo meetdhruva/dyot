@@ -1,0 +1,171 @@
+namespace interactive
+
+priv fn history_choice(id: str) -> Choice { Choice { id: id.clone(), label: "Task $id" } }
+
+priv fn history_page(mut state: State, rows: Vec<Choice>, older: Option<SessionPosition> = .None, newer: Option<SessionPosition> = .None) {
+    let _ = update(mut state, .SessionPage(SessionPage { request: state.session_request, rows: rows.clone(), older: older.clone(), newer: newer.clone(), scanned: rows.len() }))
+}
+
+test "session search ignores late replies and cannot inspect while loading" {
+    let state = State.new()
+    let opened = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    assert opened == .Some(.BrowseSessions(SessionQuery { request: 1, filter: "" }))
+    history_page(mut state, [history_choice("first"), history_choice("second")])
+    let typed = key(mut state, 'q', 0, terminal.KEY_PRESS)
+    assert typed == .Some(.BrowseSessions(SessionQuery { request: 2, filter: "q" }))
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    let _ = update(mut state, .SessionPage(SessionPage { request: 1, rows: [history_choice("stale")] }))
+    assert state.session_pending && state.sessions[0].id == "first"
+    history_page(mut state, [Choice { id: "query-result", label: "The matching text is beyond a clipped title" }])
+    assert !state.session_pending
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("query-result"))
+    let _ = update(mut state, .Sessions([history_choice("unrequested")]))
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("query-result"))
+}
+
+test "paging history uses returned positions and never dispatches task text" {
+    let state = State.new()
+    let _ = paste(mut state, "unsent correction\nkeep this")
+    let draft = state.composer.text().clone()
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let older = SessionPosition { objective_id: "older-boundary", updated_ms: 100 }
+    let newer = SessionPosition { objective_id: "newer-boundary", updated_ms: 200 }
+    history_page(mut state, [history_choice("latest")], .Some(older.clone()))
+    assert key(mut state, terminal.KEY_PAGE_UP, 0, terminal.KEY_PRESS) is .None
+    assert key(mut state, terminal.KEY_PAGE_DOWN, 0, terminal.KEY_PRESS) == .Some(.BrowseSessions(SessionQuery { request: 2, filter: "", anchor: .Some(older), newer: false }))
+    assert key(mut state, terminal.KEY_PAGE_DOWN, 0, terminal.KEY_PRESS) is .None
+    history_page(mut state, [history_choice("earlier")], .None, .Some(newer.clone()))
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("earlier"))
+    assert key(mut state, terminal.KEY_PAGE_UP, 0, terminal.KEY_PRESS) == .Some(.BrowseSessions(SessionQuery { request: 3, filter: "", anchor: .Some(newer), newer: true }))
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("latest")])
+    assert state.panel == .Compose && state.composer.text() == draft
+}
+
+test "refresh keeps the selected objective identity through reorder and rejects a removed selection" {
+    let state = State.new()
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("first"), history_choice("selected")])
+    let _ = key(mut state, terminal.KEY_DOWN, 0, terminal.KEY_PRESS)
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("selected"))
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("new"), history_choice("first"), history_choice("selected")])
+    assert state.selection == 2
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("selected"))
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("new"), history_choice("first")])
+    assert !state.session_selection_valid
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    let _ = key(mut state, terminal.KEY_DOWN, 0, terminal.KEY_PRESS)
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("new"))
+}
+
+test "a failed history request keeps the draft and only a matching retry can enable inspection" {
+    let state = State.new()
+    let _ = paste(mut state, "current draft")
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("first")])
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = update(mut state, .SessionsUnavailable { request: 1, reason: "obsolete error" })
+    assert state.session_pending && state.fault.is_empty()
+    let _ = update(mut state, .SessionsUnavailable { request: 2, reason: "store busy" })
+    assert !state.session_pending && state.fault.contains("store busy")
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("first")])
+    assert state.composer.text() == "current draft"
+}
+
+test "narrow history keeps the selected row and exit visible while escaping untrusted text" {
+    let state = State.new()
+    let _ = paste(mut state, "draft 中")
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let rows: Vec<Choice> = []
+    for index in 0..12 { rows.push(history_choice("entry-$index")) }
+    rows.push(Choice { id: "last", label: "last\u{1b}[31m\u{202e} secret" })
+    history_page(mut state, rows)
+    for _ in 0..12 { let _ = key(mut state, terminal.KEY_DOWN, 0, terminal.KEY_PRESS) }
+    let app = tui.TestApp.new_mono<Message>(32u16, 8u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("last")
+    assert app.contains("Ctrl+Q")
+    assert !app.text().contains("\u{1b}") && !app.text().contains("\u{202e}")
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("last"))
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    app.rt.resize(80u16, 24u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("draft 中") && state.composer.text() == "draft 中"
+}
+
+test "history filter rejects an overflowing Unicode scalar without changing its bytes" {
+    let state = State.new()
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let prefix = ""
+    for _ in 0..255 { prefix.push("a") }
+    let _ = paste(mut state, prefix)
+    let request = state.session_request
+    assert key(mut state, '中', 0, terminal.KEY_PRESS) is .None
+    assert state.filter.text() == prefix && state.session_request == request
+    assert state.fault.contains("256 bytes")
+}
+
+test "a full command queue leaves history unselected and an explicit refresh can retry" {
+    let state = State.new()
+    let _ = paste(mut state, "preserved draft")
+    let outgoing = std.sync.Channel.new<Command>(1)
+    let _ = outgoing.try_send(.Stop)
+    let _ = event(mut state, .Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", outgoing)
+    assert !state.session_pending && !state.session_selection_valid
+    assert state.fault.contains("Nothing dispatched")
+    assert state.composer.text() == "preserved draft"
+    assert outgoing.try_recv() == .Ok(.Stop)
+    let _ = event(mut state, .Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", outgoing)
+    assert state.session_pending
+    assert outgoing.try_recv() == .Ok(.BrowseSessions(SessionQuery { request: 2, filter: "" }))
+    outgoing.close()
+    std.sync.Channel.release(move outgoing)
+}
+
+test "failed searches discard earlier rows and cursors before arrow navigation" {
+    let state = State.new()
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let older = SessionPosition { objective_id: "earlier", updated_ms: 10 }
+    history_page(mut state, [history_choice("first")], .Some(older))
+    let _ = key(mut state, 'q', 0, terminal.KEY_PRESS)
+    let _ = update(mut state, .SessionsUnavailable { request: state.session_request, reason: "busy" })
+    let _ = key(mut state, terminal.KEY_DOWN, 0, terminal.KEY_PRESS)
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    assert key(mut state, terminal.KEY_PAGE_DOWN, 0, terminal.KEY_PRESS) is .None
+    assert matches(state).is_empty() && state.session_scanned == 0
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("current")])
+    let _ = update(mut state, .SessionsUnavailable { request: state.session_request, reason: "late" })
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("current"))
+}
+
+test "an undelivered history filter cannot navigate a previous successful page" {
+    let state = State.new()
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    history_page(mut state, [history_choice("old")])
+    let outgoing = std.sync.Channel.new<Command>(1)
+    let _ = outgoing.try_send(.Stop)
+    let _ = event(mut state, .Key { code: 'q', mods: 0, kind: terminal.KEY_PRESS }, b"", outgoing)
+    let _ = key(mut state, terminal.KEY_UP, 0, terminal.KEY_PRESS)
+    let attempted = key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS)
+    let _ = outgoing.try_recv()
+    outgoing.close()
+    std.sync.Channel.release(move outgoing)
+    assert attempted is .None && state.filter.text() == "q" && matches(state).is_empty()
+}
+
+test "a final empty history page offers the direction with a cursor" {
+    let state = State.new()
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let newer = SessionPosition { objective_id: "later", updated_ms: 20 }
+    history_page(mut state, [], .None, .Some(newer))
+    let app = tui.TestApp.new_mono<Message>(84u16, 16u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("Page Up") && !app.contains("Page Down continues")
+    assert key(mut state, terminal.KEY_PAGE_DOWN, 0, terminal.KEY_PRESS) is .None
+    assert key(mut state, terminal.KEY_PAGE_UP, 0, terminal.KEY_PRESS) is .Some(.BrowseSessions(_))
+}
