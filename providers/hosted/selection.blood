@@ -1,38 +1,46 @@
 namespace hosted
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Route { OpenCodeGo, Anthropic }
+pub enum Route { OpenCodeGo, Anthropic, OpenAI }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Protocol { ChatCompletions, Messages }
+pub enum Protocol { ChatCompletions, Messages, Responses }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum CompletionPath { GoChatCompletions, GoMessages, AnthropicMessages }
+pub enum CompletionPath { GoChatCompletions, GoMessages, AnthropicMessages, OpenAIResponses }
 
 pub fn Protocol.id(protocol: Protocol) -> str {
-    match protocol { .ChatCompletions => "chat-completions", .Messages => "messages" }
+    match protocol { .ChatCompletions => "chat-completions", .Messages => "messages", .Responses => "responses" }
+}
+
+pub fn Protocol.minimum_output_tokens(protocol: Protocol) -> u64 {
+    if protocol == .Responses { 16 } else { 1 }
 }
 
 pub fn Route.provider_id(route: Route) -> str {
-    match route { .OpenCodeGo => "opencode-go", .Anthropic => "anthropic" }
-}
-
-pub fn Route.default_protocol(route: Route) -> Protocol {
-    match route { .OpenCodeGo => .ChatCompletions, .Anthropic => .Messages }
+    match route { .OpenCodeGo => "opencode-go", .Anthropic => "anthropic", .OpenAI => "openai" }
 }
 
 pub fn Route.completion_path(route: Route, protocol: Protocol) -> CompletionPath fails { InvalidSelection } {
     match route {
-        .OpenCodeGo => match protocol { .ChatCompletions => .GoChatCompletions, .Messages => .GoMessages }
+        .OpenCodeGo => match protocol {
+            .ChatCompletions => .GoChatCompletions
+            .Messages => .GoMessages
+            .Responses => fail InvalidSelection { message: "This provider does not implement the selected protocol." }
+        }
         .Anthropic => match protocol {
             .Messages => .AnthropicMessages
-            .ChatCompletions => fail InvalidSelection { message: "This provider does not implement the selected protocol." }
+            _ => fail InvalidSelection { message: "This provider does not implement the selected protocol." }
+        }
+        .OpenAI => match protocol {
+            .Responses => .OpenAIResponses
+            _ => fail InvalidSelection { message: "This provider does not implement the selected protocol." }
         }
     }
 }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Thinking { Default, Off, Low, Medium, High, Xhigh, Max }
+pub enum Thinking { Default, Off, None, Low, Medium, High, Xhigh, Max }
 
 pub struct Preferences {
     provider: str
@@ -79,11 +87,18 @@ priv struct Provider {
     models: Vec<Model>
 }
 
-priv fn available_efforts(route: Route) -> Vec<Thinking> {
-    match route {
-        .OpenCodeGo => [.Low, .High, .Max]
-        .Anthropic => [.Low, .Medium, .High, .Xhigh, .Max]
+priv fn available_efforts(protocol: Protocol) -> Vec<Thinking> {
+    match protocol {
+        .ChatCompletions => [.Low, .High, .Max]
+        .Messages | .Responses => [.Low, .Medium, .High, .Xhigh, .Max]
     }
+}
+
+priv fn responses_efforts(allow_none: bool) -> Vec<Thinking> {
+    if !allow_none { return available_efforts(.Responses) }
+    let modes: Vec<Thinking> = [.None]
+    for mode in available_efforts(.Responses) { modes.push(mode) }
+    modes
 }
 
 priv fn with_off(efforts: Vec<Thinking>) -> Vec<Thinking> {
@@ -93,8 +108,8 @@ priv fn with_off(efforts: Vec<Thinking>) -> Vec<Thinking> {
 }
 
 priv fn providers() -> Vec<Provider> {
-    let flash = with_off(available_efforts(.OpenCodeGo))
-    let adaptive = available_efforts(.Anthropic)
+    let flash = with_off(available_efforts(.ChatCompletions))
+    let adaptive = available_efforts(.Messages)
     [
         Provider {
             id: "opencode-go"
@@ -112,7 +127,17 @@ priv fn providers() -> Vec<Provider> {
             models: [
                 Model { protocol: .Messages, default_thinking: .Default, id: "claude-haiku-5-5", preferred: true, modes: with_off(adaptive) },
                 Model { protocol: .Messages, default_thinking: .Default, id: "claude-sonnet-5-6", modes: adaptive.clone() },
-                Model { protocol: .Messages, default_thinking: .Default, id: "claude-opus-5-6", modes: move adaptive }
+                Model { protocol: .Messages, default_thinking: .Default, id: "claude-opus-5-6", modes: adaptive.clone() }
+            ]
+        },
+        Provider {
+            id: "openai"
+            route: .OpenAI
+            models: [
+                Model { id: "gpt-6.2-sol", preferred: true, protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(false) },
+                Model { id: "gpt-6.3-astra", protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(false) },
+                Model { id: "gpt-6-luna", protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(true) },
+                Model { id: "gpt-6.1-terra", protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(true) }
             ]
         }
     ]
@@ -133,6 +158,7 @@ pub fn effort_name(thinking: Thinking) -> str {
     match thinking {
         .Default => "default"
         .Off => "off"
+        .None => "none"
         .Low => "low"
         .Medium => "medium"
         .High => "high"
@@ -161,26 +187,27 @@ priv fn select_output_limit(value: str) -> u64 fails { InvalidSelection } {
     count
 }
 
-priv fn select_thinking(provider: Provider, value: str) -> Thinking fails { InvalidSelection } {
+priv fn select_thinking(protocol: Protocol, value: str) -> Thinking fails { InvalidSelection } {
     if value.is_empty() { return .Default }
-    if value == effort_name(.Off) { return .Off }
-    for mode in available_efforts(.Anthropic) {
+    if protocol != .Responses && value == effort_name(.Off) { return .Off }
+    if protocol == .Responses && value == effort_name(.None) { return .None }
+    for mode in available_efforts(protocol) {
         if effort_name(mode) == value { return mode }
     }
-    fail InvalidSelection { message: "Unsupported --thinking. Use dyot models --provider ${provider.id} for supported modes." }
+    fail InvalidSelection { message: "Unsupported --thinking. Use dyot models to check the supported modes for this model." }
 }
 
 priv fn check_model(model: Model, thinking: Thinking, limit: u64) fails { InvalidSelection } {
     if thinking != .Default && !model.modes.contains(thinking) {
         fail InvalidSelection { message: "Unsupported thinking mode for ${model.id}. Choose --thinking ${choices(model)}." }
     }
-    if limit > model.max_output_tokens {
-        fail InvalidSelection { message: "Choose --max-output-tokens between 1 and ${model.max_output_tokens} for ${model.id}." }
+    if limit < model.protocol.minimum_output_tokens() || limit > model.max_output_tokens {
+        fail InvalidSelection { message: "Choose --max-output-tokens between ${model.protocol.minimum_output_tokens()} and ${model.max_output_tokens} for ${model.id}." }
     }
 }
 
 priv fn bind(provider: Provider, model: Model, preferences: Preferences) -> Selection fails { InvalidSelection } {
-    let thinking = if preferences.thinking.is_empty() { model.default_thinking } else { select_thinking(provider, preferences.thinking)? }
+    let thinking = if preferences.thinking.is_empty() { model.default_thinking } else { select_thinking(model.protocol, preferences.thinking)? }
     let limit = select_output_limit(preferences.max_output_tokens)?
     check_model(model, thinking, limit)?
     Selection { route: provider.route, protocol: model.protocol, model: model.id.clone(), thinking, max_output_tokens: limit }
@@ -206,11 +233,11 @@ pub fn describe(provider: str) -> str fails { InvalidSelection } {
         text.push("${entry.id}   (live listing: $access)\n")
         for model in entry.models {
             let preferred = if model.preferred { " (default)" } else { "" }
-            text.push("  ${model.id}$preferred   --thinking ${choices(model)}   (${model.protocol.id()}, ${default_thinking_label(model)})\n")
+            text.push("  ${model.id}$preferred   --thinking ${choices(model)}   (${model.protocol.id()}, ${default_thinking_label(model)}, output ${model.protocol.minimum_output_tokens()}..${model.max_output_tokens})\n")
         }
     }
     if text.is_empty() { fail unknown_provider() }
-    text.push("\n--max-output-tokens 1..$MAX_OUTPUT_TOKENS (default $DEFAULT_OUTPUT_TOKENS, includes thinking)\n")
+    text.push("\n--max-output-tokens uses each model's output range above (default $DEFAULT_OUTPUT_TOKENS, includes thinking)\n")
     text
 }
 
@@ -225,6 +252,7 @@ pub struct Offering {
     protocol: str
     modes: Vec<str>
     default_mode: str
+    min_output_tokens: u64
     max_output_tokens: u64
 }
 
@@ -239,6 +267,7 @@ pub fn offerings(provider_id: str) -> Vec<Offering> fails { InvalidSelection } {
             protocol: model.protocol.id()
             modes
             default_mode: effort_name(model.default_thinking)
+            min_output_tokens: model.protocol.minimum_output_tokens()
             max_output_tokens: model.max_output_tokens
         })
     }

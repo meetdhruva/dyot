@@ -1,0 +1,150 @@
+namespace hosted
+
+priv fn responses_selection(effort: str, limit: str) -> Selection fails { InvalidSelection } {
+    resolve(Preferences { provider: "openai", model: "gpt-6.2-sol", thinking: effort.clone(), max_output_tokens: limit.clone() })?
+}
+
+priv fn responses_body() -> str {
+    r#"{"object":"response","status":"completed","model":"gpt-6.2-sol","error":null,"incomplete_details":null,"output":[{"type":"reasoning","summary":[],"encrypted_content":"synthetic private data"},{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"proposal","annotations":[]}]}],"usage":{"input_tokens":7,"input_tokens_details":{"cached_tokens":3},"output_tokens":2,"output_tokens_details":{"reasoning_tokens":1},"total_tokens":9}}"#
+}
+
+priv fn responses_schema() -> str {
+    r#"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}"#
+}
+
+test "Responses request encodes exact model strict schema and explicit effort without storage or tools" {
+    let selection = responses_selection("high", "4096")?
+    let text = encode_request(selection, "policy\"\n", "request\"\n", responses_schema())?
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    assert root.field("model")?.as_str()? == "gpt-6.2-sol"
+    assert root.field("instructions")?.as_str()? == "policy\"\n"
+    assert root.field("input")?.as_str()? == "request\"\n"
+    assert root.field("max_output_tokens")?.as_u64()? == 4096
+    assert !root.field("store")?.as_bool()?
+    assert !root.field("stream")?.as_bool()?
+    assert root.field("reasoning")?.field("effort")?.as_str()? == "high"
+    let format = root.field("text")?.field("format")?
+    assert format.field("type")?.as_str()? == "json_schema"
+    assert format.field("name")?.as_str()? == "dyot_proposal"
+    assert format.field("strict")?.as_bool()?
+    assert !format.field("schema")?.field("additionalProperties")?.as_bool()?
+    for field in ["tools", "tool_choice", "response_format", "messages", "temperature", "top_p", "include", "previous_response_id", "conversation"] {
+        assert root.get_field(field)?.is_none()
+    }
+}
+
+test "Responses route keeps four exact profiles and their supported effort identities" {
+    for model in ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-6.1-terra"] {
+        let modes: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+        if model == "gpt-6-luna" || model == "gpt-6.1-terra" { modes.push("none") }
+        for mode in modes {
+            let selection = resolve(Preferences { provider: "openai", model: model.clone(), thinking: mode.clone() })?
+            let request = encode_request(selection, "", "", responses_schema())?
+            let root = std.json.Cursor.new(std.bytes.of_str(request))
+            assert root.field("model")?.as_str()? == model
+            assert root.field("reasoning")?.field("effort")?.as_str()? == mode
+            let reply = decode_reply(selection, responses_body().replace("gpt-6.2-sol", model))?
+            assert reply.model == model
+        }
+        let default = resolve(Preferences { provider: "openai", model: model.clone() })?
+        let request = encode_request(default, "", "", responses_schema())?
+        assert std.json.Cursor.new(std.bytes.of_str(request)).field("reasoning")?.field("effort")?.as_str()? == "medium"
+    }
+}
+
+test "Responses completion discards private reasoning and counts cached tokens once" {
+    let reply = decode_reply(responses_selection("medium", "768")?, responses_body())?
+    assert reply.model == "gpt-6.2-sol"
+    assert reply.content == "proposal"
+    assert reply.prompt_tokens == 7
+    assert reply.output_tokens == 2
+    assert !reply.content.contains("private")
+    let no_reasoning = responses_body().replace(r#"{"type":"reasoning","summary":[],"encrypted_content":"synthetic private data"},"#, "")
+    assert decode_reply(responses_selection("medium", "768")?, no_reasoning)?.content == "proposal"
+    let no_details = no_reasoning.replace(r#","input_tokens_details":{"cached_tokens":3}"#, "")
+    assert decode_reply(responses_selection("medium", "768")?, no_details)?.prompt_tokens == 7
+}
+
+test "Responses rejects root and assistant incompleteness refusals tools and ambiguous output" {
+    let selection = responses_selection("medium", "768")?
+    let body = responses_body()
+    for status in ["incomplete", "in_progress", "queued", "failed", "cancelled"] {
+        assert (try decode_reply(selection, body.replace("\"status\":\"completed\"", "\"status\":${std.json.encode(status)}"))).is_err()
+    }
+    for replacement in [
+        r#""incomplete_details":{"reason":"max_output_tokens"}"#,
+        r#""incomplete_details":{}"#
+    ] { assert (try decode_reply(selection, body.replace(r#""incomplete_details":null"#, replacement))).is_err() }
+    for replacement in [
+        r#""type":"function_call""#,
+        r#""type":"refusal""#,
+        r#""type":"tool_call""#
+    ] { assert (try decode_reply(selection, body.replace(r#""type":"output_text""#, replacement))).is_err() }
+    assert (try decode_reply(selection, body.replace(r#""type":"reasoning""#, r#""type":"function_call""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""role":"assistant""#, r#""role":"user""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""text":"proposal""#, r#""text":"""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""text":"proposal""#, r#""text":null"#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""annotations":[]"#, r#""annotations":[]},{"type":"output_text","text":"second""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""role":"assistant""#, r#""phase":"commentary","role":"assistant""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""role":"assistant""#, r#""tool_calls":[],"role":"assistant""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""text":"proposal""#, r#""refusal":"declined","text":"proposal""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""object":"response""#, r#""object":"chat.completion""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""output":["#, r#""output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"second"}]},"#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""output":["#, r#""output":[],"unused":["#))).is_err()
+}
+
+test "Responses permits only completed final answer phase and valid optional reasoning" {
+    let selection = responses_selection("medium", "768")?
+    let body = responses_body()
+    for phase in ["null", "\"final_answer\""] {
+        assert decode_reply(selection, body.replace(r#""role":"assistant""#, "\"phase\":$phase,\"role\":\"assistant\""))?.content == "proposal"
+    }
+    let summary = r#""summary":[{"type":"summary_text","text":"discard"}],"content":[{"type":"reasoning_text","text":"discard"}],"status":"completed""#
+    assert decode_reply(selection, body.replace(r#""summary":[]"#, summary))?.content == "proposal"
+    assert decode_reply(selection, body.replace(r#""encrypted_content":"synthetic private data""#, r#""encrypted_content":null"#))?.content == "proposal"
+    for malformed in ["null", "{}", r#"[{"type":"refusal","text":"declined"}]"#, r#"[{"type":"summary_text","text":null}]"#] {
+        assert (try decode_reply(selection, body.replace(r#""summary":[]"#, "\"summary\":$malformed"))).is_err()
+    }
+    assert (try decode_reply(selection, body.replace(r#""summary":[]"#, r#""summary":[],"status":"incomplete""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""encrypted_content":"synthetic private data""#, r#""encrypted_content":[]"#))).is_err()
+}
+
+test "Responses usage validates all totals breakdown bounds and overflow" {
+    let selection = responses_selection("medium", "768")?
+    let body = responses_body()
+    for field in ["input_tokens", "output_tokens", "total_tokens"] {
+        let old: u64 = if field == "input_tokens" { 7 } else { if field == "output_tokens" { 2 } else { 9 } }
+        for invalid in ["null", "-1", "\"1\"", "1.5"] {
+            assert (try decode_reply(selection, body.replace("\"$field\":$old", "\"$field\":$invalid"))).is_err()
+        }
+    }
+    assert (try decode_reply(selection, body.replace(r#""total_tokens":9"#, r#""total_tokens":8"#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""input_tokens":7"#, r#""input_tokens":18446744073709551615"#))).is_err()
+    for invalid in ["null", "-1", "\"1\"", "1.5", "8"] {
+        assert (try decode_reply(selection, body.replace(r#""cached_tokens":3"#, "\"cached_tokens\":$invalid"))).is_err()
+    }
+    for invalid in ["null", "-1", "\"1\"", "1.5", "3"] {
+        assert (try decode_reply(selection, body.replace(r#""reasoning_tokens":1"#, "\"reasoning_tokens\":$invalid"))).is_err()
+    }
+    let omitted = body.replace(r#","input_tokens_details":{"cached_tokens":3}"#, "")
+    assert decode_reply(selection, omitted)?.prompt_tokens == 7
+    assert decode_reply(selection, body.replace(r#""cached_tokens":3"#, r#""cached_tokens":7"#))?.prompt_tokens == 7
+    assert decode_reply(selection, body.replace(r#""reasoning_tokens":1"#, r#""reasoning_tokens":2"#))?.output_tokens == 2
+}
+
+test "Responses shared guards reject wrong model duplicate keys errors schema injection and output overrun" {
+    let selection = responses_selection("medium", "768")?
+    let body = responses_body()
+    assert (try decode_reply(selection, body.replace("gpt-6.2-sol", "gpt-6.3-astra"))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""model":"gpt-6.2-sol""#, r#""m\u006fdel":"gpt-6.2-sol","model":"gpt-6.2-sol""#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""cached_tokens":3"#, r#""cached_tokens":3,"cached_tokens":3"#))).is_err()
+    assert (try decode_reply(selection, body.replace(r#""error":null"#, r#""error":{"message":"synthetic private error"}"#))).is_err()
+    let overrun_body = body.replace(r#""output_tokens":2"#, r#""output_tokens":17"#).replace(r#""total_tokens":9"#, r#""total_tokens":24"#)
+    let overrun = try decode_reply(responses_selection("medium", "16")?, overrun_body)
+    let .Err(reason) = overrun else { assert false; return }
+    assert reason == Error.OutputLimitExceeded { limit: 16, prompt_tokens: 7, output_tokens: 17 }
+    assert decode_reply(responses_selection("medium", "17")?, overrun_body)?.output_tokens == 17
+    for schema in ["", "[]", "null", "{", "{} {}", r#"{"type":"object","type":"array"}"#] {
+        assert (try encode_request(selection, "", "", schema)).is_err()
+    }
+}

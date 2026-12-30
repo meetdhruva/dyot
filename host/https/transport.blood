@@ -42,6 +42,10 @@ priv fn quote_config(value: str) -> str fails { Error } {
 
 priv fn request_headers(route: hosted.Route, key: str) -> str fails { Error } {
     let config = "header = \"Accept: application/json\"\nheader = \"User-Agent: Dyot/${identity.VERSION}\"\n"
+    if route == .OpenAI {
+        if !valid_key(key) { fail Error.InvalidInput }
+        config.push("header = ${quote_config("Authorization: Bearer $key")?}\n")
+    }
     if route == .Anthropic {
         if !valid_key(key) { fail Error.InvalidInput }
         config.push("header = ${quote_config("x-api-key: $key")?}\n")
@@ -72,8 +76,10 @@ priv enum Operation { Completion(hosted.CompletionPath), Catalog(hosted.Route) }
 priv fn request_command(operation: Operation) -> std.sys.Command {
     let endpoint = match operation {
         .Completion(.GoChatCompletions) => "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        .Completion(.OpenAIResponses) => "https://api.openai.com/v1/responses",
         .Completion(.GoMessages) => "https://opencode.ai/inference/go/anthropic/v1/messages",
         .Completion(.AnthropicMessages) => "https://api.anthropic.com/v1/messages",
+        .Catalog(.OpenAI) => "https://api.openai.com/v1/models",
         .Catalog(.OpenCodeGo) => "https://opencode.ai/inference/go/v1/models",
         .Catalog(.Anthropic) => "https://api.anthropic.com/v1/models?limit=${hosted.MAX_CATALOG_ENTRIES}&lifecycle%5B%5D=active"
     }

@@ -19,7 +19,7 @@ pub fn Plan.route(plan: Plan) -> Route {
 pub fn Route.catalog_requires_key(route: Route) -> bool {
     match route {
         .OpenCodeGo => false
-        .Anthropic => true
+        .Anthropic | .OpenAI => true
     }
 }
 
@@ -32,20 +32,37 @@ pub fn catalog_route(provider: str, has_credential: bool) -> Route fails { Inval
     route
 }
 
+priv fn live_protocol(provider: Provider, id: str) -> Protocol fails { InvalidSelection } {
+    if valid_model_id(id) {
+        for model in provider.models {
+            if model.id == id { return model.protocol }
+        }
+        if provider.route == .OpenCodeGo {
+            if id.starts_with(GO_MODEL_PREFIX) && id.len() > GO_MODEL_PREFIX.len() { return .ChatCompletions }
+            if id.starts_with(GO_HAIKU_PREFIX) && id.len() > GO_HAIKU_PREFIX.len() { return .Messages }
+        }
+        if provider.route == .Anthropic {
+            for line in ["haiku", "sonnet", "opus"] {
+                let prefix = "${ANTHROPIC_MODEL_PREFIX}$line-"
+                if id.starts_with(prefix) && id.len() > prefix.len() { return .Messages }
+            }
+        }
+    }
+    fail InvalidSelection { message: "A live lookup requires a compatible --model ID for this provider." }
+}
+
 pub fn prepare(preferences: Preferences, live: bool) -> Plan fails { InvalidSelection } {
     if !live { return .Ready(resolve(preferences)?) }
     let provider = provider_for(preferences.provider)?
     let id = preferences.model
-    let deepseek = provider.route == .OpenCodeGo && id.starts_with(GO_MODEL_PREFIX) && id.len() > GO_MODEL_PREFIX.len()
-    let claude = id.starts_with(ANTHROPIC_MODEL_PREFIX) && id.len() > ANTHROPIC_MODEL_PREFIX.len()
-    if !valid_model_id(id) || (!deepseek && !claude) {
-        fail InvalidSelection { message: "A live lookup requires a compatible --model ID for this provider." }
-    }
-    let thinking: Option<Thinking> = if preferences.thinking.is_empty() { .None } else { .Some(select_thinking(provider, preferences.thinking)?) }
-    if deepseek && thinking is .Some(mode) && mode != .Off && !available_efforts(.OpenCodeGo).contains(mode) {
-        fail InvalidSelection { message: "This thinking mode is unsupported by the selected model adapter." }
-    }
+    let protocol = live_protocol(provider, id)?
+    let thinking: Option<Thinking> = if preferences.thinking.is_empty() { .None } else { .Some(select_thinking(protocol, preferences.thinking)?) }
     let limit = select_output_limit(preferences.max_output_tokens)?
+    if protocol == .Responses {
+        for model in provider.models {
+            if model.id == id { check_model(model, thinking.unwrap_or(model.default_thinking), limit)? }
+        }
+    }
     .Discover(LiveQuery { provider: move provider, model: id.clone(), thinking, max_output_tokens: limit })
 }
 
@@ -76,7 +93,7 @@ pub fn describe_live(route: Route, body: str) -> str fails { CatalogError } {
     let text = "Compatible models from this lookup. Select an exact ID with --model.\n"
     for model in read_catalog(route, body)? {
         let required = if model.protocol == .ChatCompletions && !model.modes.contains(Thinking.Off) { " (required)" } else { "" }
-        text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens 1..${model.max_output_tokens}   (${model.protocol.id()}, ${default_thinking_label(model)})\n")
+        text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens ${model.protocol.minimum_output_tokens()}..${model.max_output_tokens}   (${model.protocol.id()}, ${default_thinking_label(model)})\n")
     }
     text.push("The default output limit is $DEFAULT_OUTPUT_TOKENS, including thinking. Account access may vary.\n")
     text

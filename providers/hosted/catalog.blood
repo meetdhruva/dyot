@@ -5,6 +5,7 @@ priv const MAX_CAPABILITY_VALUES: u64 = 32
 priv const GO_VENDOR: str = "deepseek/"
 priv const GO_MODEL_PREFIX: str = "deepseek-"
 priv const ANTHROPIC_MODEL_PREFIX: str = "claude-"
+priv const GO_HAIKU_PREFIX: str = "claude-haiku-"
 
 priv fn invalid_catalog() -> InvalidSelection {
     InvalidSelection { message: "Model catalog is malformed, incomplete, or has no compatible models." }
@@ -97,7 +98,7 @@ priv fn go_deepseek_model(item: std.json.Cursor, id: str) -> Option<Model> fails
     if catalog_flag(reasoning, "supported")? != .Some(true) { return .None }
     let efforts = catalog_strings(reasoning, "effort")?
     let positive: Vec<Thinking> = []
-    for mode in available_efforts(.OpenCodeGo) {
+    for mode in available_efforts(.ChatCompletions) {
         if efforts.contains(effort_name(mode)) { positive.push(mode) }
     }
     if positive.is_empty() { return .None }
@@ -113,7 +114,7 @@ priv fn go_deepseek_model(item: std.json.Cursor, id: str) -> Option<Model> fails
 }
 
 priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
-    if !id.starts_with("claude-haiku-") { return .None }
+    if !id.starts_with(GO_HAIKU_PREFIX) { return .None }
     let .Some(family) = catalog_string(item, "family")? else { return .None }
     if family != "claude-haiku" { return .None }
     if catalog_string(item, "canonical_id")? != .Some("anthropic/$id") { return .None }
@@ -131,7 +132,7 @@ priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     let efforts = catalog_strings(reasoning, "effort")?
     let modes: Vec<Thinking> = []
     if catalog_flag(reasoning, "toggle")? == .Some(true) { modes.push(.Off) }
-    for mode in available_efforts(.Anthropic) {
+    for mode in available_efforts(.Messages) {
         if efforts.contains(effort_name(mode)) { modes.push(mode) }
     }
     if modes.is_empty() { return .None }
@@ -147,7 +148,7 @@ priv fn catalog_default(reasoning: std.json.Cursor, fallback: Thinking) -> Think
     let .Some(value) = catalog_object(reasoning, "default")? else { return fallback }
     if catalog_string(value, "type")? != .Some("effort") { fail invalid_catalog() }
     let .Some(name) = catalog_string(value, "value")? else { fail invalid_catalog() }
-    for mode in available_efforts(.Anthropic) {
+    for mode in available_efforts(.Messages) {
         if effort_name(mode) == name { return mode }
     }
     fail invalid_catalog()
@@ -197,7 +198,7 @@ priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     let .Some(effort) = catalog_object(capabilities, "effort")? else { return .None }
     if catalog_flag(effort, "supported")? != .Some(true) { return .None }
     let positive: Vec<Thinking> = []
-    for mode in available_efforts(.Anthropic) {
+    for mode in available_efforts(.Messages) {
         if catalog_support(effort, effort_name(mode))? { positive.push(mode) }
     }
     if positive.is_empty() { return .None }
@@ -208,16 +209,39 @@ priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     .Some(Model { id: id.clone(), protocol: .Messages, default_thinking: .Default, modes, max_output_tokens })
 }
 
+priv fn openai_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
+    if catalog_string(item, "object")? != .Some("model") { return .None }
+    let _ = item.field("created")?.as_u64()?
+    if item.field("owned_by")?.as_str()?.is_empty() { fail invalid_catalog() }
+    for provider in providers() {
+        if provider.route != .OpenAI { continue }
+        for model in provider.models {
+            if model.id == id { return .Some(model.clone()) }
+        }
+    }
+    .None
+}
+
 priv fn complete_catalog(route: Route, root: std.json.Cursor) fails { InvalidSelection, std.json.Bad } {
-    let allowed: Vec<str> = if route == .OpenCodeGo { ["object", "data"] } else { ["data", "has_more", "first_id", "last_id"] }
+    let allowed: Vec<str> = match route {
+        .OpenCodeGo => ["object", "data"]
+        .OpenAI => ["object", "data", "has_more", "first_id", "last_id"]
+        .Anthropic => ["data", "has_more", "first_id", "last_id"]
+    }
     let fields = root
     loop {
         let .Some(field) = fields.next_field()? else { break }
         if !allowed.contains(field.key_str()?) { fail invalid_catalog() }
     }
-    if route == .OpenCodeGo {
+    if route != .Anthropic {
         if root.field("object")?.as_str()? != "list" { fail invalid_catalog() }
     } else if root.field("has_more")?.as_bool()? { fail invalid_catalog() }
+    if route == .OpenAI {
+        let paginated = root.get_field("has_more")?.is_some() || root.get_field("first_id")?.is_some() || root.get_field("last_id")?.is_some()
+        if paginated {
+            if root.field("has_more")?.as_bool()? || root.get_field("first_id")?.is_none() || root.get_field("last_id")?.is_none() { fail invalid_catalog() }
+        }
+    }
 }
 
 priv fn catalog_edge(root: std.json.Cursor, key: str, id: Option<str>) fails { InvalidSelection, std.json.Bad } {
@@ -250,10 +274,11 @@ priv fn compatible_models(route: Route, body: str) -> Vec<Model> fails { Invalid
             let candidate = match route {
                 .OpenCodeGo => go_model(item, id)?
                 .Anthropic => anthropic_model(item, id)?
+                .OpenAI => openai_model(item, id)?
             }
             if candidate is .Some(model) { models.push(model) }
         }
-        if route == .Anthropic {
+        if route == .Anthropic || route == .OpenAI {
             catalog_edge(root, "first_id", first)?
             catalog_edge(root, "last_id", last)?
         }
