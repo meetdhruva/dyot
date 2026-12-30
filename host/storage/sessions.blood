@@ -60,6 +60,7 @@ pub fn sessions(store: Store, offset: u64) -> Vec<runtime.SessionState>
 priv fn recorded(mut db: bsqlite.Database, digest: str) -> str needs { std.sys.Fs } fails { runtime.Rejected } {
     if !identity.is_sha256(digest) { error("choose a saved observation")? }
     let results = query(mut db, "SELECT body FROM artifacts WHERE digest=?", [string(digest)])?
+    if results.len() != 1 { error("the saved observation content is missing")? }
     let value = text(results, 0, 0)?
     if value.len() > runtime.MAX_REVIEW_BYTES || identity.sha256(value) != digest { error("the saved observation changed")? }
     value
@@ -186,6 +187,9 @@ pub fn record(store: Store, expected: runtime.SessionState, event: runtime.Sessi
             error("the observation refers to another action")?
         }
     }
+    if event is .CandidateObserved { .. } && (current.sequence != expected.sequence || current.session_id != expected.session_id) {
+        error("the candidate observation belongs to another action")?
+    }
     let state = runtime.advance_session(current, event)?
     if event is .Reserve(_) && state.disclosure.is_some() && body.is_empty() {
         error("a hosted model reservation requires a request manifest")?
@@ -195,6 +199,11 @@ pub fn record(store: Store, expected: runtime.SessionState, event: runtime.Sessi
         runtime.validate_request_manifest(manifest, state, true)?
         state.request_manifest_sha256 = identity.sha256(body)
         attach(mut db, state.request_manifest_sha256, body)?
+    } else if event is .CandidateObserved { candidate, digest } {
+        let observation = runtime.read_retained_candidate_observation(body)?
+        let expected_observation = runtime.retained_candidate_observation(current, observation.facts)?
+        if observation != expected_observation || body != std.json.encode(expected_observation) || candidate != observation.facts.candidate_sha256 { error("candidate observation provenance differs from its action")? }
+        attach(mut db, digest, body)?
     } else if event is .Offer { digest, .. } { attach(mut db, digest, body)? }
     else if event is .Saved { receipt, .. } { attach(mut db, receipt, body)? }
     else if event is .Confirmed { verified, .. } { attach(mut db, verified, body)? }

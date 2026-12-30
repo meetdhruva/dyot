@@ -1,0 +1,36 @@
+namespace sessionstore
+
+pub fn candidate_observation_page(events: Vec<runtime.SessionEntry>) -> Vec<runtime.SessionEntry> {
+    let page: Vec<runtime.SessionEntry> = []
+    let observations = 0u64
+    for entry in events {
+        if !entry.candidate_observation_sha256.is_empty() {
+            if observations == runtime.MAX_CANDIDATE_OBSERVATIONS { break }
+            observations += 1
+        }
+        page.push(entry.clone())
+    }
+    move page
+}
+
+pub fn candidate_observations(store: Store, state: runtime.SessionState, events: Vec<runtime.SessionEntry>) -> Vec<runtime.RetainedCandidateObservation>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    if events.len() > 100 { error("candidate observation history exceeds its page limit")? }
+    let results: Vec<runtime.RetainedCandidateObservation> = []
+    if events.is_empty() { return move results }
+    let seen: Set<str> = Set.new()
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    for entry in events {
+        let digest = entry.candidate_observation_sha256.clone()
+        if digest.is_empty() { continue }
+        if results.len() >= runtime.MAX_CANDIDATE_OBSERVATIONS || !seen.insert(digest.clone()) { error("candidate observation page exceeds its count or repeats content")? }
+        let observation = runtime.read_retained_candidate_observation(recorded(mut db, digest)?)?
+        if entry.activity != "candidate_observed" || observation.session_id != state.session_id || observation.objective_id != state.objective_id || observation.attempt_id != entry.attempt_id || observation.revision != entry.revision || observation.sequence != entry.sequence || observation.sequence > state.sequence || observation.verifier_selection_sha256 != state.verifier.selection_sha256 {
+            error("retained candidate observation differs from its historical event")?
+        }
+        results.push(move observation)
+    }
+    move results
+}

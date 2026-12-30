@@ -4,6 +4,7 @@ pub const MAX_CANDIDATE_OBSERVATIONS: u64 = 4
 pub const MAX_CANDIDATE_FACT_BYTES: u64 = 16384
 
 @derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
 pub struct CandidateFacts {
     candidate_sha256: str
     installation_sha256: str
@@ -43,4 +44,50 @@ pub fn check_candidate_facts(facts: CandidateFacts, candidate_sha256: str) fails
             if !unique.insert(value.clone()) { reject("duplicate candidate fact")? }
         }
     }
+}
+
+pub const MAX_RETAINED_OBSERVATION_BYTES: u64 = MAX_CANDIDATE_FACT_BYTES + 1024
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct RetainedCandidateObservation {
+    session_id: str
+    objective_id: str
+    attempt_id: str
+    revision: u64
+    sequence: u64
+    verifier_selection_sha256: str
+    facts: CandidateFacts
+}
+
+pub fn check_observation_owner(state: SessionState, candidate: str) fails { Rejected } {
+    if !state.allow_verifier_observation || state.read_only || state.stopped || state.status != "running" || !state.pending.is_empty() || state.activity != "observe" || !identity.is_sha256(state.verifier.selection_sha256) {
+        reject("candidate observation requires the current permitted investigation action")?
+    }
+    if !identity.is_sha256(candidate) || state.observed_candidates.len() >= MAX_CANDIDATE_OBSERVATIONS || state.observed_candidates.contains(candidate) {
+        reject("candidate observation is duplicate or its investigation allowance is exhausted")?
+    }
+}
+
+pub fn retained_candidate_observation(state: SessionState, facts: CandidateFacts) -> RetainedCandidateObservation fails { Rejected } {
+    check_observation_owner(state, facts.candidate_sha256)?
+    check_candidate_facts(facts, facts.candidate_sha256)?
+    let sequence = state.sequence.checked_add(1) catch { std.Overflow { .. } => fail Rejected { message: "session event index exhausted" } }
+    let observation = RetainedCandidateObservation {
+        session_id: state.session_id.clone(), objective_id: state.objective_id.clone(), attempt_id: state.attempt_id.clone()
+        revision: state.revision, sequence, verifier_selection_sha256: state.verifier.selection_sha256.clone(), facts: facts.clone()
+    }
+    if std.json.encode(observation).len() > MAX_RETAINED_OBSERVATION_BYTES { reject("retained candidate observation exceeds its byte limit")? }
+    move observation
+}
+
+pub fn read_retained_candidate_observation(body: str) -> RetainedCandidateObservation fails { Rejected } {
+    if body.len() > MAX_RETAINED_OBSERVATION_BYTES { reject("retained candidate observation exceeds its byte limit")? }
+    let _ = object(body)?
+    let observation = std.json.decode<RetainedCandidateObservation>(body) catch { std.json.Bad { .. } => fail Rejected { message: "retained candidate observation is malformed" } }
+    check_candidate_facts(observation.facts, observation.facts.candidate_sha256)?
+    if !valid_request_key(observation.session_id) || !valid_request_key(observation.objective_id) || !valid_request_key(observation.attempt_id) || observation.revision == 0 || observation.revision > MAX_SESSION_REVISION || observation.sequence == 0 || observation.sequence > MAX_EXACT_INTEGER || !identity.is_sha256(observation.verifier_selection_sha256) {
+        reject("retained candidate observation lacks provenance")?
+    }
+    move observation
 }

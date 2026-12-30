@@ -2,6 +2,8 @@ namespace dyot
 
 @derive(std.Json)
 priv struct SessionView {
+    candidate_observation_notice: str = "Historical untrusted facts for local inspection only. No regression proof, approval or business verdict."
+    candidate_observations: Vec<runtime.RetainedCandidateObservation> = []
     request_manifests: Vec<runtime.RequestManifest> = []
     kind: str
     format_version: u64 = 1
@@ -123,15 +125,16 @@ priv fn session_view(store: sessionstore.Store, state: runtime.SessionState, kin
         .Some(move saved)
     }
     let events: Vec<runtime.SessionEntry> = if kind == "show" || kind == "resume" {
-        sessionstore.history(store, state.objective_id, after)?
+        sessionstore.candidate_observation_page(sessionstore.history(store, state.objective_id, after)?)
     } else { [] }
     if !events.is_empty() && events[events.len() - 1].sequence > state.sequence {
         fail runtime.Rejected { message: "session changed while displaying history. Inspect it again" }
     }
     let more = !events.is_empty() && events[events.len() - 1].sequence < state.sequence
+    let observations = sessionstore.candidate_observations(store, state, events)?
     let manifests = sessionstore.request_manifests(store, state, events)?
     SessionView {
-        request_manifests: move manifests
+        request_manifests: move manifests, candidate_observations: move observations
         kind: kind.clone(), scope: store.scope.scope.clone(), project: store.scope.root.clone(), state: state.clone()
         writer_present: occupied, project_state: project.clone(), next_action: recommend(state, project, occupied)
         report: move report, replay, review: move review, save: move save, events: move events, more_events: more
@@ -140,7 +143,14 @@ priv fn session_view(store: sessionstore.Store, state: runtime.SessionState, kin
 
 priv fn print_view(view: SessionView, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json { print_result(std.json.encode(view))? }
-    else { print_result(dyotcli.describe_session(view.state, view.project_state, view.next_action, view.replay, view.review))? }
+    else {
+        print_result(dyotcli.describe_session(view.state, view.project_state, view.next_action, view.replay, view.review))?
+        if !view.candidate_observations.is_empty() {
+            print_result(view.candidate_observation_notice)?
+            for observation in view.candidate_observations { print_result(dyotcli.plain(std.json.encode(observation)))? }
+        }
+        if view.more_events && !view.events.is_empty() { print_result("More history with --offset ${view.events[view.events.len() - 1].sequence}")? }
+    }
 }
 
 priv fn require_scope(store: sessionstore.Store, options: dyotcli.Options) fails { runtime.Rejected } {
