@@ -35,7 +35,11 @@ priv fn valid_suite(suite: str) -> bool {
     domain.is_source_path(suite, true)
 }
 
-pub fn run_trial(compiler: str, stage: str, suite: str) -> Vec<domain.TestResult> needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
+priv struct CompilerReport { text: str, status: u64 }
+
+pub struct TrialReport { results: Vec<domain.TestResult>, diagnostic: str }
+
+priv fn invoke_trial(compiler: str, stage: str, suite: str) -> CompilerReport needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
     if !compiler.starts_with("/") || !stage.starts_with("/") || compiler.contains("\u{0}") || stage.contains("\u{0}") || !valid_suite(suite) { fail .InvalidInput }
     let command = std.sys.command(compiler)
     command.cwd = stage.clone()
@@ -48,7 +52,90 @@ pub fn run_trial(compiler: str, stage: str, suite: str) -> Vec<domain.TestResult
     if output.truncated { fail .OutputLimit }
     let status = match output.status { .Code(code) => code.to_u64(), _ => { fail .UnexpectedStatus } }
     let text = std.text.from_utf8(output.stdout) catch { std.Malformed => { fail .InvalidReport } }
-    parse_trial(text, status, suite)?
+    CompilerReport { text: move text, status }
+}
+
+pub fn run_trial(compiler: str, stage: str, suite: str) -> Vec<domain.TestResult> needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
+    let report = invoke_trial(compiler, stage, suite)?
+    parse_trial(report.text, report.status, suite)?
+}
+
+pub fn observe_trial(compiler: str, stage: str, suite: str) -> TrialReport needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
+    let report = invoke_trial(compiler, stage, suite)?
+    observe_report(report.text, report.status, suite)?
+}
+
+priv fn diagnostic_code(why: str) -> Option<str> {
+    for phase in ["load", "check", "parse", "access"] {
+        for code in ["unbound_name", "unclosed_delimiter", "type_mismatch", "expected_token", "unexpected_token", "unexpected_eof", "syntax_error", "missing_return", "unknown_field", "unknown_type", "wrong_argument_count", "cannot_mutate_immutable_borrow", "use_after_move"] {
+            if why.starts_with("[$phase] rejected $code:") { return .Some(code.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn assertion_diagnostic(text: str) -> str {
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 32, surrogates: .Reject }) catch { std.json.Bad { .. } => return "" }
+    let .Some(choices) = doc.root().get("choices") else { return "" }
+    for index in 0..choices.len() {
+        let .Some(choice) = choices.at(index) else { continue }
+        let .Some(observation) = choice.get("observation") else { continue }
+        let .Some(detail) = observation.get("detail") else { continue }
+        if detail.as_str() == .Some("assertion_failed") { return " (assertion_failed)" }
+    }
+    ""
+}
+
+priv fn observe_report(text: str, status: u64, suite: str) -> TrialReport fails { CheckError } {
+    if !valid_suite(suite) || text.len() > MAX_REPORT_BYTES { fail .InvalidReport }
+    let strict = try parse_trial(text, status, suite)
+    if strict is .Ok(results) {
+        let failed: u64 = 0
+        for result in results { if !result.passed { failed += 1 } }
+        return TrialReport { results: results.clone(), diagnostic: if failed > 0 { "Regression failures $failed${assertion_diagnostic(text)}" } else { "" } }
+    }
+    let original_error = match strict { .Err(error) => error, .Ok(_) => { fail .InvalidReport } }
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 16, surrogates: .Reject }) catch { std.json.Bad { .. } => { fail original_error } }
+    let root = doc.root()
+    if !root.is_object() || status != 2 { fail original_error }
+    let .Some(route) = root.get("route") else { fail original_error }
+    let .Some(engine) = root.get("requested_engine") else { fail original_error }
+    let .Some(listing) = root.get("listing") else { fail original_error }
+    let .Some(ok) = root.get("ok") else { fail original_error }
+    let .Some(exit) = root.get("exit_code") else { fail original_error }
+    if route.as_str() != .Some("query-v2") || (engine.as_str() != .Some("auto") && engine.as_str() != .Some("vm")) || listing.as_bool() != .Some(false) || ok.as_bool() != .Some(false) || exit.as_u64() != .Some(2) { fail original_error }
+    for name in ["listed", "executed", "cached", "passed", "failed", "skipped", "omitted"] {
+        let .Some(value) = root.get(name) else { fail original_error }
+        if value.as_u64() != .Some(0) { fail original_error }
+    }
+    let .Some(refused) = root.get("refused") else { fail original_error }
+    let .Some(choices) = root.get("choices") else { fail original_error }
+    let .Some(refusals) = root.get("refusals") else { fail original_error }
+    let .Some(picked) = root.get("picked") else { fail original_error }
+    if !choices.is_array() || !refusals.is_array() || refusals.len() == 0 || refusals.len() > 512 || refused.as_u64() != .Some(refusals.len()) || picked.as_u64() != .Some(choices.len()) { fail original_error }
+    if choices.len() != 0 && choices.len() != refusals.len() { fail original_error }
+    let code = ""
+    for index in 0..refusals.len() {
+        let .Some(refusal) = refusals.at(index) else { fail original_error }
+        let .Some(name) = refusal.get("name") else { fail original_error }
+        let .Some(why) = refusal.get("why") else { fail original_error }
+        let .Some(reason) = why.as_str() else { fail original_error }
+        let .Some(current) = diagnostic_code(reason) else { fail original_error }
+        if code.is_empty() { code = current.clone() }
+        if code != current { fail original_error }
+        if choices.len() == 0 {
+            if refusals.len() != 1 || name.as_str() != .Some("request") { fail original_error }
+        } else {
+            let .Some(choice) = choices.at(index) else { fail original_error }
+            let .Some(path) = choice.get("path") else { fail original_error }
+            let .Some(cached) = choice.get("cached") else { fail original_error }
+            let .Some(observation) = choice.get("observation") else { fail original_error }
+            let .Some(refusal_text) = choice.get("refusal") else { fail original_error }
+            if path.as_str() != .Some(suite.clone()) { fail .SuiteMismatch }
+            if cached.as_bool() != .Some(false) || !observation.is_null() || refusal_text.as_str() != .Some(reason) { fail original_error }
+        }
+    }
+    TrialReport { results: [], diagnostic: "Compiler reported $code" }
 }
 
 priv fn parse_trial(text: str, status: u64, suite: str) -> Vec<domain.TestResult> fails { CheckError } {

@@ -1,0 +1,51 @@
+namespace bloodchecks
+
+priv const DIAGNOSTIC_UNBOUND: str = r###"{"route":"query-v2","scope":"Workspace","head":"","generation":0,"evaluated":"","target":"","compiler_hash":"","source":"Default","search_seconds":0,"replay":"","requested_engine":"auto","release":false,"guard":"off","sanitizer":"none","trace":false,"listing":false,"choices":[],"exclusions":[],"refusals":[{"name":"request","why":"[load] rejected unbound_name: missing (rules.blood) at rules.blood:2:26\n --> rules.blood:2:26\n  |\n2 | pub fn value() -> bool { missing }\n"}],"listed":0,"picked":0,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":1,"omitted":0,"ok":false,"exit_code":2}"###
+
+priv const DIAGNOSTIC_TYPE: str = r###"{"route":"query-v2","scope":"Reaching","head":"bcfeb2d31dd2d6699698ce40005d3433dedd4ace031fce6688955280c5f580ce","generation":1,"evaluated":"bcfeb2d31dd2d6699698ce40005d3433dedd4ace031fce6688955280c5f580ce","target":"aarch64-apple-darwin","compiler_hash":"39988d0afe63f2c1698f251d35d3311e247a9370ba49337aa0078a54073a82c3","source":"Default","search_seconds":0,"replay":"","requested_engine":"vm","release":false,"guard":"off","sanitizer":"none","trace":false,"listing":false,"choices":[{"name":"example.boundary","id":"7:1","path":"rules_tests.blood","depth":0,"reason":"Direct","cone":"","tier":"","process":false,"engine":"","limit_ms":0,"first":0,"cases":0,"widths":[],"tape":false,"fibers":false,"refusal":"[check] rejected type_mismatch: expected `bool`, found `u64` (example.value) at rules.blood:2:26 (expr 0)\n --> rules.blood:2:26\n  |\n2 | pub fn value() -> bool { 42 }","observation":null,"cached":false,"replay_passed":false}],"exclusions":[],"refusals":[{"name":"example.boundary","why":"[check] rejected type_mismatch: expected `bool`, found `u64` (example.value) at rules.blood:2:26 (expr 0)\n --> rules.blood:2:26\n  |\n2 | pub fn value() -> bool { 42 }"}],"listed":0,"picked":1,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":1,"omitted":0,"ok":false,"exit_code":2}"###
+
+priv const DIAGNOSTIC_SYNTAX: str = r###"{"route":"query-v2","scope":"Workspace","head":"","generation":0,"evaluated":"","target":"","compiler_hash":"","source":"Default","search_seconds":0,"replay":"","requested_engine":"auto","release":false,"guard":"off","sanitizer":"none","trace":false,"listing":false,"choices":[],"exclusions":[],"refusals":[{"name":"request","why":"[load] rejected unclosed_delimiter: unclosed delimiter (missing `}` before end of file) (rules.blood) at rules.blood:2:24\n --> rules.blood:2:24\n  |\n2 | pub fn value() -> bool {\n[load] rejected unbound_name: value (rules_tests.blood) at rules_tests.blood:2:26\n --> rules_tests.blood:2:26\n  |\n2 | test \"boundary\" { assert value() }\n"}],"listed":0,"picked":0,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":1,"omitted":0,"ok":false,"exit_code":2}"###
+
+priv const DIAGNOSTIC_ASSERTION: str = r###"{"route":"query-v2","scope":"Reaching","head":"bcfeb2d31dd2d6699698ce40005d3433dedd4ace031fce6688955280c5f580ce","generation":1,"evaluated":"c97751410f7eaa2dd0758ff4f4292f50a00f0e1bfd08caee529cd7211320cf56","target":"aarch64-apple-darwin","compiler_hash":"39988d0afe63f2c1698f251d35d3311e247a9370ba49337aa0078a54073a82c3","source":"Default","search_seconds":0,"replay":"","requested_engine":"vm","release":false,"guard":"off","sanitizer":"none","trace":false,"listing":false,"choices":[{"name":"example.boundary","id":"7:1","path":"rules_tests.blood","depth":0,"reason":"Direct","cone":"95cfcdf2894bbf88195b5293dc2289ddfda348bfe8a523a8cf977bf5824c9dfd","tier":"Pure","process":false,"engine":"vm","limit_ms":5000,"first":0,"cases":1,"widths":[],"tape":false,"fibers":false,"refusal":"","observation":{"engine":"vm","stop":"Failed","ran":1,"budget_reached":false,"detail":"assertion_failed","seed":null,"stdout":"","stderr":"","rerun":"blood test example.boundary --engine vm","original":"","reduced":"","confirmations":0,"probes":0,"probe_limit":0,"steps":0,"edges":0,"milestones":0,"corpus":0,"events":0,"history":[],"frames":[{"symbol":"example:example.boundary","span":null,"locals":[]},{"symbol":"entry.report","span":null,"locals":[{"name":"idx","value":"0"}]}],"cutover":""},"cached":false,"replay_passed":false}],"exclusions":[],"refusals":[],"listed":0,"picked":1,"executed":1,"cached":0,"passed":0,"failed":1,"skipped":0,"refused":0,"omitted":0,"ok":false,"exit_code":1}"###
+
+test "compiler refusal diagnostics expose only allowlisted codes" {
+    for text in [DIAGNOSTIC_UNBOUND, DIAGNOSTIC_TYPE, DIAGNOSTIC_SYNTAX] {
+        let result = observe_report(text, 2, "rules_tests.blood")?
+        assert result.results.is_empty()
+        assert result.diagnostic.starts_with("Compiler reported ")
+        assert !result.diagnostic.contains("rules.blood")
+        assert !result.diagnostic.contains("example")
+        assert !result.diagnostic.contains("\n")
+        assert result.diagnostic.len() < 128
+        assert (try parse_trial(text, 2, "rules_tests.blood")).is_err()
+    }
+    assert observe_report(DIAGNOSTIC_UNBOUND, 2, "rules_tests.blood")?.diagnostic == "Compiler reported unbound_name"
+    assert observe_report(DIAGNOSTIC_TYPE, 2, "rules_tests.blood")?.diagnostic == "Compiler reported type_mismatch"
+}
+
+test "assertion diagnostic is static and preserves strict grading results" {
+    let result = observe_report(DIAGNOSTIC_ASSERTION, 1, "rules_tests.blood")?
+    let strict = parse_trial(DIAGNOSTIC_ASSERTION, 1, "rules_tests.blood")?
+    assert result.results.len() == strict.len()
+    assert result.results[0].name == strict[0].name
+    assert result.results[0].passed == strict[0].passed
+    assert result.diagnostic == "Regression failures 1 (assertion_failed)"
+    assert result.results.len() == 1
+    assert !result.results[0].passed
+    assert !result.diagnostic.contains("stdout")
+    assert !result.diagnostic.contains("locals")
+}
+
+test "compiler refusal diagnostic rejects statuses unrelated paths and incomplete runs" {
+    for text in ["", "{}", "not json", DIAGNOSTIC_UNBOUND.replace("unbound_name:", "spawn_failed:"), DIAGNOSTIC_UNBOUND.replace("\"executed\":0", "\"executed\":1"), DIAGNOSTIC_TYPE.replace("rules_tests.blood", "other_tests.blood")] {
+        assert (try observe_report(text, 2, "rules_tests.blood")).is_err()
+    }
+    assert (try observe_report(DIAGNOSTIC_UNBOUND, 0, "rules_tests.blood")).is_err()
+    assert (try observe_report(DIAGNOSTIC_UNBOUND, 2, "../rules_tests.blood")).is_err()
+    let poisoned = DIAGNOSTIC_UNBOUND.replace("missing (rules.blood)", "/example/withheld extra input \\u001b[31m")
+    assert observe_report(poisoned, 2, "rules_tests.blood")?.diagnostic == "Compiler reported unbound_name"
+}
+
+test "syntax diagnostic exposes only the first verified allowlisted code" {
+    assert observe_report(DIAGNOSTIC_SYNTAX, 2, "rules_tests.blood")?.diagnostic == "Compiler reported unclosed_delimiter"
+}
