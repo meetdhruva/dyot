@@ -43,7 +43,7 @@ pub fn prepare(preferences: Preferences, live: bool) -> Plan fails { InvalidSele
     if !valid_model_id(id) || !id.starts_with(prefix) || id.len() == prefix.len() {
         fail InvalidSelection { message: "A live lookup requires a compatible --model ID for this provider." }
     }
-    let thinking = select_thinking(provider, preferences.thinking)?
+    let thinking = if preferences.thinking.is_empty() && provider.route == .OpenCodeGo { Thinking.Off } else { select_thinking(provider, preferences.thinking)? }
     let limit = select_output_limit(preferences.max_output_tokens)?
     .Discover(LiveQuery { provider: move provider, model: id.clone(), thinking, max_output_tokens: limit })
 }
@@ -61,6 +61,7 @@ pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { Invali
         check_model(model, query.thinking, query.max_output_tokens)?
         return Selection {
             route
+            protocol: model.protocol
             model: model.id.clone()
             thinking: query.thinking
             max_output_tokens: query.max_output_tokens

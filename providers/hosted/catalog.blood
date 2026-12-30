@@ -132,7 +132,7 @@ priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     if catalog_support(types, "disabled")? { modes.push(.Off) }
     for mode in positive { modes.push(mode) }
     let .Some(max_output_tokens) = catalog_limit(item, "max_tokens")? else { return .None }
-    .Some(Model { id: id.clone(), modes, max_output_tokens })
+    .Some(Model { id: id.clone(), protocol: .Messages, default_thinking: .Default, modes, max_output_tokens })
 }
 
 priv fn complete_catalog(route: Route, root: std.json.Cursor) fails { InvalidSelection, std.json.Bad } {

@@ -67,12 +67,13 @@ priv fn encode_config(route: hosted.Route, key: str, session_id: str, body: str)
 }
 
 @derive(Copy)
-priv enum Operation { Completion(hosted.Route), Catalog(hosted.Route) }
+priv enum Operation { Completion(hosted.CompletionPath), Catalog(hosted.Route) }
 
 priv fn request_command(operation: Operation) -> std.sys.Command {
     let endpoint = match operation {
-        .Completion(.OpenCodeGo) => "https://opencode.ai/inference/go/openai/v1/chat/completions",
-        .Completion(.Anthropic) => "https://api.anthropic.com/v1/messages",
+        .Completion(.GoChatCompletions) => "https://opencode.ai/inference/go/openai/v1/chat/completions",
+        .Completion(.GoMessages) => "https://opencode.ai/inference/go/anthropic/v1/messages",
+        .Completion(.AnthropicMessages) => "https://api.anthropic.com/v1/messages",
         .Catalog(.OpenCodeGo) => "https://opencode.ai/inference/go/v1/models",
         .Catalog(.Anthropic) => "https://api.anthropic.com/v1/models?limit=${hosted.MAX_CATALOG_ENTRIES}&lifecycle%5B%5D=active"
     }
@@ -163,7 +164,7 @@ priv fn post(route: hosted.Route, key: str, session_id: str, body: str) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
 {
     let config = encode_config(route, key, session_id, body)?
-    send_request(request_command(.Completion(route)), config, key)?
+    send_request(request_command(.Completion(route.completion_path(route.default_protocol()) catch { hosted.InvalidSelection { .. } => fail Error.InvalidInput })), config, key)?
 }
 
 priv fn send_request(command: std.sys.Command, config: str, key: str) -> str
