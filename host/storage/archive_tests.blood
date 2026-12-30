@@ -106,9 +106,13 @@ test "archive refuses destination collisions and unsafe archive parents without 
         set_history_mode(archive_path, 448)?
         let archive = std.os.DirFd.open_dir_nofollow(archive_path)?
         defer std.os.DirFd.close_quiet(move archive)
-        archive.mkdir_at_bytes(std.bytes.of_str(store.scope.scope), 448)?
+        absent_archive(archive, store.scope.scope)?
+        archive.mkdir_at_bytes(std.bytes.of_str(store.scope.scope), HISTORY_DIRECTORY_MODE)?
+        let existing = std.sys.stat_meta(archive.fstatat(store.scope.scope, std.os.AT_SYMLINK_NOFOLLOW)?).file_id()
+        assert existing.is_some()
         let collision: Option<()> = try rename_history(parent, archive, store.scope.scope)
         assert collision.is_none()
+        assert existing == std.sys.stat_meta(archive.fstatat(store.scope.scope, std.os.AT_SYMLINK_NOFOLLOW)?).file_id()
         assert (try archive_checkout_history(home, root, "")).is_err()
         assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
         assert std.sys.Fs.read(store.database)? == before
@@ -164,5 +168,29 @@ test "archive refuses unavailable and malformed current history without initiali
         assert (try archive_checkout_history(home, root, store.scope.scope)).is_err()
         assert std.sys.Fs.read(store.database)? == bytes
         assert (try std.os.lstat(std.path.join(std.path.parent(store.directory)?, "archive"))).is_err()
+    }
+}
+
+test "a lost archive reservation blocks reuse and leaves the active history readable" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "archive-root")?
+        defer std.os.remove_all(root)?
+        let store = checkout_history(home, root, true, 12000)?
+        let before = std.sys.Fs.read(store.database)?
+        let preview = archive_checkout_history(home, root, "")?
+        let parent = std.os.DirFd.open_dir_nofollow(std.path.parent(store.directory)?)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let (archive, _) = history_child(parent, "archive", true)?
+        defer std.os.DirFd.close_quiet(move archive)
+        assert create_history_directory(archive, preview.scope)?
+        assert (try archive_checkout_history(home, root, preview.scope)).is_err()
+        assert checkout_history(home, root, false, 12000)?.scope == store.scope
+        assert std.sys.Fs.read(store.database)? == before
+        assert !std.os.exists(std.path.join(preview.archive, DATABASE))?
+        archive.rename_at_bytes(std.bytes.of_str(preview.scope), archive, std.bytes.of_str("preserved"))?
+        assert archive_checkout_history(home, root, preview.scope)?.archived
+        assert std.sys.Fs.read(std.path.join(preview.archive, DATABASE))? == before
     }
 }

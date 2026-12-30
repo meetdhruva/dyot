@@ -21,7 +21,9 @@ priv fn absent_archive(archive: std.os.DirFd, scope: str)
 priv fn rename_history(checkout: std.os.DirFd, archive: std.os.DirFd, scope: str)
     needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected }
 {
-    absent_archive(archive, scope)?
+    if !create_history_directory(archive, scope)? {
+        error("the archive destination already exists. Inspect it before continuing")?
+    }
     checkout.rename_at_bytes(std.bytes.of_str("v$FORMAT"), archive, std.bytes.of_str(scope))?
 }
 
@@ -73,7 +75,6 @@ pub fn archive_checkout_history(home: str, root: str, scope: str) -> ArchiveResu
         let (archive, _) = history_child(checkout, "archive", true)?
         defer std.os.DirFd.close_quiet(move archive)
         check_archive_parent(archive_path, archive)?
-        absent_archive(archive, store.scope.scope)?
         if checkout_history(home, root, false, 1)?.scope != store.scope { error("current checkout history changed")? }
         if expected != std.sys.stat_meta(checkout.fstatat("v$FORMAT", std.os.AT_SYMLINK_NOFOLLOW)?).file_id() {
             error("history directory identity changed")?
@@ -81,7 +82,7 @@ pub fn archive_checkout_history(home: str, root: str, scope: str) -> ArchiveResu
         check_archive_parent(parent_path, checkout)?
         check_archive_parent(archive_path, archive)?
         rename_history(checkout, archive, store.scope.scope) catch {
-            std.os.Errno { .. } => fail runtime.Rejected { message: "archive move failed. Inspect $destination before retrying this scope" },
+            std.os.Errno { .. } => fail runtime.Rejected { message: "archive move failed. Inspect the active history and $destination before retrying this scope" },
             _ => ?
         }
         let checkout_synced = try checkout.sync()
