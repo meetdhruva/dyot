@@ -10,37 +10,60 @@ pub fn DisclosureRoute.valid(route: DisclosureRoute) -> bool {
 }
 
 @derive(std.Json)
-pub struct OwnerInstruction { revision: u64, request_id: str, text: str }
+pub struct OwnerInstruction { supersedes_revision: u64 = 0, revision: u64, request_id: str, text: str }
 
-pub fn assemble_owner_prompt(state: SessionState, instructions: Vec<OwnerInstruction>) -> str fails { Rejected } {
+pub fn resolve_owner_instructions(state: SessionState, instructions: Vec<OwnerInstruction>) -> Vec<OwnerInstruction> fails { Rejected } {
     validate_text(state.task, MAX_TASK_BYTES)?
+    if instructions.is_empty() && !state.parent_id.is_empty() && state.instruction.is_empty() && state.supersedes_revision == 0 { return [] }
     if instructions.is_empty() || instructions.len() > MAX_OWNER_INSTRUCTIONS || state.disclosure != state.goal_disclosure {
         reject("the complete owner instructions are unavailable for this disclosure route")?
     }
+    if state.parent_id.is_empty() && (instructions[0].revision != 1 || instructions[0].text != state.task) {
+        reject("the original owner admission is missing")?
+    }
     let revision = 0u64
+    let text_bytes = 0u64
     let requests: Set<str> = Set.new()
+    let active: Vec<OwnerInstruction> = []
     for item in instructions {
         validate_text(item.text, MAX_TASK_BYTES)?
         if item.text.trim().is_empty() || item.revision <= revision || item.revision > state.revision || !valid_request_key(item.request_id) || !requests.insert(item.request_id.clone()) {
             reject("owner instruction identity or order is invalid")?
         }
+        text_bytes += item.text.len()
+        if text_bytes > MAX_TASK_BYTES { reject("the complete owner instructions exceed their read limit. Start a new objective with an explicit restatement")? }
+        if item.supersedes_revision != 0 {
+            if item.supersedes_revision <= 1 || item.supersedes_revision >= item.revision { reject("supersession requires an earlier active follow-up")? }
+            let target = active.len()
+            for index in 0..active.len() {
+                if active[index].revision == item.supersedes_revision { target = index }
+            }
+            if target == active.len() { reject("the superseded instruction is unavailable or already replaced")? }
+            let _ = active.remove(target) catch { std.NotFound { .. } => fail Rejected { message: "the superseded instruction is unavailable" } }
+        }
+        active.push(item.clone())
         revision = item.revision
     }
+    let last = instructions[instructions.len() - 1]
+    if (last.revision == state.revision && (last.request_id != state.request_id || last.text != state.instruction || last.supersedes_revision != state.supersedes_revision)) || (last.revision < state.revision && (!state.instruction.is_empty() || state.supersedes_revision != 0)) {
+        reject("the latest owner instruction differs from the active admission")?
+    }
+    move active
+}
+
+pub fn assemble_owner_prompt(state: SessionState, instructions: Vec<OwnerInstruction>) -> str fails { Rejected } {
+    let active = resolve_owner_instructions(state, instructions)?
     let prompt = ""
     if state.read_only { prompt.push("Read-only investigation. Use list, search, read and finish. Do not patch or check.\n") }
-    if instructions.len() == 1 && instructions[0].revision == 1 && instructions[0].text == state.task {
+    if active.len() == 1 && active[0].revision == 1 && active[0].text == state.task {
         prompt.push(state.task)
     } else {
         prompt.push("Original objective: ${std.json.encode(state.task)}\nOwner instructions in admission order. Preserve earlier decisions unless a later instruction explicitly changes them.\n")
-        for item in instructions {
+        for item in active {
             if item.revision == 1 && item.text == state.task { continue }
             prompt.push("Revision ${item.revision}: ${std.json.encode(item.text)}\n")
             if prompt.len() > MAX_TASK_BYTES { reject("the complete owner instructions exceed the task byte limit. Start a new objective with an explicit restatement")? }
         }
-    }
-    let last = instructions[instructions.len() - 1]
-    if last.revision != state.revision || last.request_id != state.request_id || last.text != state.instruction {
-        reject("the latest owner instruction differs from the active admission")?
     }
     if prompt.len() > MAX_TASK_BYTES { reject("the complete owner instructions exceed the task byte limit. Start a new objective with an explicit restatement")? }
     move prompt

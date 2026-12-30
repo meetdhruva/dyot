@@ -1,7 +1,7 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Reassess, Recover, Init, Sessions, Show, Resume, Fork, Stop, Doctor, Tui }
+pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Reassess, Recover, Init, Archive, Sessions, Show, Resume, Fork, Stop, Doctor, Tui }
 
 pub struct Invalid { message: str }
 
@@ -39,6 +39,7 @@ pub struct Options {
     scope: str = "",
     objective: str = "",
     revision: u64 = 0,
+    supersedes_revision: u64 = 0,
     offset: u64 = 0,
     json: bool = false,
     stdin_prompt: bool = false,
@@ -103,7 +104,7 @@ priv fn boolean_option(flag: str) -> Option<Switch> {
 priv fn allows(mode: Mode, flag: str) -> bool {
     if session_flag(mode, flag) { return true }
     match flag {
-        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Reassess | .Recover | .Init | .Tui | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor,
+        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Reassess | .Recover | .Init | .Archive | .Tui | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--pick" => mode is .Edit | .Solve,
         "--allow-model-switch" | "--agent" | "--ephemeral" => mode == .Acp,
@@ -140,6 +141,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "reassess" => .Reassess,
         "recover" => .Recover,
         "init" => .Init,
+        "archive" => .Archive,
         "sessions" => .Sessions,
         "show" => .Show,
         "resume" => .Resume,
@@ -203,8 +205,9 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--request-id" => options.request_id = value.clone(),
             "--scope" => options.scope = value.clone(),
             "--resume" => options.objective = value.clone(),
-            "--revision" => options.revision = session_revision(value)?,
-            "--offset" => options.offset = if value == "0" { 0 } else { session_revision(value)? },
+            "--revision" => options.revision = session_revision(value, flag)?,
+            "--supersede-revision" => options.supersedes_revision = session_revision(value, flag)?,
+            "--offset" => options.offset = if value == "0" { 0 } else { session_revision(value, flag)? },
             "--root" => options.root = value.clone(),
             "--require-verifier" => options.required_verifier = value.clone(),
             "--approval" => options.approval = value.clone(),

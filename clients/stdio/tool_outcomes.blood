@@ -1,0 +1,20 @@
+namespace acpstdio
+
+priv fn send_permission(permission: acp.PermissionRequest) needs { Delivery } fails { std.sys.IoError } {
+    Delivery.write(permission.update)?
+    Delivery.write(permission.request)?
+}
+
+priv fn finish_tool(mut adapter: acp.Adapter, outcome: acp.ToolOutcome) needs { Delivery } fails { std.sys.IoError } {
+    if adapter.finish_tool(outcome) is .Some(update) { Delivery.write(update)? }
+}
+
+priv fn end_prompt(mut adapter: acp.Adapter, session_id: str, reason: acp.StopReason) needs { Delivery } fails { std.sys.IoError } {
+    finish_tool(mut adapter, .Failed)?
+    if adapter.complete_prompt(session_id, reason) is .Some(json) { Delivery.write(json)? }
+}
+
+priv fn fail_prompt(mut adapter: acp.Adapter, session_id: str, message: str) needs { Delivery } fails { std.sys.IoError } {
+    finish_tool(mut adapter, .Failed)?
+    if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+}

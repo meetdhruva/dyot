@@ -63,6 +63,11 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Interac
             .Status { text: view.next_action.clone(), busy: false }]
         accept_next: state.pending.is_empty() && !view.writer_present && (state.status == "verified" || state.status == "explanation" || state.status == "already_correct")
     }
+    if view.owner_instructions_error.is_empty() {
+        for instruction in view.owner_instructions {
+            if instruction.revision > 1 { snapshot.owner_instructions.push(interactive.OwnerInstruction { revision: instruction.revision, text: instruction.text.clone() }) }
+        }
+    } else { snapshot.messages.push(.Fault(view.owner_instructions_error.clone())) }
     if inspect {
         snapshot.messages.push(.ResumePreview { id: state.session_id.clone(), text: backend_preview(state, view.project_state, view.writer_present, description) })
     }
@@ -206,8 +211,9 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             backend_validate(state, request.context)?
         }
         let turn = options.clone()
-        turn.allow_verifier_observation = options.allow_verifier_observation && request.allow_verifier_observation && !request.correction
+        turn.allow_verifier_observation = options.allow_verifier_observation && request.allow_verifier_observation && !request.correction && request.supersedes_revision == 0
         if request.allow_verifier_observation && !turn.allow_verifier_observation { fail InteractiveFailure { message: "Observation submission was not enabled at launch." } }
+        turn.supersedes_revision = request.supersedes_revision
         turn.objective = request.context.objective_id.clone()
         turn.revision = request.context.revision
         turn.scope = store.scope.scope.clone()
@@ -218,11 +224,12 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
         let action = match request.action {
             .Run(text) => { turn.mode = .Solve; turn.prompt = text.clone(); turn.read_only = options.read_only; runtime.RequestKind.Investigate }
             .Apply(digest) => {
+                if request.supersedes_revision != 0 { fail InteractiveFailure { message: "An approval cannot supersede an owner instruction." } }
                 if digest.is_empty() || digest != request.context.binding_id { fail InteractiveFailure { message: "Explicit approval does not match this task's saved proposal." } }
                 turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
             }
         }
-        let command = runtime.SessionRequest { disclosure: identify_disclosure_route(selected), allow_verifier_observation: action == .Investigate && turn.allow_verifier_observation, verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, expected_sequence: request.context.sequence, input_sha256: identity.sha256("${request_digest(turn)}\n${std.json.encode(request.context)}"), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+        let command = runtime.SessionRequest { supersedes_revision: turn.supersedes_revision, disclosure: identify_disclosure_route(selected), allow_verifier_observation: action == .Investigate && turn.allow_verifier_observation, verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, expected_sequence: request.context.sequence, input_sha256: identity.sha256("${request_digest(turn)}\n${std.json.encode(request.context)}"), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
         last_request.with() { mut value => { value = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() } } }
         let admission = if action == .Apply {
             let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }

@@ -1,0 +1,36 @@
+namespace sessionstore
+
+pub linear struct HistoryPin {
+    priv file: std.os.Fd
+}
+
+pub fn HistoryPin.release(move pin: HistoryPin) needs { std.os.Libc } {
+    let HistoryPin { file } = move pin
+    std.os.close_quiet(move file)
+}
+
+priv fn lock_history(directory: str, exclusive: bool) -> HistoryPin
+    needs { std.os.Libc } fails { runtime.Rejected }
+{
+    try {
+        let identity = root_id(directory, true)?
+        let file = std.os.open(directory, std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_directory() | std.os.o_nofollow(), 0)?
+        try {
+            let expected = std.sys.stat_meta(file.fstat()?).file_id()
+            let observed = std.sys.stat_meta(std.os.lstat(directory)?).file_id()
+            if expected.is_none() || expected != observed { error("history directory identity changed")? }
+            std.os.flock(file, if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking })?
+            if root_id(directory, true)? != identity { error("history directory identity changed")? }
+        } catch {
+            cause => { std.os.close_quiet(move file); fail cause }
+        }
+        HistoryPin { file: move file }
+    } catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "history is unavailable or retained by another command. Inspect before retrying" },
+        _ => ?
+    }
+}
+
+pub fn pin_history(directory: str) -> HistoryPin needs { std.os.Libc } fails { runtime.Rejected } {
+    lock_history(directory, false)?
+}

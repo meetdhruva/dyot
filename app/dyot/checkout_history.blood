@@ -1,7 +1,36 @@
 namespace dyot
 
 priv fn uses_checkout_history(options: dyotcli.Options) -> bool {
-    options.session_dir.is_empty() && (!options.scope.is_empty() || options.mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Tui || (options.mode == .Doctor && !options.root.is_empty()) || (options.mode == .Acp && options.agent && !options.ephemeral))
+    options.session_dir.is_empty() && (!options.scope.is_empty() || options.mode is .Init | .Archive | .Sessions | .Show | .Resume | .Fork | .Stop | .Tui || (options.mode == .Doctor && !options.root.is_empty()) || (options.mode == .Acp && options.agent && !options.ephemeral))
+}
+
+@derive(std.Json)
+priv struct ArchiveNotice {
+    status: str
+    scope: str
+    archive: str
+    warning: str = "The archive keeps private history. A new scope resets local accounting and retry tracking. Pending saves and upstream charges may remain. Inspect them before continuing."
+}
+
+priv fn archive_command(options: dyotcli.Options, home: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { runtime.Rejected, std.sys.IoError }
+{
+    let result = sessionstore.archive_checkout_history(home, options.root, options.scope)?
+    let notice = ArchiveNotice {
+        status: if result.archived { "archived" } else { "archive_preview" }
+        scope: result.scope.clone()
+        archive: result.archive.clone()
+    }
+    if options.json { print_result(std.json.encode(notice))? }
+    else {
+        let action = if result.archived { "Archived" } else { "Archive preview" }
+        print_result("$action   Scope ${dyotcli.plain(notice.scope)}\nDirectory  ${dyotcli.plain(notice.archive)}\n${notice.warning}")?
+        if !result.archived {
+            print_result("Inspect unfinished work and close other clients. Repeat this command with --scope ${dyotcli.plain(notice.scope)} to move this history.")?
+        }
+    }
+    0
 }
 
 priv fn require_separate_history(scratch: str, directory: str) fails { runtime.Rejected } {

@@ -18,6 +18,8 @@ priv layer InteractiveFixture(log: std.sync.Channel<str>, first_admission: bool,
         snapshot.context.session_id = session_id.clone()
         snapshot.context.binding_id = ""
         snapshot.review_id = ""
+        if reconciliation == 4 { snapshot.context.revision = 3; snapshot.context.sequence = 9 }
+        snapshot.owner_instructions = [interactive.OwnerInstruction { revision: 2, text: "Old rule" }]
         snapshot.messages = [.ResumePreview { id: session_id.clone(), text: "Saved edit. Check pending. Select explicitly." }]
         snapshot
     }
@@ -37,6 +39,7 @@ priv layer InteractiveFixture(log: std.sync.Channel<str>, first_admission: bool,
         next.context = context.clone()
         next.context.session_id = session_id.clone()
         next.context.binding_id = "review-1"
+        if reconciliation == 4 { next.context.binding_id = ""; next.review_id = "" }
         next
     }
     fn select_route(context: InteractiveContext, route_id: str) -> InteractiveSnapshot {
@@ -373,6 +376,46 @@ test "follow-up controls preserve FIFO reject stale edits and hold dispatch acro
             controller.pending_route = "next-route"
             let _ = interactive_command(mut controller, .Queue("wrong route"), true, output, wake.waker())
             assert controller.queued.is_empty()
+        }
+    }
+}
+
+test "interactive supersession binds inspected target and refuses queue busy stale and original goal" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let log = std.sync.Channel.new<str>(64)
+        defer { log.close(); std.sync.Channel.release(move log) }
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        defer { output.close(); std.sync.Channel.release(move output) }
+        provide { InteractiveFixture(log, false, 4) } {
+            let snapshot = interactive_fixture_snapshot()
+            snapshot.review_id = ""
+            snapshot.context.binding_id = ""
+            let controller = InteractiveController { snapshot }
+            let _ = interactive_command(mut controller, .InspectSession("s1"), false, output, wake.waker())
+            let command = interactive.Command.Supersede { binding: "preview-1", revision: 2, text: "Replacement rule" }
+            let _ = interactive_command(mut controller, command.clone(), true, output, wake.waker())
+            assert controller.next_request is .None
+            controller.queued.push("Queued input")
+            let _ = interactive_command(mut controller, command.clone(), false, output, wake.waker())
+            assert controller.next_request is .None
+            controller.queued.clear()
+            let _ = interactive_command(mut controller, .Supersede { binding: "preview-1", revision: 1, text: "Replace original goal" }, false, output, wake.waker())
+            assert controller.next_request is .None
+            let _ = interactive_command(mut controller, .Supersede { binding: "expired", revision: 2, text: "Replacement" }, false, output, wake.waker())
+            assert controller.next_request is .None
+            let _ = interactive_command(mut controller, command.clone(), false, output, wake.waker())
+            let .Some(request) = controller.next_request else { assert false; return }
+            assert request.supersedes_revision == 2
+            assert request.context.objective_id == "o1" && request.context.revision == 3 && request.context.sequence == 9
+            assert request.action == .Run("Replacement rule")
+            assert !request.allow_verifier_observation && !request.correction
+            controller.next_request = .None
+            let _ = interactive_command(mut controller, .InspectSession("s1"), false, output, wake.waker())
+            if controller.preview is .Some(old) { let stale = old.clone(); stale.context.sequence += 1; controller.preview = .Some(stale) }
+            let _ = interactive_command(mut controller, .Supersede { binding: "preview-2", revision: 2, text: "Stale replacement" }, false, output, wake.waker())
+            assert controller.next_request is .None && controller.preview is .None
         }
     }
 }

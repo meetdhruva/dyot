@@ -39,6 +39,8 @@ pub struct ProjectOffer {
     prompt_tokens: u64
     output_tokens: u64
     route: Option<Attribution>
+    @std.Json(omit_empty)
+    model_failure: Option<ModelFailure> = .None
     context: ContextAccounting
     review: Option<RepairPlan>
     approval_sha256: str
@@ -138,6 +140,9 @@ pub fn project_offer(root: str, project: identity.ProjectInputs, compiler_sha256
     -> ProjectOffer fails { Rejected }
 {
     check_context_accounting(result.context, result.model_calls)?
+    if result.model_failure.is_some() && (result.status != "blocked" || !result.changes.is_empty() || !result.evidence.is_empty() || !result.tests.is_empty() || result.model_calls == 0) {
+        reject("an interrupted model request cannot retain a review or approval")?
+    }
     let offer = ProjectOffer {
         status: result.status.clone()
         summary: result.summary.clone()
@@ -147,6 +152,7 @@ pub fn project_offer(root: str, project: identity.ProjectInputs, compiler_sha256
         output_tokens: result.output_tokens
         route: result.route.clone()
         context: result.context
+        model_failure: result.model_failure
         review: .None
         approval_sha256: ""
         diagnosis: result.diagnosis.clone()
@@ -211,7 +217,7 @@ pub fn read_approved(text: str, approval: str) -> RepairPlan fails { Rejected } 
         validate_diagnosis(diagnosis, review.project_sha256)?
         if diagnosis.disposition != .Repair || review.diagnosis_sha256 != identity.sha256(std.json.encode(diagnosis)) { fail invalid }
     } else if !review.diagnosis_sha256.is_empty() { fail invalid }
-    if offer.status != "ready_for_review" || offer.approval_sha256 != approval || review.digest() != approval {
+    if offer.model_failure.is_some() || offer.status != "ready_for_review" || offer.approval_sha256 != approval || review.digest() != approval {
         reject("the review does not match the approved change")?
     }
     if offer.required_verifier is .Some(proof) { if identity.sha256(proof) != review.required_verifier_sha256 { reject("required verifier proof does not match approval")? } } else if !review.required_verifier_sha256.is_empty() { reject("required verifier proof is missing")? }

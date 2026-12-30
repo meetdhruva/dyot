@@ -34,7 +34,7 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
     let compact = view.rows < 12 || view.cols < 48
     let show_usage = view.rows >= 10
     let fault_rows = if state.fault.is_empty() { 0u32 } else if compact { 1u32 } else { 2u32 }
-    let footer_rows = if view.rows < 10 && state.panel != .Followups { 1u32 } else { 2u32 }
+    let footer_rows = if view.rows < 10 && state.panel != .Followups && state.panel != .Instructions && state.panel != .Replacement && state.panel != .Supersede { 1u32 } else { 2u32 }
     let composer_rows = std.num.min(5u32, std.num.max(1u32, view.rows.to_u32() / 4))
     let header_rows = 1u32 + (if show_usage { 1u32 } else { 0u32 }) + fault_rows
     let reserved = header_rows + footer_rows + composer_rows + 1
@@ -80,6 +80,18 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
                 "$send | F2 follow-ups ${state.followups.len()} | Alt+S steer | Alt+Q queue"
             }
             v.text(queue_hint, height: .fixed(1))
+        } else if state.panel == .Replacement {
+            v.text("Supersede instruction | Ctrl+G preview", height: .fixed(1), bold: true)
+            tui.text_input(mut v, "replacement", mut state.replacement, "Whole replacement instruction", tui.TextInputOptions { width: .Fill, height: .Fill })
+        } else if state.panel == .Instructions || state.panel == .Supersede {
+            v.text("Supersede instruction", height: .fixed(1), bold: true)
+            if state.instruction_selection < state.instructions.len() {
+                let selected = state.instructions[state.instruction_selection]
+                let title = "Objective ${state.instruction_objective} | current r${state.instruction_revision} | sequence ${state.instruction_sequence}\nReplacing instruction r${selected.revision}. The original goal remains.\nWhole selected instruction (${state.instruction_selection + 1}/${state.instructions.len()})"
+                let text = selected.text.clone()
+                if state.panel == .Supersede { text.push("\n\nWhole replacement instruction\n${state.replacement.text()}") }
+                draw_review(mut v, title, text, state.scroll, review_height)
+            } else { v.text("No active admitted follow-ups. The original goal cannot be replaced.", wrap: true) }
         } else if state.panel == .Followups {
             v.text("Follow-ups paused | ${state.followups.len()}/8", height: .fixed(1))
             if state.followup_editing {
@@ -141,7 +153,12 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
                 }
             } else { draw_review(mut v, "", state.resume_preview, state.scroll, review_height) }
         }
-        let help = if state.panel == .Followups {
+        let help = if state.replacement_pending { "Checking revision | Ctrl+C stop" }
+        else if state.panel == .Instructions { if compact { "Ctrl+C stop | Esc back\nUp/Down Enter | PgUp/PgDn read" } else { "Up/Down select | PgUp/PgDn read | Enter replace | Esc cancel | Ctrl+C stop" } }
+        else if state.panel == .Replacement { if compact { "Ctrl+C stop | Esc back\nCtrl+G preview | Ctrl+Q quit" } else { "Ctrl+G preview | Esc back | Ctrl+C stop | Ctrl+Q quit" } }
+        else if state.panel == .Supersede { if compact { "Ctrl+C stop | Esc edit\nCtrl+Y supersede | PgUp/PgDn read" } else { "Ctrl+Y supersede | PgUp/PgDn read | Esc edit | Ctrl+C stop" } }
+        else if state.panel == .Resume { if compact { "Ctrl+C stop | Ctrl+U supersede" } else { "Ctrl+U Supersede instruction | Ctrl+Y select | Esc back | Ctrl+C stop" } }
+        else if state.panel == .Followups {
             if state.followup_editing { "Ctrl+G save | Esc cancel | Ctrl+C stop" }
             else if compact { "Enter edit Del drop ^K clear\n^G run Esc back ^C stop" }
             else { "Enter edit | Delete drop | Ctrl+K clear | Ctrl+G run | Esc back | Ctrl+C stop" }

@@ -67,12 +67,13 @@ pub fn Selection.thinking_mode(selection: Selection) -> inference.Thinking { sel
 pub fn Selection.output_limit(selection: Selection) -> u64 { selection.max_output_tokens }
 
 priv const DEFAULT_OUTPUT_TOKENS: u64 = 768
+priv const DEEPSEEK_DEFAULT_THINKING: inference.Thinking = .High
 
 priv struct Model {
     id: str
     preferred: bool = false
     protocol: inference.Protocol = .ChatCompletions
-    default_thinking: inference.Thinking = .Off
+    default_thinking: inference.Thinking
     modes: Vec<inference.Thinking>
     max_output_tokens: u64 = inference.MAX_OUTPUT_TOKENS
 }
@@ -104,9 +105,9 @@ priv fn providers() -> Vec<Provider> {
             id: "opencode-go"
             route: .OpenCodeGo
             models: [
-                Model { id: "deepseek-v4.1-flash", preferred: true, modes: flash.clone() },
-                Model { id: "deepseek-v4-pro", modes: [.Off, .High, .Max] },
-                Model { id: "deepseek-v4.1-flash-fast", modes: move flash },
+                Model { id: "deepseek-v4.1-flash", default_thinking: DEEPSEEK_DEFAULT_THINKING, preferred: true, modes: flash.clone() },
+                Model { id: "deepseek-v4-pro", default_thinking: DEEPSEEK_DEFAULT_THINKING, modes: [.Off, .High, .Max] },
+                Model { id: "deepseek-v4.1-flash-fast", default_thinking: DEEPSEEK_DEFAULT_THINKING, modes: move flash },
                 Model { id: "claude-haiku-5-5", protocol: .Messages, default_thinking: .Medium, modes: with_off(adaptive) }
             ]
         },
@@ -114,8 +115,8 @@ priv fn providers() -> Vec<Provider> {
             id: "anthropic"
             route: .Anthropic
             models: [
-                Model { protocol: .Messages, default_thinking: .Default, id: "claude-haiku-5-5", preferred: true, modes: with_off(adaptive) },
-                Model { protocol: .Messages, default_thinking: .Default, id: "claude-sonnet-5-6", modes: adaptive.clone() },
+                Model { protocol: .Messages, default_thinking: .Default, id: "claude-sonnet-5-6", preferred: true, modes: adaptive.clone() },
+                Model { protocol: .Messages, default_thinking: .Default, id: "claude-haiku-5-5", modes: with_off(adaptive) },
                 Model { protocol: .Messages, default_thinking: .Default, id: "claude-opus-5-6", modes: adaptive.clone() }
             ]
         },

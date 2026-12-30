@@ -3,6 +3,7 @@ namespace interactive
 @derive(std.Show, std.Eq)
 pub enum Command {
     Submit(str), SubmitObserved { text: str, context: str }, Steer(str), Queue(str), SelectRoute(str), InspectSession(str),
+    OpenSupersession(str), Supersede { binding: str, revision: u64, text: str },
     OpenFollowups, CloseFollowups, ReleaseFollowups(u64), EditFollowup { generation: u64, index: u64, text: str }, RemoveFollowup { generation: u64, index: u64 }, ClearFollowups(u64),
     BrowseSessions(SessionQuery), Resume(str), Approve(str), Decline(str), Stop, Quit
 }
@@ -28,6 +29,8 @@ pub struct SessionPage {
 
 pub struct Choice { id: str, label: str }
 
+pub struct OwnerInstruction { revision: u64, text: str }
+
 pub struct Review { id: str, title: str, diff: str }
 
 pub enum Message {
@@ -36,11 +39,11 @@ pub enum Message {
     Followups { generation: u64, items: Vec<str>, paused: bool, open: bool }, FollowupSaved { generation: u64, text: str }, FollowupsClosed,
     ObservationPolicy(str), ObservationContext(str),
     SessionPage(SessionPage), SessionsUnavailable { request: u64, reason: str },
-    ResumePreview { id: str, text: str }, ClearResume, ClearReview, Shutdown(u8), Noop
+    ResumePreview { id: str, text: str }, Instructions { binding: str, objective_id: str, revision: u64, sequence: u64, items: Vec<OwnerInstruction> }, ClearResume, ClearReview, Shutdown(u8), Noop
 }
 
 @derive(Copy, std.Eq)
-pub enum Panel { Compose, Sessions, Routes, Diff, Resume, Observe, Followups }
+pub enum Panel { Compose, Sessions, Routes, Diff, Resume, Observe, Followups, Instructions, Replacement, Supersede }
 
 pub struct State {
     composer: tui.TextInputState,
@@ -70,6 +73,14 @@ pub struct State {
     review: Option<Review> = .None,
     resume_id: str = "",
     resume_preview: str = "",
+    instruction_binding: str = "",
+    replacement_pending: bool = false,
+    instruction_objective: str = "",
+    instruction_revision: u64 = 0,
+    instruction_sequence: u64 = 0,
+    instructions: Vec<OwnerInstruction> = [],
+    instruction_selection: u64 = 0,
+    replacement: tui.TextInputState = tui.TextInputState.multiline(),
     route: str = "No route selected",
     observation_policy: str = "",
     observation_context: str = "",
@@ -167,7 +178,7 @@ pub fn update(mut state: State, move message: Message) -> tui.Action {
         }
         .Status { text, busy } => { state.status = text; state.busy = busy }
         .Usage(text) => state.usage = text,
-        .Fault(text) => state.fault = text,
+        .Fault(text) => { state.fault = text; state.replacement_pending = false }
         .RouteSelected(label) => { state.route = label; if state.panel == .Observe { state.panel = .Compose }; state.observation_prompt = "" }
         .ObservationPolicy(text) => { state.observation_policy = text; state.observation_prompt = ""; if state.panel == .Observe { state.panel = .Compose } }
         .ObservationContext(context) => { state.observation_context = context; state.observation_prompt = ""; if state.panel == .Observe { state.panel = .Compose } }
@@ -192,7 +203,27 @@ pub fn update(mut state: State, move message: Message) -> tui.Action {
             state.panel = .Resume
             state.scroll = 0
         }
-        .ClearResume => { state.resume_id = ""; state.resume_preview = "Resume unavailable. Inspect current state." }
+        .Instructions { binding, objective_id, revision, sequence, items } => {
+            state.replacement_pending = false
+            state.replacement.clear()
+            state.instruction_binding = binding
+            state.instruction_objective = objective_id
+            state.instruction_revision = revision
+            state.instruction_sequence = sequence
+            state.instructions = items
+            state.instruction_selection = 0
+            state.scroll = 0
+            state.panel = .Instructions
+        }
+        .ClearResume => {
+            if state.panel is .Instructions | .Replacement | .Supersede { state.panel = .Compose }
+            state.replacement_pending = false
+            state.replacement.clear()
+            state.instruction_binding = ""
+            state.instructions.clear()
+            state.resume_id = ""
+            state.resume_preview = "Resume unavailable. Inspect current state."
+        }
         .ClearReview => { state.review = .None; if state.panel == .Diff { state.panel = .Compose } }
         .Shutdown(exit_code) => { state.exit_code = exit_code; return .Quit }
         .Followups { generation, items, paused, open } => {
@@ -251,6 +282,33 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
         return .Some(.Stop)
     }
     if ctrl && code == 'q' { return .Some(.Quit) }
+    if state.panel is .Instructions | .Replacement | .Supersede {
+        if state.replacement_pending { return .None }
+        if code == terminal.KEY_ESCAPE {
+            state.panel = if state.panel == .Supersede { .Replacement } else if state.panel == .Replacement { .Instructions } else { .Resume }
+            state.scroll = 0
+            return .None
+        }
+        if state.busy || state.instruction_binding.is_empty() { return .None }
+        if state.panel == .Replacement {
+            if ctrl && code == 'g' && !state.replacement.text().trim().is_empty() { state.panel = .Supersede; state.scroll = 0; return .None }
+            let _ = state.replacement.handle_key(tui.KeyEvent { code, mods, kind })
+            return .None
+        }
+        if state.panel == .Supersede && ctrl && code == 'y' && state.instruction_selection < state.instructions.len() {
+            return .Some(.Supersede { binding: state.instruction_binding.clone(), revision: state.instructions[state.instruction_selection].revision, text: state.replacement.text().clone() })
+        }
+        if code == terminal.KEY_PAGE_DOWN { state.scroll += 1 }
+        if code == terminal.KEY_PAGE_UP && state.scroll > 0 { state.scroll -= 1 }
+        if state.panel == .Instructions {
+            let selected = state.instruction_selection
+            if code == terminal.KEY_UP && selected > 0 { state.instruction_selection -= 1 }
+            if code == terminal.KEY_DOWN && selected + 1 < state.instructions.len() { state.instruction_selection += 1 }
+            if state.instruction_selection != selected { state.replacement.clear(); state.scroll = 0 }
+            if code == terminal.KEY_ENTER && selected < state.instructions.len() { state.panel = .Replacement }
+        }
+        return .None
+    }
     if state.panel == .Followups {
         if state.followup_editing {
             if code == terminal.KEY_ESCAPE { state.followup_editing = false; return .None }
@@ -333,6 +391,7 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
         }
         return .None
     }
+    if state.panel == .Resume && ctrl && code == 'u' && !state.busy && !state.resume_id.is_empty() { return .Some(.OpenSupersession(state.resume_id.clone())) }
     if state.panel == .Diff || state.panel == .Resume {
         if code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN { state.scroll += 1 }
         if code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP {
@@ -372,6 +431,7 @@ pub fn paste(mut state: State, text: str) -> Option<Command> {
     if state.panel == .Observe { state.panel = .Compose; state.observation_prompt = "" }
     if state.panel == .Followups && state.followup_editing { let _ = state.followup_edit.paste(text) }
     if state.panel == .Compose { let _ = state.composer.paste(text) }
+    if state.panel == .Replacement { let _ = state.replacement.paste(text) }
     if state.panel == .Sessions || state.panel == .Routes {
         if state.filter.text().len() + text.len() > 256 { state.fault = "Search accepts up to 256 bytes."; return .None }
         let _ = state.filter.paste(text)

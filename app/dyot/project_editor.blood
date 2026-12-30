@@ -20,7 +20,7 @@ priv fn project_answer(offer: runtime.ProjectOffer) -> acpstdio.Answer {
                 after: change.after.clone()
             })
         }
-        message.push("\n\nReproduced failures ${plan.evidence.failed_before.len()}. Passing tests on the candidate ${plan.evidence.tests.len()}. Review the full diff before approving.")
+        message.push("\n\nReproduced failures ${plan.evidence.failed_before.len()}. Passing tests on the candidate ${plan.evidence.tests.len()}. Review the full diff.")
         review = .Some(acpstdio.Review { changes: move changes, payload: std.json.encode(offer) })
     } else {
         message.push(" Model reported ${offer.prompt_tokens} input and ${offer.output_tokens} output tokens.")

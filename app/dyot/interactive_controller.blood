@@ -96,6 +96,49 @@ priv fn interactive_command(mut controller: InteractiveController, move command:
     let observe = command is .SubmitObserved { .. }
     let observation_allowed = if command is .SubmitObserved { context, .. } { context == std.json.encode(controller.snapshot.context) } else { true }
     match command {
+        .OpenSupersession(binding) | .Supersede { binding, .. } => {
+            if busy || controller.next_request.is_some() || controller.reconciliation_required || controller.queue_open || !controller.queued.is_empty() || !controller.pending_route.is_empty() || !controller.snapshot.review_id.is_empty() {
+                interactive_fault(output, waker, "Finish active work, queued follow-ups and review before replacing an instruction.")
+                return false
+            }
+            let .Some(preview) = controller.preview else { interactive_fault(output, waker, "Inspect the objective before superseding an instruction."); return false }
+            if binding.is_empty() || binding != controller.preview_reference { interactive_fault(output, waker, "Instruction selection expired. Inspect the objective again."); return false }
+            let fresh = InteractiveWork.inspect(preview.context, preview.context.session_id) catch {
+                InteractiveFailure { message } => { interactive_fault(output, waker, message); return false }
+            }
+            for message in fresh.messages {
+                if message is .Fault(text) { interactive_fault(output, waker, text); return false }
+            }
+            if fresh.context != preview.context {
+                controller.preview = .None
+                controller.preview_reference = ""
+                let _ = interactive_notice(output, waker, .ClearResume)
+                interactive_fault(output, waker, "Objective changed after inspection. Inspect again before superseding an instruction.")
+                return false
+            }
+            if command.clone() is .Supersede { revision, text, .. } {
+                let found = false
+                for instruction in fresh.owner_instructions { if instruction.revision == revision && revision > 1 { found = true } }
+                if !found || text.trim().is_empty() || text.len() > runtime.MAX_TASK_BYTES {
+                    interactive_fault(output, waker, "Select an active admitted follow-up and bounded nonempty replacement. Inspect again.")
+                    return false
+                }
+                let accepted = InteractiveWork.accept(fresh.context, fresh.context.session_id) catch {
+                    InteractiveFailure { message } => { interactive_fault(output, waker, message); return false }
+                }
+                if accepted.context != fresh.context || !accepted.review_id.is_empty() {
+                    interactive_fault(output, waker, "Objective changed or needs review. Inspect again before superseding an instruction.")
+                    return false
+                }
+                interactive_invalidate(mut controller, output, waker)
+                controller.snapshot = accepted
+                interactive_publish_snapshot(controller.snapshot, output, waker)
+                controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run(text.clone()), supersedes_revision: revision })
+                let _ = interactive_notice(output, waker, .Activity("Replacing instruction r$revision in objective ${fresh.context.objective_id}. The original goal remains."))
+            } else {
+                let _ = interactive_notice(output, waker, .Instructions { binding: binding.clone(), objective_id: fresh.context.objective_id.clone(), revision: fresh.context.revision, sequence: fresh.context.sequence, items: fresh.owner_instructions.clone() })
+            }
+        }
         .OpenFollowups => {
             controller.queue_open = true
             controller.queue_held = true
@@ -218,6 +261,7 @@ priv fn interactive_command(mut controller: InteractiveController, move command:
             for message in preview.messages {
                 match message {
                     .ResumePreview { text, .. } => { let _ = interactive_notice(output, waker, .ResumePreview { id: controller.preview_reference.clone(), text: text.clone() }) }
+                    .Fault(text) => interactive_fault(output, waker, text),
                     _ => ()
                 }
             }

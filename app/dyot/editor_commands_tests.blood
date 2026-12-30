@@ -70,3 +70,78 @@ test "a native objective can be inspected in an editor without another revision 
         }
     }
 }
+
+test "editor supersession retains transcript and dispatches only active owner instructions after reopen" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoEditorAttachments, OwnerRuleProbe([], []), OfflineEditorRoute } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-supersession-project")?
+        defer std.os.remove_all(root)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-supersession-store")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-supersession-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(root)?
+        let paths = fixture_editor_paths(root, scratch)?
+        let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
+        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths, true) } {
+            let context = acpstdio.History.create(root)?
+            assert (try acpstdio.History.admit(context, [.Text("/supersede 2\nREPLACEMENT")], .None, .None)).is_err()
+            assert acpstdio.History.restore(context.session_id, root)?.updates.is_empty()
+            for text in ["GOAL_KEEP", "DROP_UNIQUE", "LABEL_KEEP"] {
+                let blocks: Vec<acp.Block> = [.Text(text.clone())]
+                context = acpstdio.History.admit(context, blocks, .None, .None)?
+                let _ = acpstdio.HistoryPrompt.run(context, blocks, .None, .None)?
+            }
+            let before = std.json.encode(sessionstore.show(store, context.objective_id)?)
+            for target in ["1", "4", "99"] {
+                let blocks: Vec<acp.Block> = [.Text("/supersede $target\nREPLACEMENT")]
+                assert (try acpstdio.History.admit(context, blocks, .None, .None)).is_err()
+                assert (try acpstdio.History.observation_content(context, blocks, .None)).is_err()
+            }
+            assert std.json.encode(sessionstore.show(store, context.objective_id)?) == before
+            assert acpstdio.History.restore(context.session_id, root)?.updates.len() == 3
+            let blocks: Vec<acp.Block> = [.Text("/supersede 2\nREPLACEMENT_KEEP")]
+            context = acpstdio.History.admit(context, blocks, .None, .None)?
+            let state = sessionstore.show(store, context.objective_id)?
+            assert state.revision == 4 && state.supersedes_revision == 2 && state.instruction == "REPLACEMENT_KEEP" && state.task == "GOAL_KEEP"
+            let answer = provide { OwnerRuleProbe(["GOAL_KEEP", "LABEL_KEEP", "REPLACEMENT_KEEP"], ["DROP_UNIQUE", "/supersede"]) } {
+                acpstdio.HistoryPrompt.run(context, blocks, .None, .None)?
+            }
+            assert answer.text.contains("Replacing instruction r2") && answer.text.contains("original goal stays active")
+            let reopened = sessionstore.open(records)?
+            provide { StoredEditorHistory(reopened, paths, true, runtime.VerifierBinding {}), StoredEditorWork(reopened, paths, true) } {
+                let restored = acpstdio.History.restore(context.session_id, root)?
+                assert restored.context == context && restored.updates.len() == 4
+                assert restored.updates[1].session_update.contains("DROP_UNIQUE")
+                assert restored.updates[3].session_update.contains("/supersede 2")
+                let review = acpstdio.HistoryPrompt.run(context, [.Text("/review")], .None, .None)?
+                assert review.text.contains("REPLACEMENT_KEEP") && review.text.contains("LABEL_KEEP")
+                assert (try acpstdio.History.admit(context, [.Text("/supersede 2\nOLD_TARGET")], .None, .None)).is_err()
+                let again: Vec<acp.Block> = [.Text("/supersede 4\nFINAL_KEEP")]
+                context = acpstdio.History.admit(context, again, .None, .None)?
+                let _ = provide { OwnerRuleProbe(["GOAL_KEEP", "LABEL_KEEP", "FINAL_KEEP"], ["DROP_UNIQUE", "REPLACEMENT_KEEP", "/supersede"]) } {
+                    acpstdio.HistoryPrompt.run(context, again, .None, .None)?
+                }
+                let final = sessionstore.show(reopened, context.objective_id)?
+                assert final.revision == 5 && final.model_calls == 5 && final.read_only && final.supersedes_revision == 4
+                let fenced: Vec<acp.Block> = [.Text("/supersede 5\nFENCED_KEEP")]
+                context = acpstdio.History.admit(context, fenced, .None, .None)?
+                assert (try acpstdio.HistoryPrompt.run(context, [.Text("/supersede 3\nFENCED_KEEP")], .None, .None)).is_err()
+                let refused = sessionstore.show(reopened, context.objective_id)?
+                assert refused.model_calls == 5 && refused.held_tokens == 0 && refused.supersedes_revision == 5
+                let stop_blocks: Vec<acp.Block> = [.Text("/supersede 6\nSTOP_KEEP")]
+                context = acpstdio.History.admit(context, stop_blocks, .None, .None)?
+                let stopping = sessionstore.show(reopened, context.objective_id)?
+                let _ = sessionstore.record(reopened, stopping, .Stop)?
+                let stopped = acpstdio.HistoryPrompt.run(context, stop_blocks, .None, .None)?
+                assert stopped.cancelled && sessionstore.show(reopened, context.objective_id)?.model_calls == 5
+            }
+        }
+    }
+}
+
+test "unretained prompts cannot forward retained commands as model instructions" {
+    for value in ["/supersede", "/supersede 2\nNew rule", "/review", "/apply"] {
+        assert (try prompt_text([.Text(value.clone())], "/work", "")).is_err()
+    }
+    assert prompt_text([.Text("Discuss /supersede 2")], "/work", "")? == "Discuss /supersede 2"
+}

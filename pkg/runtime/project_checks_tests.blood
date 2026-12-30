@@ -125,8 +125,8 @@ test "project feedback names baseline regression outcomes and candidate executio
 
 layer ProjectCoverageScenarios(positive_only: bool): Trials {
     fn run(suites: Vec<str>, changes: Vec<domain.Change>) -> ProjectRun {
-        let candidate = changes.len() == 2
-        let extended = !changes.is_empty()
+        let candidate = changes.find_index(|change| change.path == "rules.blood").is_some()
+        let extended = changes.find_index(|change| change.path == "rules_tests.blood").is_some()
         let results: Vec<domain.TestResult> = [domain.TestResult { name: "rules_tests.blood > existing", passed: candidate || !positive_only }]
         if extended {
             results.push(domain.TestResult { name: "rules_tests.blood > positive", passed: true })
@@ -136,12 +136,23 @@ layer ProjectCoverageScenarios(positive_only: bool): Trials {
     }
 }
 
+test "project feedback distinguishes an existing failure from new coverage" {
+    provide { ProjectCoverageScenarios(true) } {
+        let changes = proposed_inputs()
+        let result = judge_project(original_inputs(), "rules_tests.blood", [changes[0].clone()])?
+        assert result.verdict == "ready_for_review" && !result.evidence.is_empty()
+        assert result.summary.contains("No tests were added")
+        assert !result.summary.contains("Appended tests failing on original")
+    }
+}
+
 test "project feedback distinguishes positive coverage without imposing failing additions" {
     for positive_only in [true, false] {
         provide { ProjectCoverageScenarios(positive_only) } {
             let result = judge_project(original_inputs(), "rules_tests.blood", proposed_inputs())?
             assert result.verdict == "ready_for_review" && !result.evidence.is_empty()
             let failed = if positive_only { "" } else { "rules_tests.blood > regression" }
+            assert !result.summary.contains("No tests were added")
             assert result.summary.contains("Appended tests failing on original [$failed]")
             assert result.summary.contains("Appended tests passing on original [rules_tests.blood > positive]")
             assert result.summary.contains("No new test reproduces the defect") == positive_only

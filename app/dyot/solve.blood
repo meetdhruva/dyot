@@ -27,18 +27,19 @@ layer ReviewEvents: runtime.AgentEvents needs { std.sys.Stdio } {
     }
 }
 
-priv fn solve_project(paths: ProjectPaths, instruction: str, session: inferencehttp.Session)
+priv fn solve_project(paths: ProjectPaths, instruction: str, session: inferencehttp.Session, report_failure: bool = false)
     -> runtime.ProjectOffer
     needs { std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock, runtime.AgentEvents }
     fails { runtime.Rejected }
 {
     let input = capture_inputs(paths)?
     let project = input.files.manifest()
-    let result = provide { FrozenSources(input.files), ProjectTrials(input), HostedModel(session, .Investigation, paths.allow_verifier_observation) } {
+    let result = provide { FrozenSources(input.files), ProjectTrials(input), HostedModel(session, .Investigation { observe: paths.allow_verifier_observation, report_failure }) } {
         provide { ProjectChecks(project), SelectedCandidateObservations(input) } {
             investigate_input(instruction, input)?
         }
     }
+    if result.model_failure.is_some() { return runtime.project_offer(paths.root, project, input.compiler_sha256, result)? }
     confirm_inputs(input)?
     let proposed = runtime.project_offer(paths.root, project, input.compiler_sha256, result)?
     attach_required_verifier(paths, move proposed)?
@@ -51,9 +52,9 @@ priv fn solve_terminal(options: dyotcli.Options, session: inferencehttp.Session)
     let instruction = if options.prompt.is_empty() { reviewterminal.ask_task()? } else { options.prompt.clone() }
     let paths = project_paths(options)
     let offer = if options.review {
-        provide { ReviewEvents } { solve_project(paths, instruction, session)? }
+        provide { ReviewEvents } { solve_project(paths, instruction, session, true)? }
     } else {
-        provide { QuietEvents } { solve_project(paths, instruction, session)? }
+        provide { QuietEvents } { solve_project(paths, instruction, session, true)? }
     }
     let record = std.json.encode(offer)
     if !options.review || !offer.review.is_some() {

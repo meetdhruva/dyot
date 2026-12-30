@@ -6,6 +6,7 @@ priv fn deliver(mut state: State, command: Command, outgoing: std.sync.Channel<C
         .Ok(_) => {
             match command {
                 .Submit(_) | .SubmitObserved { .. } | .Steer(_) | .Queue(_) => state.composer.clear(),
+                .Supersede { .. } => state.replacement_pending = true,
                 .Approve(_) | .Decline(_) => { state.review = .None; state.panel = .Compose }
                 .Resume(_) => { state.resume_id = ""; state.panel = .Compose }
                 _ => ()

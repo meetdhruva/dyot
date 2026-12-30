@@ -34,6 +34,8 @@ pub struct Adapter {
     read_sequence: u64 = 0
     pending_read: Option<Id> = .None
     pending_permission: Option<Id> = .None
+    tool_stream: str = ""
+    active_tool: Option<str> = .None
     menu: Option<ModelMenu> = .None
     launch_choice: Option<ModelChoice> = .None
     history_enabled: bool = false

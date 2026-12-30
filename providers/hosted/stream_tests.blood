@@ -10,7 +10,7 @@ priv fn chat_stream(content: str = "proposal") -> str {
 priv fn stream_event(kind: str, body: str) -> str { "event: $kind\ndata: $body\n\n" }
 
 priv fn messages_stream(content: str = "proposal", include_answer: bool = true) -> str {
-    let model = "claude-haiku-5-5"
+    let model = DEFAULT_MESSAGES_MODEL
     let data = stream_event("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"$model\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":7,\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":5,\"output_tokens\":1}}}")
     data.push(stream_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#))
     data.push(stream_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden thought"}}"#))

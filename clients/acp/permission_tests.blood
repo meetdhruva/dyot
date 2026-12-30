@@ -4,13 +4,15 @@ test "permission accepts one exact allow once response and revokes on cancel" {
     let adapter = opened()
     start_prompt(mut adapter)
     let .Some(request) = adapter.request_permission("[]") else { assert false; return }
-    assert request.contains("session/request_permission")
-    assert request.contains("\"kind\":\"allow_once\"")
-    assert !request.contains("allow_always")
+    assert request.request.contains("session/request_permission")
+    assert request.request.contains("\"kind\":\"allow_once\"")
+    assert !request.request.contains("allow_always")
     assert adapter.request_permission("[]").is_none()
     let allowed = r#"{"jsonrpc":"2.0","id":"dyot-permission-1","result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}"#
     assert adapter.accept(allowed) is .Permission(true)
     assert adapter.accept(allowed) is .Ignore
+    assert adapter.request_permission("[]").is_none()
+    assert adapter.finish_tool(.Completed).is_some()
     adapter.request_permission("[]")
     adapter.accept(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#)
     assert adapter.pending_permission.is_none()
@@ -33,4 +35,29 @@ test "permission refuses malformed cancelled unknown and duplicate responses" {
         assert adapter.accept("{\"jsonrpc\":\"2.0\",\"id\":\"dyot-permission-1\",\"result\":$result}") is .Permission(false)
         assert adapter.pending_permission.is_none()
     }
+}
+
+test "tool identities survive cancellation and distinguish connections with the same request number" {
+    for stream in ["first-", "second-"] {
+        let adapter = opened()
+        adapter.tool_stream = stream.clone()
+        start_prompt(mut adapter)
+        let .Some(permission) = adapter.request_permission("[]") else { assert false; return }
+        let identifier = "\"toolCallId\":\"dyot-${stream}1\""
+        assert permission.request.contains("\"id\":\"dyot-permission-1\"")
+        assert permission.update.contains(identifier) && permission.request.contains(identifier)
+        assert !permission.update.contains("options") && permission.update.contains("\"status\":\"pending\"")
+        adapter.accept(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s1"}}"#)
+        assert adapter.pending_permission.is_none()
+        let .Some(update) = adapter.finish_tool(.Failed) else { assert false; return }
+        assert update.contains(identifier) && update.contains("\"status\":\"failed\"")
+        assert adapter.finish_tool(.Completed).is_none()
+    }
+}
+
+test "an oversized permission never opens a tool" {
+    let adapter = opened()
+    start_prompt(mut adapter)
+    assert adapter.request_permission("a".repeat(MAX_FRAME_BYTES)).is_none()
+    assert adapter.pending_permission.is_none() && adapter.active_tool.is_none()
 }

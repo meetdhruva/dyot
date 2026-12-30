@@ -6,6 +6,7 @@ pub struct Store {
     scope: runtime.SessionScope
 }
 
+priv const HISTORY_DIRECTORY_MODE: u32 = 448
 priv const DATABASE: str = "sessions.sqlite"
 priv const OWNER: str = "owner.lock"
 priv const MAX_STORE_BYTES: u64 = 268435456
@@ -17,7 +18,7 @@ priv fn root_id(path: str, private_dir: bool) -> str needs { std.os.Libc } fails
     let info = std.os.lstat(path)?
     let .Some(owner) = std.os.current_euid() else { fail runtime.Rejected { message: "cannot establish the current user" } }
     let mode = std.sys.stat_mode(info).to_u32()
-    if (mode & 61440) != 16384 || (private_dir && ((mode & 511) != 448 || std.sys.stat_uid(info) != owner)) {
+    if (mode & 61440) != 16384 || (private_dir && ((mode & 511) != HISTORY_DIRECTORY_MODE || std.sys.stat_uid(info) != owner)) {
         error("use an owned private directory with mode 0700 for sessions")?
     }
     let .Some(id) = std.sys.stat_meta(info).file_id() else { fail runtime.Rejected { message: "directory identity is unavailable" } }

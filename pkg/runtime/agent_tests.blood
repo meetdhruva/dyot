@@ -644,3 +644,147 @@ test "agent retains distinct admitted patch receipts for source and appended tes
         assert result.context.repeated_observations == 0
     }
 }
+
+layer AgentReportedFailure(after_check: bool, failure: ModelFailure): Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let index = calls.fetch_add(1, .Relaxed)
+        if !after_check || index == 4 {
+            return Completion {
+                model: "offline", content: "PRIVATE_INCOMPLETE_REPLY"
+                interruption: .Some(ModelInterruption { kind: failure, diagnostic: "Incomplete reply." })
+                prompt_tokens: if failure == .OutputLimit { 31 } else { 0 }
+                output_tokens: if failure == .OutputLimit { 17 } else { 0 }
+            }
+        }
+        let actions = [agent_read("rules.blood"), agent_read("rules_tests.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check()]
+        Completion { model: "offline", content: std.json.encode(actions[index]), prompt_tokens: 3, output_tokens: 7 }
+    }
+}
+
+test "an interrupted headless investigation preserves known usage and removes all review authority" {
+    for after_check in [false, true] {
+        provide { AgentFixtureSource, AgentReportedFailure(after_check, .UnknownUsage), AgentProgress, AgentFixtureChecks } {
+            let result = investigate("Boundary issue", agent_project())?
+            let completed = if after_check { 4u64 } else { 0u64 }
+            assert result.model_calls == completed + 1 && result.context.requests == completed + 1
+            assert result.prompt_tokens == completed * 3 && result.output_tokens == completed * 7
+            assert result.status == "blocked" && result.model_failure == .Some(.UnknownUsage)
+            assert result.changes.is_empty() && result.tests.is_empty() && result.evidence.is_empty()
+            let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), result)?
+            assert offer.review.is_none() && offer.approval_sha256.is_empty()
+            let body = std.json.encode(offer)
+            assert body.contains("model_failure") && body.contains("Incomplete reply.") && !body.contains("PRIVATE_INCOMPLETE_REPLY")
+        }
+    }
+}
+
+test "a rejected overlong reply contributes its known usage without dispatching an action" {
+    provide { AgentFixtureSource, AgentReportedFailure(true, .OutputLimit), AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.model_calls == 5 && result.prompt_tokens == 43 && result.output_tokens == 45
+        assert result.model_failure == .Some(.OutputLimit) && result.summary.contains("include its reported usage")
+        assert result.changes.is_empty() && result.tests.is_empty() && result.evidence.is_empty()
+        let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), result)?
+        assert offer.review.is_none() && offer.approval_sha256.is_empty()
+    }
+}
+
+test "successful investigations omit the optional model failure field" {
+    let result = agent_run([agent_read("rules.blood"), agent_action("finish")])?
+    assert result.model_failure.is_none()
+    let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), result)?
+    assert !std.json.encode(offer).contains("model_failure")
+}
+
+test "an interrupted model marker cannot accompany candidate authority" {
+    let result = context_result()
+    result.model_failure = .Some(.UnknownUsage)
+    assert (try project_offer("/work", agent_project(), identity.sha256("compiler"), result)).is_err()
+    result.model_calls = 1
+    result.context = ContextAccounting { requests: 1, request_bytes: 20 }
+    result.changes = [domain.Change { path: "rules.blood", before: "old", after: "new" }]
+    assert (try project_offer("/work", agent_project(), identity.sha256("compiler"), result)).is_err()
+}
+
+layer AgentRejectedPatchRecovery: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let step = calls.fetch_add(1, .Relaxed)
+        if step == 5 {
+            assert request.contains("same rejected patch was not executed again")
+            assert request.contains("current text in staged_changes")
+            assert request.contains("unique exact snippet")
+            assert request.contains("One recovery opportunity remains")
+            assert request.contains("\"all_suites_passed\":false")
+        }
+        let actions = [
+            agent_read("rules.blood"), agent_read("rules_tests.blood"),
+            agent_edit("rules.blood", "v <= 1", "v == 1"),
+            agent_edit("rules.blood", "v", "x"), agent_edit("rules.blood", "v", "x"),
+            agent_edit("rules.blood", "v == 1", "v < 1"), agent_check(), agent_action("finish")
+        ]
+        Completion { model: "offline", content: std.json.encode(actions[step]), prompt_tokens: 7, output_tokens: 3 }
+    }
+}
+
+layer AgentPatchDispatchCount: AgentEvents {
+    let patches: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn before(action: str) {
+        if action == "patch" { patches.fetch_add(1, .Relaxed) }
+        if action == "check" { assert patches.load(.Relaxed) == 3 }
+    }
+}
+
+test "agent skips one duplicate rejected patch then requires a corrected edit and host proof" {
+    provide { AgentFixtureSource, AgentRejectedPatchRecovery, AgentPatchDispatchCount, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "ready_for_review" && result.model_calls == 8
+        assert result.changes.len() == 1 && result.changes[0].after.contains("v < 1")
+        assert result.evidence == "PRIVATE_HOST_PROOF"
+        assert result.prompt_tokens == 56 && result.output_tokens == 24
+    }
+}
+
+test "agent stops a second rejected patch duplicate using the shared correction allowance" {
+    let bad = agent_edit("rules.blood", "absent", "replacement")
+    let result = agent_run([agent_read("rules.blood"), bad.clone(), bad.clone(), bad])?
+    assert result.status == "blocked" && result.model_calls == 4
+    assert result.changes.is_empty() && result.evidence.is_empty()
+    assert result.summary.contains("Duplicate recovery unavailable")
+}
+
+test "inspection recovery consumes the same allowance as rejected patch recovery" {
+    let bad = agent_edit("rules.blood", "absent", "replacement")
+    let result = agent_run([agent_read("rules.blood"), agent_read("rules.blood"), bad.clone(), bad])?
+    assert result.status == "blocked" && result.model_calls == 4
+    assert result.changes.is_empty() && result.evidence.is_empty()
+    assert result.summary.contains("Duplicate recovery unavailable")
+}
+
+test "an admitted patch cannot use rejected patch recovery after its candidate is reverted" {
+    let edit = agent_edit("rules.blood", "v <= 1", "v < 1")
+    let result = agent_run([agent_read("rules.blood"), edit.clone(), agent_edit("rules.blood", "v < 1", "v <= 1"), edit])?
+    assert result.status == "blocked" && result.model_calls == 4
+    assert result.changes.is_empty() && result.evidence.is_empty()
+    assert result.summary.contains("Duplicate recovery unavailable")
+}
+
+test "repeated rejected patch invalidates a renewed host pass before finish" {
+    let bad = agent_edit("rules.blood", "absent", "replacement")
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        bad.clone(), agent_check(), bad, agent_action("finish")
+    ])?
+    assert result.status == "blocked" && result.model_calls == 8
+    assert result.changes.len() == 1 && result.evidence.is_empty()
+}
+
+test "rejected patch recovery consumes the inspection correction allowance" {
+    let bad = agent_edit("rules.blood", "absent", "replacement")
+    let result = agent_run([agent_read("rules.blood"), bad.clone(), bad, agent_read("rules.blood")])?
+    assert result.status == "blocked" && result.model_calls == 4
+    assert result.changes.is_empty() && result.evidence.is_empty()
+    assert result.summary.contains("Duplicate recovery unavailable")
+}

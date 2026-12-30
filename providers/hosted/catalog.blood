@@ -110,7 +110,7 @@ priv fn go_deepseek_model(item: std.json.Cursor, id: str) -> Option<Model> fails
     for mode in positive { modes.push(mode) }
     let modes = adapter_modes(adapter, modes)?
     if modes.is_empty() { return .None }
-    .Some(Model { id: id.clone(), modes, max_output_tokens })
+    .Some(Model { id: id.clone(), default_thinking: DEEPSEEK_DEFAULT_THINKING, modes, max_output_tokens })
 }
 
 priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {

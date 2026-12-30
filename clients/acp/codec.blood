@@ -25,8 +25,12 @@ pub fn encode_result(id: Id, result_json: str) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$result_json}"
 }
 
+pub fn encode_session_update(session_id: str, update_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":$update_json}}"
+}
+
 pub fn encode_text_update(session_id: str, text: str) -> str {
-    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}}}"
+    encode_session_update(session_id, "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}")
 }
 
 pub fn get_string(node: std.json.DocNode, key: str) -> Option<str> {

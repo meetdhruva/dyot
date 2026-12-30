@@ -214,3 +214,9 @@ test "unreported repairs retain their original review shape" {
     assert !record.contains("diagnosis")
     assert read_approved(record, offer.approval_sha256)?.digest() == offer.approval_sha256
 }
+
+test "an injected model failure marker invalidates an otherwise approved review" {
+    let offer = sample_offer()?
+    offer.model_failure = .Some(.UnknownUsage)
+    assert (try read_approved(std.json.encode(offer), offer.approval_sha256)).is_err()
+}

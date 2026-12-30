@@ -17,11 +17,13 @@ pub fn authorize_attachment(stored: acp.AttachmentBinding) needs { Attachments }
     acp.validate_attachment_binding(stored, selected) catch { acp.AttachmentError { message } => fail PromptError { message } }
 }
 
-pub fn serve_attached_history(root: str, menu: Option<acp.ModelMenu>, agent: bool)
+pub fn serve_attached_history(root: str, menu: Option<acp.ModelMenu>, agent: bool, tool_stream: str)
     needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, HistoryPrompt, HistoryApproval, HistoryConfirmation, History, Attachments }
     fails { std.sys.IoError, InvalidRoot, InvalidMenu, PromptError }
 {
     let .Some(adapter) = acp.Adapter.with_history(menu) else { fail InvalidMenu {} }
+    if tool_stream.is_empty() || tool_stream.len() > 64 { fail PromptError { message: "A retained editor connection needs a fresh tool identity." } }
+    adapter.tool_stream = "$tool_stream-"
     if !adapter.select_attachment(Attachments.current()?) { fail PromptError { message: "Cannot bind the selected verifier to this connection" } }
     provide { DirectDelivery, DisabledPrompt, NoApproval, NoConfirmation } { serve_adapter(root, mut adapter, agent)? }
 }

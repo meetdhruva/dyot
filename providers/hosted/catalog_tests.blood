@@ -26,6 +26,23 @@ test "future DeepSeek model is compatible without granting endpoint authority" {
     assert compatible_models(.OpenCodeGo, go_catalog([changed]))?[0].id == "deepseek-next"
 }
 
+test "DeepSeek uses high when available and requires a choice when the live listing excludes it" {
+    for model in offerings("opencode-go")? {
+        if model.protocol != "chat-completions" { continue }
+        assert model.default_mode == "high" && model.modes.contains("high")
+        let bundled = resolve(Preferences { provider: "opencode-go", model: model.model.clone() })?
+        assert bundled.thinking_mode() == .High
+    }
+    let preferences = Preferences { provider: "opencode-go", model: "deepseek-next" }
+    let .Discover(query) = prepare(preferences, true)? else { assert false; return }
+    assert query.select(go_catalog([synthetic_go()]))?.thinking_mode() == .High
+    let narrow = go_catalog([synthetic_go().replace("[\"low\",\"high\",\"max\",\"unknown\"]", "[\"low\"]")])
+    assert rejects_selection(query, narrow)?
+    preferences.thinking = "low"
+    let .Discover(low) = prepare(preferences, true)? else { assert false; return }
+    assert low.select(narrow)?.thinking_mode() == .Low
+}
+
 test "future Claude model requires each advertised support flag" {
     let models = compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic()]))?
     assert models.len() == 1
@@ -184,9 +201,9 @@ test "Go Haiku uses Messages and remains separate from direct Anthropic" {
     assert go.completion_path()? == .GoMessages && direct.completion_path()? == .AnthropicMessages
     assert go.thinking_mode() == .Medium && direct.thinking_mode() == .Default
     assert encode_request(go, "policy", "task", "{}")?.contains("\"effort\":\"medium\"")
-    assert decode_reply(go, messages_body())?.model == "claude-haiku-5-5"
+    assert decode_reply(go, messages_body(go.model_id()))?.model == "claude-haiku-5-5"
     assert (try decode_reply(go, chat_body())).is_err()
-    assert (try decode_reply(go, messages_body().replace("claude-haiku-5-5", "claude-haiku-5-5-other"))).is_err()
+    assert (try decode_reply(go, messages_body("claude-haiku-5-5-other"))).is_err()
     let .Discover(query) = prepare(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" }, true)? else { assert false; return }
     let live = query.select(go_catalog([synthetic_go_haiku()]))?
     assert live.protocol() == .Messages && live.thinking_mode() == .Medium
@@ -223,9 +240,11 @@ test "offering views retain exact per provider defaults and controls" {
     let go = offerings("opencode-go")?
     let direct = offerings("anthropic")?
     assert go.len() == 4 && direct.len() == 3
-    assert go[0].model == "deepseek-v4.1-flash" && go[0].default_mode == "off"
-    assert go[3].model == direct[0].model && go[3].protocol == "messages"
-    assert go[3].default_mode == "medium" && direct[0].default_mode == "default"
+    assert go[0].model == "deepseek-v4.1-flash" && go[0].default_mode == "high"
+    assert direct[0].model == "claude-sonnet-5-6" && direct[0].default_mode == "default"
+    assert !direct[0].modes.contains("off") && direct[1].modes.contains("off")
+    assert go[3].model == direct[1].model && go[3].protocol == "messages"
+    assert go[3].default_mode == "medium" && direct[1].default_mode == "default"
     assert go[3].modes.contains("xhigh") && !go[0].modes.contains("xhigh")
     assert (try offerings("unknown")).is_err()
 }

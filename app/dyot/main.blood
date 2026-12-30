@@ -108,11 +108,15 @@ priv fn run(move launch: dyotcli.Options) -> u8
     let home = if uses_checkout_history(launch) {
         std.os.env("HOME") catch { std.NotFound => fail runtime.Rejected { message: "Checkout history requires an explicit physical HOME directory." } }
     } else { "" }
+    if launch.mode == .Archive { return archive_command(launch, home)? }
     launch = resolve_session_history(move launch, home)?
-    if launch.mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor {
-        return session_command(launch)?
-    }
+    if launch.mode == .Doctor && launch.session_dir.is_empty() { return session_command(launch)? }
     if !launch.session_dir.is_empty() {
+        let pin = sessionstore.pin_history(launch.session_dir)?
+        defer sessionstore.HistoryPin.release(move pin)
+        if launch.mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor {
+            return session_command(launch)?
+        }
         if launch.mode is .Solve | .Apply {
             return run_persistent(move launch)?
         }
@@ -208,7 +212,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
             serve_model_options(options, session)?
             return 0
         }
-        provide { HostedModel(session, .SingleFile, false) } {
+        provide { HostedModel(session, .SingleFile) } {
             request_proposal(options, prepared)?
         }
     }

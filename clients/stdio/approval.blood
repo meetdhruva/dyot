@@ -64,7 +64,7 @@ priv fn await_permission(mut adapter: acp.Adapter, session_id: str, usage: Optio
             .Closed => { return .Closed },
             .Cancel { eof } => {
                 Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
-                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                end_prompt(mut adapter, session_id, .Cancelled)?
                 if eof { return .Closed }
                 return .Stopped
             }
@@ -77,7 +77,7 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
 {
     let .Some(review) = answer.review else {
         if answer.text.is_empty() {
-            if adapter.fail_prompt(session_id, "The investigation returned no outcome.") is .Some(json) { Delivery.write(json)? }
+            fail_prompt(mut adapter, session_id, "The investigation returned no outcome.")?
             return false
         }
         finish_prompt(mut adapter, session_id, answer.text)?
@@ -85,10 +85,6 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
     }
     let .Some(content) = review_content(root, review) else {
         stop_review(mut adapter, session_id, "The proposed review is invalid.", answer.usage)?
-        return false
-    }
-    if !adapter.reads_enabled {
-        stop_review(mut adapter, session_id, "The editor must support fs/read_text_file to review saved-file changes.", answer.usage)?
         return false
     }
     let shown: Vec<domain.Change> = []
@@ -105,6 +101,16 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
             return false
         }
     }
+    if !adapter.reads_enabled {
+        let .Some(preview) = adapter.preview_changes(content) else {
+            stop_review(mut adapter, session_id, "The saved-file preview is unavailable. Inspect the local review.", answer.usage)?
+            return false
+        }
+        if !answer.text.is_empty() { Delivery.write(acp.encode_text_update(session_id, answer.text))? }
+        Delivery.write(preview)?
+        stop_review(mut adapter, session_id, "Preview only. The editor must support fs/read_text_file to compare unsaved buffers before a save.", answer.usage)?
+        return false
+    }
     let .Ok(owner) = domain.Publication.new(binding, true) else {
         stop_review(mut adapter, session_id, "The publication binding is invalid.", answer.usage)?
         return false
@@ -115,7 +121,10 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
             .ReadBeforeDecision | .ReadBeforeDispatch => {
                 match compare_review(mut adapter, session_id, review, answer.usage, mut reader, mut poller)? {
                     .Matched => {
-                        let .Ok(_) = owner.advance(binding, .BuffersMatched) else { return false }
+                        let .Ok(_) = owner.advance(binding, .BuffersMatched) else {
+                            stop_review(mut adapter, session_id, "The editor review changed.", answer.usage)?
+                            return false
+                        }
                     },
                     .Stopped => { let _ = owner.advance(binding, .Stop); return false },
                     .Closed => { let _ = owner.advance(binding, .Stop); return true }
@@ -128,15 +137,23 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
                     stop_review(mut adapter, session_id, "Could not request permission.", answer.usage)?
                     return false
                 }
-                Delivery.write(request)?
+                send_permission(request)?
                 match await_permission(mut adapter, session_id, answer.usage, mut reader, mut poller)? {
-                    .Matched => { let .Ok(_) = owner.advance(binding, .Decision(true)) else { return false } },
+                    .Matched => {
+                        let .Ok(_) = owner.advance(binding, .Decision(true)) else {
+                            stop_review(mut adapter, session_id, "The decision no longer matches this review.", answer.usage)?
+                            return false
+                        }
+                    },
                     .Stopped => { let _ = owner.advance(binding, .Decision(false)); return false },
                     .Closed => { let _ = owner.advance(binding, .Stop); return true }
                 }
             },
             .Ready => break,
-            .Declined | .Stopped | .Dispatched => return false
+            .Declined | .Stopped | .Dispatched => {
+                fail_prompt(mut adapter, session_id, "The review is no longer active. Inspect saved files before retrying.")?
+                return false
+            }
         }
     }
     loop {
@@ -147,7 +164,7 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
             .Cancel { eof } => {
                 let _ = owner.advance(binding, .Stop)
                 Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
-                if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                end_prompt(mut adapter, session_id, .Cancelled)?
                 return eof
             }
         }
@@ -158,14 +175,15 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
     }
     let applied = Approval.apply(review.payload, move permit) catch {
         PromptError { message } => {
-            if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+            fail_prompt(mut adapter, session_id, message)?
             return false
         }
     }
     if applied.record.is_empty() {
-        if adapter.fail_prompt(session_id, "The apply operation returned no outcome. Inspect saved files before retrying.") is .Some(json) { Delivery.write(json)? }
+        fail_prompt(mut adapter, session_id, "The apply operation returned no outcome. Inspect saved files before retrying.")?
         return false
     }
+    finish_tool(mut adapter, .Completed)?
     confirm_saved(mut adapter, session_id, applied, answer.usage, mut reader, mut poller)?
 }
 
@@ -185,7 +203,7 @@ priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, b
                 let answer = match std.tasks.Task.join(move task) {
                     .Ok(result) => result,
                     .Err(PromptError { message }) => {
-                        if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                        fail_prompt(mut adapter, session_id, message)?
                         return false
                     }
                 }
@@ -203,7 +221,7 @@ priv fn run_agent_active(root: str, mut adapter: acp.Adapter, session_id: str, b
                     pending = .None
                     cancel_pending(move abandoned)
                     Delivery.write(acp.encode_text_update(session_id, "Cancelled. No saved changes were applied."))?
-                    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                    end_prompt(mut adapter, session_id, .Cancelled)?
                     return eof
                 }
             }

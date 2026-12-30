@@ -59,7 +59,7 @@ layer ConfiguredEditor(root: str, file: str, session: inferencehttp.Session): ac
     fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> acpstdio.Answer fails { acpstdio.PromptError } {
         let .Some(picked) = choice else { fail acpstdio.PromptError { message: "A model selection is required for this session." } }
         let turn = editor_session(session, picked)?
-        provide { HostedModel(turn, .SingleFile, false) } {
+        provide { HostedModel(turn, .SingleFile) } {
             answer_editor(root, file, blocks, expected)?
         }
     }

@@ -155,6 +155,7 @@ test "cancellation arriving after save interrupts final verification without rep
         assert !approve_project_answer("/tmp/project", mut adapter, "session-1", answer, mut reader, mut poller)?
         assert adapter.phase == .Idle
         let output = std.sys.Stdio.Capture.stdout_text()?
+        assert_edit_outcome(output, "completed")
         assert output.contains("reviewed files were saved")
         assert output.contains("verification was interrupted")
         assert output.contains("cancelled") && !output.contains("end_turn")

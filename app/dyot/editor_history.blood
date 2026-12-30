@@ -91,6 +91,22 @@ priv fn editor_task(blocks: Vec<acp.Block>, root: str, project: identity.Project
     move task
 }
 
+priv fn validate_editor_supersession(store: sessionstore.Store, context: acpstdio.HistoryContext, command: acp.LocalCommand, blocks: Vec<acp.Block>) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { acpstdio.PromptError }
+{
+    if command is .Supersede(target) {
+        let instruction = acp.supersede_instruction(blocks)
+        if instruction.is_empty() || instruction.len() > runtime.MAX_TASK_BYTES { fail acpstdio.PromptError { message: "Provide a replacement of at most ${runtime.MAX_TASK_BYTES} bytes." } }
+        try {
+            let state = editor_state(store, context)?
+            let active = sessionstore.inspect_owner_instructions(store, state)?
+            for item in active { if item.revision == target && target != 1 { return item.text.clone() } }
+            fail runtime.Rejected { message: "Select an active follow-up revision from /review. The original goal cannot be replaced." }
+        } catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+    }
+    ""
+}
+
 layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_only: bool, attachment: runtime.VerifierBinding): acpstdio.History
     needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, EditorRoute, acpstdio.Attachments }
 {
@@ -132,7 +148,10 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
         if current.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment changed." } }
     }
     fn observation_content(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> Option<acpstdio.ObservationOffer> fails { acpstdio.PromptError } {
-        if !paths.allow_verifier_observation || acp.local_command(blocks) != .None { return .None }
+        let command = acp.local_command(blocks)
+        if command == .Invalid { return .None }
+        let replaced_instruction = validate_editor_supersession(store, context, command, blocks)?
+        if !paths.allow_verifier_observation || command is .Review | .Apply { return .None }
         let current = editor_expected(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
         authorize_editor_attachment(attachment)?
         let selected = selected_verifier(paths) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
@@ -141,7 +160,8 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
             state.sequence
         }
         let route = EditorRoute.describe(choice)?
-        let text = "Permit up to ${runtime.MAX_CANDIDATE_OBSERVATIONS} candidate observations for this prompt only at objective revision ${current.revision}, sequence $sequence. Bounded observed facts may be sent to $route as untrusted input. Verifier ${selected.configuration.tool.publisher}/${selected.configuration.tool.name}, generation ${selected.configuration.tool.generation}, criterion ${selected.configuration.criterion}, configuration ${selected.configuration_sha256}, executable SHA-256 ${selected.configuration.tool.executable_sha256}, input schema ${selected.configuration.tool.input_schema_sha256}, output schema ${selected.configuration.tool.output_schema_sha256}. This grants neither an edit nor final verification."
+        let replacement_notice = if command is .Supersede(target) { "Replacing instruction r$target in objective ${current.objective_id}. The original goal stays active. Replace ${escape_markdown_json(std.json.encode(replaced_instruction))} with ${escape_markdown_json(std.json.encode(acp.supersede_instruction(blocks)))}.\n\n" } else { "" }
+        let text = "${replacement_notice}Permit up to ${runtime.MAX_CANDIDATE_OBSERVATIONS} candidate observations for this prompt only at objective revision ${current.revision}, sequence $sequence. Bounded observed facts may be sent to $route as untrusted input. Verifier ${selected.configuration.tool.publisher}/${selected.configuration.tool.name}, generation ${selected.configuration.tool.generation}, criterion ${selected.configuration.criterion}, configuration ${selected.configuration_sha256}, executable SHA-256 ${selected.configuration.tool.executable_sha256}, input schema ${selected.configuration.tool.input_schema_sha256}, output schema ${selected.configuration.tool.output_schema_sha256}. This grants neither an edit nor final verification."
         .Some(acpstdio.ObservationOffer { content: "[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}]", expected_sequence: sequence })
     }
     fn admit(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>, observation: Option<acpstdio.ObservationOffer>) -> acpstdio.HistoryContext fails { acpstdio.PromptError } {
@@ -151,8 +171,9 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
         authorize_editor_attachment(attachment)?
         if current.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment changed." } }
         let command = acp.local_command(blocks)
-        if command == .Invalid { fail acpstdio.PromptError { message: "Send /review or /apply as one text block without arguments or attachments." } }
-        if command != .None {
+        if command == .Invalid { fail acpstdio.PromptError { message: "Send /review or /apply alone, or /supersede REVISION followed by a newline and the complete replacement, as one text block." } }
+        let _ = validate_editor_supersession(store, context, command, blocks)?
+        if command is .Review | .Apply {
             let _ = editor_state(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
             for update in acpstdio.user_history(blocks) {
                 sessionstore.editor_record(store, current, update.session_update) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
@@ -164,7 +185,8 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
             if previous.pending == "model" { fail acpstdio.PromptError { message: describe_pending_model(previous) } }
         }
         let input = capture_inputs(paths) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
-        let task = editor_task(blocks, paths.root, input.files.manifest())?
+        let supersedes_revision = if command is .Supersede(target) { target } else { 0u64 }
+        let task = if supersedes_revision != 0 { acp.supersede_instruction(blocks) } else { editor_task(blocks, paths.root, input.files.manifest())? }
         EditorRoute.validate(task)?
         let route = EditorRoute.describe(choice)?
         let disclosure = EditorRoute.disclosure(choice)?
@@ -176,9 +198,9 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
             defer sessionstore.Writer.release(move writer)
             let request = runtime.SessionRequest {
                 disclosure: disclosure.clone()
-                kind: .Investigate, scope: store.scope.scope.clone(), request_id: sessionstore.random_id()?
+                supersedes_revision, kind: .Investigate, scope: store.scope.scope.clone(), request_id: sessionstore.random_id()?
                 objective_id: current.objective_id.clone(), expected_revision: current.revision
-                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${std.json.encode(attachment)}\n${std.json.encode(disclosure)}\n${encode_editor_choice(choice)}\n${observation_allowed}\n${std.json.encode(observation)}")
+                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${std.json.encode(attachment)}\n${std.json.encode(disclosure)}\n${encode_editor_choice(choice)}\n${observation_allowed}\n${std.json.encode(observation)}\n${supersedes_revision}")
                 expected_sequence: if observation is .Some(offer) { offer.expected_sequence } else { 0 }
                 allow_verifier_observation: observation_allowed, verifier: attachment.clone(), task, route, read_only, project_sha256: input.files.manifest().digest()
             }
