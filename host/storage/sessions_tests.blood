@@ -108,3 +108,26 @@ test "a fork inherits the chosen goal and references without work or approval" {
         assert show(store, previous.objective_id)?.stopped
     }
 }
+
+test "opening a previous review format refuses work without upgrading the directory" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "session-checkout")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "session-store")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 50000)?
+        assert open(directory)?.scope == store.scope
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "UPDATE configuration SET format = format - 1", [])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try open(directory)).is_err()
+        assert (try editor_create(store)).is_err()
+        let db = connect(store.database, false)?
+        defer bsqlite.Database.close(move db)
+        assert number(query(mut db, "SELECT format FROM configuration", [])?, 0)? == FORMAT - 1
+        assert number(query(mut db, "SELECT COUNT(*) FROM objectives", [])?, 0)? == 0
+    }
+}

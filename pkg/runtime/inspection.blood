@@ -13,6 +13,7 @@ priv const MAX_RESULT_ENTRIES_BYTES: u64 = 16384
 pub enum ReadOperation {
     List { path: str }
     Search { text: str }
+    Locate { text: str }
     Read { path: str, start_line: u64, line_count: u64 }
 }
 
@@ -34,6 +35,7 @@ priv struct InspectionEntries {
     encoded: str
     count: u64
     truncated: bool
+    metadata: str = ""
 }
 
 priv fn query_integer(node: std.json.DocNode, name: str) -> u64 fails { Rejected } {
@@ -49,10 +51,11 @@ priv fn check_read_query(query: ReadQuery) fails { Rejected } {
     }
     match query.operation {
         .List { path } => if path != "." && !domain.is_project_path(path) { reject("invalid list path")? },
-        .Search { text } => {
+        .Search { text } | .Locate { text } => {
             if text.is_empty() || text.len() > MAX_LITERAL_BYTES || text.contains("\n") || text.contains("\r") {
-                reject("search requires a nonempty single-line literal of at most $MAX_LITERAL_BYTES bytes")?
+                reject("search and locate require nonempty single-line text of at most $MAX_LITERAL_BYTES bytes")?
             }
+            if query.operation is .Locate { .. } { let _ = retrieval_terms(text)? }
         },
         .Read { path, start_line, line_count } => {
             if !domain.is_project_path(path) { reject("invalid read path")? }
@@ -101,9 +104,10 @@ pub fn read_queries(text: str) -> Queries fails { Rejected } {
                 if node.len() != 3 { reject("unexpected list fields")? }
                 ReadOperation.List { path: field(node, "path")? }
             },
-            "search" => {
+            "search" | "locate" => {
                 if node.len() != 3 { reject("unexpected search fields")? }
-                ReadOperation.Search { text: field(node, "text")? }
+                if op == "search" { ReadOperation.Search { text: field(node, "text")? } }
+                else { ReadOperation.Locate { text: field(node, "text")? } }
             },
             "read" => {
                 if node.len() != 5 { reject("unexpected read fields")? }
@@ -198,7 +202,7 @@ priv fn inspection_lines(query: ReadOperation, project: identity.ProjectInputs, 
                 if !source.contains(text) { continue }
                 literal = text.clone()
             },
-            .List { .. } => { reject("expected a line operation")? }
+            .List { .. } | .Locate { .. } => { reject("expected a line operation")? }
         }
         let offset: u64 = 0
         let line_number: u64 = 0
@@ -246,14 +250,15 @@ pub fn inspect(queries: Queries, project: identity.ProjectInputs) -> str needs {
     let reply = "{\"snapshot\":${std.json.encode(snapshot)},\"results\":["
     let first = true
     for query in queries.operations {
-        let op = match query.operation { .List { .. } => "list", .Search { .. } => "search", .Read { .. } => "read" }
+        let op = match query.operation { .List { .. } => "list", .Search { .. } => "search", .Read { .. } => "read", .Locate { .. } => "locate" }
         let entries = match query.operation {
             .List { path } => inspection_list(path, project)?,
+            .Locate { text } => inspection_locate(text, project, sources)?,
             _ => inspection_lines(query.operation, project, sources)?
         }
         if !first { reply.push(",") }
         first = false
-        reply.push("{\"id\":${std.json.encode(query.id)},\"op\":${std.json.encode(op)},\"entries\":[${entries.encoded}],\"truncated\":${if entries.truncated { "true" } else { "false" }}}")
+        reply.push("{\"id\":${std.json.encode(query.id)},\"op\":${std.json.encode(op)},\"entries\":[${entries.encoded}],\"truncated\":${if entries.truncated { "true" } else { "false" }}${entries.metadata}}")
     }
     reply.push("]}")
     if reply.len() > MAX_INSPECTION_BYTES { reject("inspection exceeds its encoded output limit")? }

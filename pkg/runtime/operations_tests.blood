@@ -4,6 +4,7 @@ priv fn operation_examples() -> Vec<AgentOperation> {
     [
         AgentOperation.Inspect { query: ReadOperation.List { path: "." } },
         AgentOperation.Inspect { query: ReadOperation.Search { text: "allowed" } },
+        AgentOperation.Inspect { query: ReadOperation.Locate { text: "allowed boundary" } },
         AgentOperation.Inspect { query: ReadOperation.Read { path: "rules.blood", start_line: 1, line_count: 100 } },
         AgentOperation.Patch { patch: PatchOperation { path: "rules.blood", before: "v <= 1", after: "v < 1" } },
         AgentOperation.Check { tests: "rules_tests.blood" },

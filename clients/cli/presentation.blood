@@ -37,6 +37,7 @@ pub fn describe_session(state: runtime.SessionState, project_state: str, next_ac
     if !state.summary.is_empty() { text.push("${plain(state.summary)}\n") }
     if !state.route.is_empty() { text.push("${plain(state.route)}   ${state.model_calls} calls   ${state.prompt_tokens} input   ${state.output_tokens} output\n") }
     if !state.usage_complete { text.push("Usage incomplete. ${state.held_tokens} tokens remain reserved.\n") }
+    if review is .Some(offer) { text.push("Context ${offer.context.requests} requests, ${offer.context.request_bytes} request bytes, ${offer.context.compacted_requests} compacted requests, ${offer.context.omitted_observations} omitted observations, ${offer.context.repeated_observations} repeated observations. Bytes exclude provider framing.\n") }
     if review is .Some(offer) && offer.review is .Some(plan) {
         for change in plan.changes {
             text.push("\n${plain(change.path)}\n- ${plain(change.before)}\n+ ${plain(change.after)}\n")

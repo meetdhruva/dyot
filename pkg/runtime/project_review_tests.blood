@@ -12,6 +12,7 @@ priv fn sample_offer() -> ProjectOffer fails { Rejected } {
         model_calls: 4
         prompt_tokens: 48
         output_tokens: 22
+        context: ContextAccounting { requests: 4, request_bytes: 16000, compacted_requests: 1, omitted_observations: 1, repeated_observations: 1 }
     }
     project_offer("/work", original_inputs(), identity.sha256("compiler"), result)?
 }
@@ -67,6 +68,7 @@ test "an explanation carries neither a review nor an approval digest" {
         model_calls: 1
         prompt_tokens: 50
         output_tokens: 10
+        context: ContextAccounting { requests: 1, request_bytes: 4000 }
     }
     let offer = project_offer("/work", original_inputs(), identity.sha256("compiler"), result)?
     assert offer.review.is_none()
@@ -91,5 +93,35 @@ test "regression additions only introduce complete test blocks" {
     assert only_test_blocks("$valid$valid")
     for invalid in ["", "test \"unclosed\" {", "pub fn unrelated() {}", "${valid}pub const OTHER: u64 = 1", "${valid}test \"open\" {"] {
         assert !only_test_blocks(invalid)
+    }
+}
+
+
+test "project offers preserve context counts and reject malformed accounting without changing approval" {
+    let offer = sample_offer()?
+    assert offer.context.requests == 4 && offer.context.request_bytes == 16000
+    assert offer.context.compacted_requests == 1 && offer.context.omitted_observations == 1 && offer.context.repeated_observations == 1
+    let encoded = std.json.encode(offer)
+    let decoded = std.json.decode<ProjectOffer>(encoded)?
+    assert decoded.context.request_bytes == offer.context.request_bytes
+    assert read_approved(encoded, offer.approval_sha256)?.digest() == offer.approval_sha256
+    for invalid in [
+        encoded.replace("\"request_bytes\":16000", "\"request_bytes\":0"),
+        encoded.replace("\"requests\":4", "\"requests\":3"),
+        encoded.replace("\"compacted_requests\":1", "\"compacted_requests\":5"),
+        encoded.replace("\"request_bytes\":16000", "\"request_bytes\":18446744073709551615"),
+        encoded.replace("\"request_bytes\":16000", "\"request_bytes\":-1"),
+        encoded.replace("\"request_bytes\":16000", "\"request_bytes\":16000,\"request_bytes\":16000"),
+        encoded.replace("\"request_bytes\":16000", "\"unknown\":16000"),
+        encoded.replace("\"omitted_observations\":1", "\"omitted_observations\":18446744073709551615"),
+        encoded.replace("\"repeated_observations\":1", "\"repeated_observations\":18446744073709551615"),
+        encoded.replace("\"omitted_observations\":1", "\"omitted_observations\":4"),
+        encoded.replace("\"omitted_observations\":1", "\"omitted_observations\":0"),
+        encoded.replace("\"omitted_observations\":1", "\"unknown\":1"),
+        encoded.replace("\"repeated_observations\":1", "\"unknown\":1"),
+        encoded.replace("\"context\":", "\"unknown\":")
+    ] {
+        assert invalid != encoded
+        assert (try read_approved(invalid, offer.approval_sha256)).is_err()
     }
 }

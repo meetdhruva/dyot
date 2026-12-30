@@ -31,6 +31,7 @@ pub struct ProjectOffer {
     prompt_tokens: u64
     output_tokens: u64
     route: Option<Attribution>
+    context: ContextAccounting
     review: Option<RepairPlan>
     approval_sha256: str
 }
@@ -125,6 +126,7 @@ pub fn RepairPlan.validate(plan: RepairPlan, root: str, project: identity.Projec
 pub fn project_offer(root: str, project: identity.ProjectInputs, compiler_sha256: str, result: AgentResult)
     -> ProjectOffer fails { Rejected }
 {
+    check_context_accounting(result.context, result.model_calls)?
     let offer = ProjectOffer {
         status: result.status.clone()
         summary: result.summary.clone()
@@ -133,6 +135,7 @@ pub fn project_offer(root: str, project: identity.ProjectInputs, compiler_sha256
         prompt_tokens: result.prompt_tokens
         output_tokens: result.output_tokens
         route: result.route.clone()
+        context: result.context
         review: .None
         approval_sha256: ""
     }
@@ -168,13 +171,19 @@ pub fn read_approved(text: str, approval: str) -> RepairPlan fails { Rejected } 
     let .Some(plan) = root.get("review") else { fail invalid }
     let .Some(changes) = plan.get("changes") else { fail invalid }
     let .Some(proof) = plan.get("evidence") else { fail invalid }
-    if root.len() != 9 || plan.len() != 6 || proof.len() != 5 || changes.len() > MAX_AGENT_CALLS { fail invalid }
+    if root.len() != 10 || plan.len() != 6 || proof.len() != 5 || changes.len() > MAX_AGENT_CALLS { fail invalid }
     for index in 0..changes.len() {
         let .Some(change) = changes.at(index) else { fail invalid }
         if change.len() != 3 { fail invalid }
         check_unique_fields(change)?
     }
+    let .Some(context) = root.get("context") else { fail invalid }
+    if !context.is_object() || context.len() != 5 { fail invalid }
+    for name in ["requests", "request_bytes", "compacted_requests", "omitted_observations", "repeated_observations"] {
+        if context.get(name).is_none() { fail invalid }
+    }
     let offer = doc.decode<ProjectOffer>() catch { std.json.Bad { .. } => fail invalid }
+    check_context_accounting(offer.context, offer.model_calls)?
     let .Some(review) = offer.review else { fail invalid }
     if offer.status != "ready_for_review" || offer.approval_sha256 != approval || review.digest() != approval {
         reject("the review does not match the approved change")?

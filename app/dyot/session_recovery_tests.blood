@@ -9,7 +9,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime
         root: paths.root.clone(), project_sha256: project.digest(), compiler_sha256: input.compiler_sha256.clone(), tests: "rules_tests.blood", changes: [change.clone()]
         evidence: runtime.ProjectProof { baseline_sha256: project.digest(), candidate_sha256: runtime.changed_manifest(project, [change])?.digest(), suites: ["rules_tests.blood"], tests: ["rules_tests.blood > sample.boundary"], failed_before: ["rules_tests.blood > sample.boundary"] }
     }
-    let offer = runtime.ProjectOffer { status: "ready_for_review", summary: "Recorded fixture", model: "fixture", model_calls: 0, prompt_tokens: 0, output_tokens: 0, route: .None, review: .Some(plan.clone()), approval_sha256: plan.digest() }
+    let offer = runtime.ProjectOffer { status: "ready_for_review", summary: "Recorded fixture", model: "fixture", model_calls: 0, prompt_tokens: 0, output_tokens: 0, route: .None, context: runtime.ContextAccounting {}, review: .Some(plan.clone()), approval_sha256: plan.digest() }
     let writer = sessionstore.acquire(store)?
     defer sessionstore.Writer.release(move writer)
     let initial = sessionstore.admit(store, writer, runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "review", input_sha256: identity.sha256("review"), task: "Repair the boundary", route: "offline", project_sha256: project.digest() })?

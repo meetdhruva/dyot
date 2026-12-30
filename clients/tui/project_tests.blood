@@ -1,7 +1,7 @@
 namespace reviewterminal
 
 priv fn project_example() -> runtime.ProjectOffer fails { std.json.Bad } {
-    let offer = std.json.decode<runtime.ProjectOffer>(r#"{"status":"ready_for_review","summary":"Fix threshold","model":"example","model_calls":4,"prompt_tokens":123,"output_tokens":45,"route":null,"review":{"root":"/work/demo","project_sha256":"project","compiler_sha256":"compiler","tests":"rules_tests.blood","changes":[{"path":"rules.blood","before":"a \t\r\n\u001b\u202e","after":"a\n"},{"path":"other.blood","before":"remove this\n","after":""}],"evidence":{"baseline_sha256":"baseline","candidate_sha256":"candidate","suites":["rules_tests.blood"],"tests":["fixed threshold"],"failed_before":["old threshold"]}},"approval_sha256":""}"#)?
+    let offer = std.json.decode<runtime.ProjectOffer>(r#"{"status":"ready_for_review","summary":"Fix threshold","model":"example","model_calls":4,"prompt_tokens":123,"output_tokens":45,"route":null,"context":{"requests":4,"request_bytes":16000,"compacted_requests":1,"omitted_observations":1,"repeated_observations":1},"review":{"root":"/work/demo","project_sha256":"project","compiler_sha256":"compiler","tests":"rules_tests.blood","changes":[{"path":"rules.blood","before":"a \t\r\n\u001b\u202e","after":"a\n"},{"path":"other.blood","before":"remove this\n","after":""}],"evidence":{"baseline_sha256":"baseline","candidate_sha256":"candidate","suites":["rules_tests.blood"],"tests":["fixed threshold"],"failed_before":["old threshold"]}},"approval_sha256":""}"#)?
     let .Some(plan) = offer.review else { assert false; return offer }
     offer.approval_sha256 = plan.digest()
     move offer
@@ -14,6 +14,8 @@ test "project approval displays complete escaped changes usage and proof" {
         assert approve_project(offer, "/tools/blood", "/work/scratch")?
         let output = std.sys.Stdio.Capture.stderr_text()?
         assert output.contains("4 model calls, 123 prompt tokens, 45 output tokens")
+        assert output.contains("16000 request bytes") && output.contains("1 compacted requests")
+        assert output.contains("1 omitted observations") && output.contains("1 repeated observations")
         assert output.contains("rules_tests.blood") && output.contains("old threshold") && output.contains("fixed threshold")
         assert output.contains("- \"a \\t\\r\\n\\x1B\\xE2\\x80\\xAE\"")
         assert output.contains("+ \"a\\n\"")

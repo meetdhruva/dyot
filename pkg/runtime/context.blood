@@ -1,0 +1,157 @@
+namespace runtime
+
+@derive(std.Json, Copy)
+pub struct ContextAccounting {
+    requests: u64 = 0
+    request_bytes: u64 = 0
+    compacted_requests: u64 = 0
+    omitted_observations: u64 = 0
+    repeated_observations: u64 = 0
+}
+
+pub fn check_context_accounting(context: ContextAccounting, model_calls: u64) fails { Rejected } {
+    if context.requests != model_calls || context.requests > MAX_AGENT_CALLS ||
+       context.omitted_observations > model_calls ||
+       context.repeated_observations > model_calls - context.omitted_observations ||
+       context.compacted_requests > context.omitted_observations ||
+       context.request_bytes > context.requests * MAX_AGENT_CONTEXT_BYTES ||
+       (context.requests == 0 && (context.request_bytes != 0 || context.omitted_observations != 0 || context.repeated_observations != 0)) ||
+       (context.requests > 0 && context.request_bytes == 0) {
+        reject("context accounting does not match completed model requests")?
+    }
+}
+
+@derive(std.Json)
+priv struct ContextInspection { path: str = "", text: str = "", start_line: u64 = 0, line_count: u64 = 0 }
+
+priv fn context_inspection(query: ReadOperation) -> ContextInspection {
+    match query {
+        .List { path } => ContextInspection { path: path.clone() },
+        .Search { text } | .Locate { text } => ContextInspection { text: text.clone() },
+        .Read { path, start_line, line_count } => ContextInspection { path: path.clone(), start_line, line_count }
+    }
+}
+
+priv struct ContextEntry { id: str, operation: str, fingerprint: str, digest: str, body: str, inspection: Option<ContextInspection> }
+
+@derive(std.Json)
+priv struct ContextOmission { id: str, operation: str, fingerprint: str, sha256: str, reason: str, inspection: Option<ContextInspection> }
+
+@derive(std.Json)
+priv struct ContextCandidate { path: str, original_sha256: str, candidate_sha256: str, text: str }
+
+@derive(std.Json)
+priv struct ContextCheck {
+    tests: str
+    candidate_sha256: str
+    verdict: str
+    summary: str
+    current: bool
+}
+
+priv struct AgentContext {
+    entries: Vec<ContextEntry> = []
+    omissions: Vec<ContextOmission> = []
+    observed: Set<str> = Set.new()
+    latest_check: Option<ContextCheck> = .None
+    last_error: str = ""
+    last_error_current: bool = false
+    sequence: u64 = 0
+    accounting: ContextAccounting = ContextAccounting {}
+}
+
+priv fn ContextEntry.reference(entry: ContextEntry, reason: str) -> ContextOmission {
+    ContextOmission { id: entry.id.clone(), operation: entry.operation.clone(), fingerprint: entry.fingerprint.clone(), sha256: entry.digest.clone(), reason: reason.clone(), inspection: entry.inspection.clone() }
+}
+
+priv struct ContextInput { operation: str, body: str, observation: str = "", fingerprint: str = "", inspection: Option<ContextInspection> = .None }
+
+priv fn append_context(mut context: AgentContext, input: ContextInput) {
+    let operation = input.operation.clone()
+    let body = input.body.clone()
+    let observation = input.observation.clone()
+    let fingerprint = input.fingerprint.clone()
+    context.sequence += 1
+    let id = "observation-${context.sequence}"
+    let digest = identity.sha256(if observation.is_empty() { body } else { observation })
+    let repeated = !context.observed.insert(digest.clone())
+    if repeated && context.entries.find_index(|entry| entry.digest == digest).is_some() {
+        context.accounting.repeated_observations += 1
+        context.omissions.push(ContextOmission { id, operation: operation.clone(), fingerprint: fingerprint.clone(), sha256: digest, reason: "identical observation already retained or referenced", inspection: input.inspection.clone() })
+        return
+    }
+    context.entries.push(ContextEntry { id, operation: operation.clone(), fingerprint: fingerprint.clone(), digest, body: body.clone(), inspection: input.inspection.clone() })
+}
+
+priv fn context_omitted_operation(context: AgentContext, fingerprint: str) -> bool {
+    for omitted in context.omissions {
+        if omitted.fingerprint == fingerprint && context.entries.find_index(|entry| entry.digest == omitted.sha256).is_none() { return true }
+    }
+    false
+}
+
+priv fn invalidate_context_check(mut context: AgentContext) {
+    context.last_error_current = false
+    if context.latest_check is .Some(check) {
+        let previous = check.clone()
+        previous.current = false
+        context.latest_check = .Some(move previous)
+    }
+}
+
+priv fn record_context_failure(mut context: AgentContext, operation: str, message: str) {
+    context.last_error = message.clone()
+    context.last_error_current = true
+    append_context(mut context, ContextInput { operation: operation.clone(), body: "\nRejected: ${std.json.encode(message)}" })
+}
+
+priv fn record_context_check(mut context: AgentContext, action: AgentAction, result: CheckResult, changes: Vec<domain.Change>) {
+    context.latest_check = .Some(ContextCheck {
+        tests: action.tests.clone(), candidate_sha256: identity.sha256(std.json.encode(changes))
+        verdict: result.verdict.clone(), summary: result.summary.clone(), current: true
+    })
+    context.last_error_current = result.verdict != "ready_for_review"
+    if context.last_error_current { context.last_error = result.summary.clone() }
+    append_context(mut context, ContextInput { operation: "check", body: "\nAction: ${std.json.encode(action)}\nHost check verdict: ${result.verdict}. ${std.json.encode(result.summary)}" })
+}
+
+priv fn omit_context_entry(mut context: AgentContext) {
+    if context.entries.is_empty() { return }
+    context.omissions.push(context.entries[0].reference("older observation omitted to fit the request byte limit"))
+    context.accounting.omitted_observations += 1
+    let remaining: Vec<ContextEntry> = []
+    for index in 1..context.entries.len() { remaining.push(context.entries[index].clone()) }
+    context.entries = move remaining
+}
+
+priv struct ContextRequest { body: str, bytes: u64, fits: bool, compacted: bool }
+
+priv fn build_context_request(mut context: AgentContext, instruction: str, map: str, read_paths: Vec<str>, result: AgentResult, fixed_bytes: u64, limit_bytes: u64) -> ContextRequest {
+    let staged: Vec<str> = []
+    let candidates: Vec<ContextCandidate> = []
+    for change in result.changes {
+        staged.push(change.path.clone())
+        candidates.push(ContextCandidate {
+            path: change.path.clone(), original_sha256: identity.sha256(change.before)
+            candidate_sha256: identity.sha256(change.after), text: change.after.clone()
+        })
+    }
+    let compacted = false
+    loop {
+        let history = ""
+        for entry in context.entries { history.push("\nObservation reference ${entry.id}, sha256 ${entry.digest}\n${entry.body}") }
+        let body = "{\"issue\":${std.json.encode(instruction)},\"project_files\":${std.json.encode(map)},\"observations\":${std.json.encode(history)},\"read_files\":${std.json.encode(read_paths)},\"staged_files\":${std.json.encode(staged)},\"all_suites_passed\":${std.json.encode(result.status == "ready_for_review")},\"staged_changes\":${std.json.encode(candidates)},\"latest_check\":${std.json.encode(context.latest_check)},\"last_error\":${std.json.encode(context.last_error)},\"last_error_current\":${std.json.encode(context.last_error_current)},\"omitted_observations\":${std.json.encode(context.omissions)}}"
+        let bytes = body.len() + fixed_bytes
+        if bytes <= limit_bytes || context.entries.is_empty() {
+            return ContextRequest { body: move body, bytes, fits: bytes <= limit_bytes, compacted }
+        }
+        omit_context_entry(mut context)
+        compacted = true
+    }
+}
+
+priv fn count_context_request(mut context: AgentContext, request: ContextRequest) {
+    if request.compacted { context.accounting.compacted_requests += 1 }
+    context.accounting.requests += 1
+    context.accounting.request_bytes += request.bytes
+}

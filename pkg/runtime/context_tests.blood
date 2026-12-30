@@ -1,0 +1,138 @@
+namespace runtime
+
+priv fn context_result() -> AgentResult {
+    AgentResult { status: "blocked", summary: "", changes: [], tests: "", evidence: "", model: "", model_calls: 0, prompt_tokens: 0, output_tokens: 0 }
+}
+
+priv fn context_text(bytes: u64, suffix: str) -> str {
+    let text = ""
+    for _ in 0..bytes { text.push("x") }
+    text.push(suffix)
+    move text
+}
+
+priv fn context_read_action() -> AgentAction {
+    AgentAction { op: "check", path: "", text: "", before: "", after: "", tests: "rules_tests.blood", summary: "Check every case", start_line: 0, line_count: 0 }
+}
+
+test "context compaction preserves task candidate last failure and named host check" {
+    let context = AgentContext {}
+    let result = context_result()
+    result.status = "ready_for_review"
+    result.evidence = "PRIVATE_HOST_PROOF"
+    result.changes.push(domain.Change { path: "rules.blood", before: "before", after: "staged candidate é\n" })
+    record_context_failure(mut context, "check", "export still fails")
+    for i in 0..12 { append_context(mut context, ContextInput { operation: "read", body: context_text(1000, " observation $i"), observation: "", fingerprint: "range-$i" }) }
+    record_context_check(mut context, context_read_action(), CheckResult { verdict: "ready_for_review", summary: "rules.today and rules.previous passed", evidence: "PRIVATE_HOST_PROOF" }, result.changes)
+    let before = build_context_request(mut context, "Keep every matching row", "rules.blood\nrules_tests.blood\n", ["rules.blood", "rules_tests.blood"], result, 400, 30000)
+    let selected = build_context_request(mut context, "Keep every matching row", "rules.blood\nrules_tests.blood\n", ["rules.blood", "rules_tests.blood"], result, 400, 5500)
+    assert selected.fits && selected.bytes <= 5500 && selected.bytes * 2 < before.bytes
+    assert selected.body.contains("Keep every matching row")
+    assert selected.body.contains("staged candidate é")
+    assert selected.body.contains("export still fails")
+    assert selected.body.contains("\"last_error_current\":false")
+    assert selected.body.contains("rules.today and rules.previous passed")
+    assert selected.body.contains("older observation omitted")
+    assert !selected.body.contains("PRIVATE_HOST_PROOF")
+    assert context.accounting.omitted_observations > 0 && selected.compacted
+    let document = std.json.Doc.parse(selected.body)?
+    assert document.root().is_object()
+    count_context_request(mut context, selected)
+    assert context.accounting.request_bytes == selected.bytes && context.accounting.requests == 1
+    assert context.accounting.compacted_requests == 1
+}
+
+test "context suppresses duplicate bytes but restores an omitted source range" {
+    let context = AgentContext {}
+    let content = context_text(700, " shared source")
+    append_context(mut context, ContextInput { operation: "read", body: content.clone(), observation: content.clone(), fingerprint: "source-range" })
+    append_context(mut context, ContextInput { operation: "search", body: content.clone(), observation: content.clone(), fingerprint: "search-range" })
+    assert context.entries.len() == 1 && context.accounting.repeated_observations == 1
+    assert !context_omitted_operation(context, "source-range")
+    omit_context_entry(mut context)
+    assert context_omitted_operation(context, "source-range")
+    assert context_omitted_operation(context, "search-range")
+    append_context(mut context, ContextInput { operation: "read", body: content.clone(), observation: content.clone(), fingerprint: "source-range" })
+    assert context.entries.len() == 1 && context.entries[0].body == content
+    assert !context_omitted_operation(context, "source-range")
+    assert context.omissions.len() == 2
+}
+
+test "candidate changes retain a check as historical while invalidating its current verdict" {
+    let context = AgentContext {}
+    record_context_check(mut context, context_read_action(), CheckResult { verdict: "ready_for_review", summary: "three named checks passed", evidence: "PRIVATE_HOST_PROOF" }, [])
+    invalidate_context_check(mut context)
+    let result = context_result()
+    result.changes.push(domain.Change { path: "rules.blood", before: "original", after: "new candidate" })
+    let request = build_context_request(mut context, "Check all rows", "rules.blood", ["rules.blood"], result, 0, 8000)
+    assert request.body.contains("\"current\":false")
+    assert request.body.contains("\"all_suites_passed\":false")
+    assert request.body.contains("new candidate")
+    assert request.body.contains("three named checks passed")
+}
+
+test "required context that cannot fit stops without truncating candidate bytes" {
+    let context = AgentContext {}
+    let result = context_result()
+    let source = context_text(3000, " é final byte")
+    result.changes.push(domain.Change { path: "rules.blood", before: "original", after: source.clone() })
+    append_context(mut context, ContextInput { operation: "read", body: context_text(1000, "optional") })
+    let request = build_context_request(mut context, "Keep the exact change", "rules.blood", ["rules.blood"], result, 0, 1800)
+    assert !request.fits && request.body.contains(source)
+    assert context.entries.is_empty() && context.accounting.requests == 0
+}
+
+test "repeated read observations preserve their reference without duplicating content" {
+    let context = AgentContext {}
+    let value = context_text(1200, " same observed bytes")
+    for i in 0..8 { append_context(mut context, ContextInput { operation: "read", body: value.clone(), observation: value.clone(), fingerprint: "range-$i" }) }
+    let request = build_context_request(mut context, "Review the condition", "rules.blood", [], context_result(), 0, 6000)
+    assert request.fits && context.accounting.repeated_observations == 7
+    assert request.body.len() < value.len() * 3
+    assert request.body.contains("identical observation already retained or referenced")
+}
+
+
+test "deduplicated search observations retain distinct queries through omission and reread" {
+    let context = AgentContext {}
+    let content = context_text(3000, " identical search result")
+    append_context(mut context, ContextInput { operation: "search", body: "first query invoice\n$content", observation: content.clone(), fingerprint: "invoice-search", inspection: .Some(context_inspection(.Search { text: "invoice" })) })
+    append_context(mut context, ContextInput { operation: "search", body: "second query due\n$content", observation: content.clone(), fingerprint: "due-search", inspection: .Some(context_inspection(.Search { text: "due" })) })
+    assert context.entries.len() == 1 && context.omissions.len() == 1
+    assert context.accounting.repeated_observations == 1
+    let small = build_context_request(mut context, "Investigate invoice due", "rules.blood", [], context_result(), 0, 7000)
+    assert small.fits && small.body.contains("first query invoice")
+    assert small.body.contains("\"text\":\"due\"") && small.bytes < content.len() * 2
+    let pressure = build_context_request(mut context, "Investigate invoice due", "rules.blood", [], context_result(), 0, 1800)
+    assert pressure.fits && context.entries.is_empty() && context.omissions.len() == 2
+    assert pressure.body.contains("\"text\":\"invoice\"") && pressure.body.contains("\"text\":\"due\"")
+    assert context_omitted_operation(context, "invoice-search") && context_omitted_operation(context, "due-search")
+    append_context(mut context, ContextInput { operation: "search", body: "reread query invoice\n$content", observation: content.clone(), fingerprint: "invoice-search", inspection: .Some(context_inspection(.Search { text: "invoice" })) })
+    let restored = build_context_request(mut context, "Investigate invoice due", "rules.blood", [], context_result(), 0, 7000)
+    assert restored.fits && restored.body.contains("reread query invoice")
+    assert restored.body.contains("Observation reference observation-3, sha256 ${identity.sha256(content)}")
+    assert restored.body.contains("\"text\":\"due\"") && restored.body.contains("\"text\":\"invoice\"")
+    assert !context_omitted_operation(context, "invoice-search") && !context_omitted_operation(context, "due-search")
+    assert context.accounting.omitted_observations == 1 && context.accounting.repeated_observations == 1
+}
+
+
+test "accounting bounds observation counts without overflow and retains failed final assembly" {
+    for invalid in [
+        ContextAccounting { requests: 1, request_bytes: 100, omitted_observations: 18446744073709551615 },
+        ContextAccounting { requests: 1, request_bytes: 100, repeated_observations: 18446744073709551615 },
+        ContextAccounting { requests: 1, request_bytes: 100, omitted_observations: 1, repeated_observations: 1 },
+        ContextAccounting { requests: 1, request_bytes: 100, compacted_requests: 1 }
+    ] { assert (try check_context_accounting(invalid, 1)).is_err() }
+    check_context_accounting(ContextAccounting { requests: 2, request_bytes: 200, compacted_requests: 1, omitted_observations: 1, repeated_observations: 1 }, 2)?
+    let context = AgentContext {}
+    context.accounting.requests = 2
+    context.accounting.request_bytes = 200
+    record_context_failure(mut context, "read", "source is unavailable")
+    record_context_failure(mut context, "read", "source is unavailable")
+    let stopped = build_context_request(mut context, "Required issue", "rules.blood", [], context_result(), 0, 1)
+    assert !stopped.fits && stopped.compacted
+    assert context.accounting.omitted_observations == 1 && context.accounting.repeated_observations == 1
+    assert context.accounting.compacted_requests == 0 && context.accounting.requests == 2
+    check_context_accounting(context.accounting, 2)?
+}

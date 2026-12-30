@@ -43,6 +43,7 @@ priv fn review_payload() -> str {
         prompt_tokens: 0
         output_tokens: 0
         route: .None
+        context: runtime.ContextAccounting { requests: 1, request_bytes: 4000 }
         review: .Some(plan.clone())
         approval_sha256: plan.digest()
     })

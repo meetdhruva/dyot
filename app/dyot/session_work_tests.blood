@@ -53,6 +53,11 @@ test "a completed turn can be inspected reopened and delivered twice without rep
         assert again.replay && again.state.model_calls == 2 && again.state.prompt_tokens == 42 && again.state.output_tokens == 16
         let view = session_view(reopened, again.state, "resume", false)?
         assert view.review.is_some() && view.save.is_none() && !view.writer_present && view.project_state == "baseline"
+        let .Some(retained) = view.review else { assert false; return }
+        assert retained.context.requests == 2 && retained.context.request_bytes > 0
+        let displayed = dyotcli.describe_session(view.state, view.project_state, view.next_action, view.replay, view.review)
+        assert displayed.contains("Context 2 requests") && displayed.contains("request bytes")
+        assert project_answer(retained).text.contains("Context 2 requests")
         assert !view.events.is_empty() && view.events[0].instruction == input.task
         std.sys.Fs.write("$project/rules.blood", std.bytes.of_str("namespace sample\npub fn included(n: u64) -> bool { n < 8 }\n"))?
         assert session_view(reopened, again.state, "show", false)?.project_state == "changed"
