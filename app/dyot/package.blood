@@ -1,4 +1,6 @@
 Package {
+    test_caps: []
+
     name: "dyot"
     entry: "dyot.main"
     version: "0.1.0-dev"

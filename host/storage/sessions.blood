@@ -178,6 +178,41 @@ pub fn record(store: Store, expected: runtime.SessionState, event: runtime.Sessi
     move state
 }
 
+pub service DispatchControl {
+    fn cancelled() -> bool
+}
+
+pub fn reserve_for_dispatch(store: Store, expected: runtime.SessionState, tokens: u64) -> runtime.SessionState
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, DispatchControl } fails { runtime.Rejected }
+{
+    let hold = record(store, expected, .Reserve(tokens))?
+    check_current(store, hold)?
+    move hold
+}
+
+pub fn require_dispatch(store: Store, intent: runtime.SessionState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, DispatchControl } fails { runtime.Rejected }
+{
+    if intent.pending == "model" { error("a recorded hold cannot authorize a model request")? }
+    check_current(store, intent)?
+}
+
+priv fn check_current(store: Store, intent: runtime.SessionState)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, DispatchControl } fails { runtime.Rejected }
+{
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    let current = load(mut db, intent.objective_id)?
+    if runtime.check_undispatched(intent, current, DispatchControl.cancelled())? is .Some(stopped) {
+        if !current.stopped || !current.pending.is_empty() {
+            stamp(mut stopped)?
+            save_state(mut db, stopped)?
+            commit_event(mut db, stopped, false)?
+        }
+        error("stopped before dispatch")?
+    }
+}
+
 priv fn admit_rows(mut db: bsqlite.Database, store: Store, request: runtime.SessionRequest, fresh: runtime.SessionIdentity) -> runtime.SessionState
     needs { std.sys.Fs, std.sys.Clock } fails { runtime.Rejected }
 {

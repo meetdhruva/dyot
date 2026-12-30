@@ -65,6 +65,11 @@ priv fn poll_active(mut adapter: acp.Adapter, mut reader: Reader, mut poller: st
     .Waiting
 }
 
+priv fn finish_cancelled(mut adapter: acp.Adapter, session_id: str, answer: Answer) needs { Delivery } fails { std.sys.IoError } {
+    if !answer.text.is_empty() { Delivery.write(acp.encode_text_update(session_id, answer.text))? }
+    if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+}
+
 priv fn finish_prompt(mut adapter: acp.Adapter, session_id: str, answer: str) needs { Delivery } fails { std.sys.IoError } {
     Delivery.write(acp.encode_text_update(session_id, answer))?
     if adapter.complete_prompt(session_id, .EndTurn) is .Some(json) { Delivery.write(json)? }
@@ -161,6 +166,10 @@ pub fn run_active(mut adapter: acp.Adapter, session_id: str, blocks: Vec<acp.Blo
                         if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
                         return false
                     }
+                }
+                if answer.cancelled {
+                    finish_cancelled(mut adapter, session_id, answer)?
+                    return false
                 }
                 if selected is .Some(file) {
                     match compare_editor(mut adapter, session_id, file, answer.usage, mut reader, mut poller)? {

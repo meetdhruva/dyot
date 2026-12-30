@@ -1,1 +1,3 @@
-Package { name: "acp", caps: [], deps: [Dep { name: "identity", caps: [] }] }
+Package {
+    test_caps: []
+ name: "acp", caps: [], deps: [Dep { name: "identity", caps: [] }] }

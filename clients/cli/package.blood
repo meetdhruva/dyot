@@ -1,4 +1,6 @@
 Package {
+    test_caps: []
+
     name: "cli"
     caps: []
     deps: [

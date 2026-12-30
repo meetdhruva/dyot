@@ -1,1 +1,3 @@
-Package { name: "domain", caps: [] }
+Package {
+    test_caps: []
+ name: "domain", caps: [] }

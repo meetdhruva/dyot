@@ -1,1 +1,3 @@
-Package { name: "identity", caps: [] }
+Package {
+    test_caps: []
+ name: "identity", caps: [] }

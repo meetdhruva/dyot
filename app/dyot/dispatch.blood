@@ -1,0 +1,22 @@
+namespace dyot
+
+priv const CLIENT_OUTPUT: i32 = 1
+
+priv fn output_connected(fd: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd, std.os.POLLOUT)
+    let count = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0) catch { std.os.Errno { .. } => return false }
+    if count == 0 || batch.items[0].revents == std.os.POLLOUT { return true }
+    if (batch.items[0].revents & (std.os.POLLHUP | std.os.POLLERR)) != 0 { return false }
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) catch { std.os.Errno { .. } => return false }
+    (flags & (std.os.O_WRONLY | std.os.O_RDWR)) != 0
+}
+
+layer ClientControl: sessionstore.DispatchControl needs { std.os.Libc } {
+    fn cancelled() -> bool { std.tasks.scope_cancelled() || !output_connected(CLIENT_OUTPUT) }
+}
+
+priv fn confirm_dispatch(store: sessionstore.Store, intent: runtime.SessionState)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    provide { ClientControl } { sessionstore.require_dispatch(store, intent)? }
+}

@@ -35,9 +35,7 @@ priv fn connect(path: str, writable: bool) -> bsqlite.Database
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { runtime.Rejected }
 {
     let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => fail runtime.Rejected { message: "session randomness unavailable" } }
-    let db = try {
-        if writable { bsqlite.Database.open_rw_with_key(path, key)? } else { open_read_with_deadline(path, key)? }
-    } catch { cause => fail failure(cause) }
+    let db = open_with_deadline(path, key, writable) catch { cause => fail failure(cause) }
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
     db.set_busy_timeout(std.time.millis(SESSION_BUSY_TIMEOUT_MS))
     move db
@@ -172,13 +170,16 @@ pub fn open(directory: str) -> Store
     Store { directory: directory.clone(), database: move database, scope: move scope }
 }
 
-priv fn open_read_with_deadline(path: str, key: std.crypto.SipKey) -> bsqlite.Database
+priv fn open_with_deadline(path: str, key: std.crypto.SipKey, writable: bool) -> bsqlite.Database
     needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
 {
     let start = std.sys.Clock.now()
     let max_attempts = (SESSION_BUSY_TIMEOUT_MS / SESSION_BUSY_RETRY_MS).to_u64()
     for attempt in 0u64..(max_attempts + 1) {
-        let opened = try bsqlite.Database.open_with_key(path, key)
+        let opened = try {
+            if writable { bsqlite.Database.open_rw_with_key(path, key)? }
+            else { bsqlite.Database.open_with_key(path, key)? }
+        }
         match move opened {
             .Ok(db) => return move db,
             .Err(.Busy) => {

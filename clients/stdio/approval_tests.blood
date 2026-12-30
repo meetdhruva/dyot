@@ -215,6 +215,30 @@ test "agent investigation does not select a file even with editor read capabilit
     }
 }
 
+layer StoppedInvestigation: Prompt {
+    fn select(blocks: Vec<acp.Block>) -> SelectedFile {
+        assert false
+        SelectedFile { path: "", saved: "" }
+    }
+    fn run(blocks: Vec<acp.Block>, expected: Option<str>, choice: Option<acp.ModelChoice>) -> Answer {
+        Answer { text: "Investigation stopped.", cancelled: true }
+    }
+}
+
+test "a stopped investigation cancels the prompt before any permission request" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, std.tasks.PoolTasks, BufferedInput, StoppedInvestigation, NeverApply, DirectDelivery } {
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":true}}}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp/project","mcpServers":[]}}"#)
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(prompt_record())
+        provide { PassthroughConfirmation } { serve_project_agent("/tmp/project", .None)? }
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("Investigation stopped.") && output.contains("cancelled")
+        assert !output.contains("end_turn") && !output.contains("session/request_permission")
+    }
+}
+
 test "empty investigation outcomes are errors" {
     provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, NeverApply, DirectDelivery } {
         let adapter = review_adapter()

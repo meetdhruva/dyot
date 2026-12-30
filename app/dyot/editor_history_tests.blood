@@ -136,6 +136,56 @@ test "an editor loses a reply without releasing its token hold or repeating the 
 }
 
 
+layer StopWithLostReply(store: sessionstore.Store): SessionInference
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
+{
+    fn validate(instruction: str) {}
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
+        let current = sessionstore.sessions(store, 0)?
+        assert current.len() == 1 && current[0].pending == "model"
+        let _ = sessionstore.record(store, current[0], .Stop)?
+        fail runtime.Rejected { message: "reply lost after stop" }
+    }
+}
+
+test "an external stop cancels the admitted editor prompt and preserves an issued hold" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, NoEditorAttachments } {
+        for early in [true, false] {
+            let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-work")?
+            defer std.os.remove_all(root)?
+            let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-history")?
+            defer std.os.remove_all(records)?
+            let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "editor-scratch")?
+            defer std.os.remove_all(scratch)?
+            fixture_project(root)?
+            let paths = fixture_editor_paths(root, scratch)?
+            let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
+            provide { StopWithLostReply(store), OfflineEditorRoute, StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths) } {
+                let empty = acpstdio.History.create(root)?
+                let blocks: Vec<acp.Block> = [.Text("Explain the boundary")]
+                let context = acpstdio.History.admit(empty, blocks, .None)?
+                if early {
+                    let start = sessionstore.show(store, context.objective_id)?
+                    let _ = sessionstore.record(store, start, .Stop)?
+                }
+                let answer = acpstdio.HistoryPrompt.run(context, blocks, .None, .None)?
+                let state = sessionstore.show(store, context.objective_id)?
+                assert answer.cancelled && answer.review.is_none() && answer.text.contains("Investigation stopped.")
+                assert state.stopped && state.observed_usage.is_none()
+                if early {
+                    assert state.model_calls == 0 && state.held_tokens == 0 && state.pending.is_empty()
+                } else {
+                    assert state.model_calls == 1 && state.held_tokens > 0 && state.pending == "model"
+                    assert answer.text.contains(describe_pending_model(state)) && !state.usage_complete
+                }
+                let repeated = acpstdio.HistoryPrompt.run(context, blocks, .None, .None)?
+                assert repeated.cancelled && repeated.text == answer.text
+                assert std.json.encode(sessionstore.show(store, context.objective_id)?) == std.json.encode(state)
+            }
+        }
+    }
+}
+
 layer FixedEditorAttachments(selection: Option<acp.AttachmentSelection>): acpstdio.Attachments {
     fn current() -> Option<acp.AttachmentSelection> { selection.clone() }
 }

@@ -31,6 +31,7 @@ layer RecordedActivity(attempt: RecordedAttempt): runtime.AgentEvents
         if action != "model" {
             let state = sessionstore.record(attempt.store, attempt.state, .Activity(action.clone()))?
             SessionProgress.update(state)?
+            confirm_dispatch(attempt.store, state)?
         }
     }
 }
@@ -94,7 +95,7 @@ layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.M
         let reserved = bytes.checked_add(max_output_tokens) catch {
             std.Overflow { .. } => fail runtime.Rejected { message: "token reservation exceeds supported limits" }
         }
-        let hold = sessionstore.record(attempt.store, attempt.state, .Reserve(reserved))?
+        let hold = provide { ClientControl } { sessionstore.reserve_for_dispatch(attempt.store, attempt.state, reserved)? }
         let result = SessionInference.exchange(request)?
         let settled = sessionstore.record(attempt.store, hold, .Settle(result.usage))?
         if settled.stopped { fail runtime.Rejected { message: "received the outstanding response after stop" } }
