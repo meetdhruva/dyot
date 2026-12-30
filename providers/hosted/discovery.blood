@@ -3,7 +3,7 @@ namespace hosted
 pub struct LiveQuery {
     priv provider: Provider
     priv model: str
-    priv thinking: Thinking
+    priv thinking: Option<Thinking>
     priv max_output_tokens: u64
 }
 
@@ -36,14 +36,15 @@ pub fn prepare(preferences: Preferences, live: bool) -> Plan fails { InvalidSele
     if !live { return .Ready(resolve(preferences)?) }
     let provider = provider_for(preferences.provider)?
     let id = preferences.model
-    let prefix = match provider.route {
-        .OpenCodeGo => GO_MODEL_PREFIX
-        .Anthropic => ANTHROPIC_MODEL_PREFIX
-    }
-    if !valid_model_id(id) || !id.starts_with(prefix) || id.len() == prefix.len() {
+    let deepseek = provider.route == .OpenCodeGo && id.starts_with(GO_MODEL_PREFIX) && id.len() > GO_MODEL_PREFIX.len()
+    let claude = id.starts_with(ANTHROPIC_MODEL_PREFIX) && id.len() > ANTHROPIC_MODEL_PREFIX.len()
+    if !valid_model_id(id) || (!deepseek && !claude) {
         fail InvalidSelection { message: "A live lookup requires a compatible --model ID for this provider." }
     }
-    let thinking = if preferences.thinking.is_empty() && provider.route == .OpenCodeGo { Thinking.Off } else { select_thinking(provider, preferences.thinking)? }
+    let thinking: Option<Thinking> = if preferences.thinking.is_empty() { .None } else { .Some(select_thinking(provider, preferences.thinking)?) }
+    if deepseek && thinking is .Some(mode) && mode != .Off && !available_efforts(.OpenCodeGo).contains(mode) {
+        fail InvalidSelection { message: "This thinking mode is unsupported by the selected model adapter." }
+    }
     let limit = select_output_limit(preferences.max_output_tokens)?
     .Discover(LiveQuery { provider: move provider, model: id.clone(), thinking, max_output_tokens: limit })
 }
@@ -58,12 +59,13 @@ pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { Invali
     let route = query.provider.route
     for model in read_catalog(route, body)? {
         if model.id != query.model { continue }
-        check_model(model, query.thinking, query.max_output_tokens)?
+        let thinking = query.thinking.unwrap_or(model.default_thinking)
+        check_model(model, thinking, query.max_output_tokens)?
         return Selection {
             route
             protocol: model.protocol
             model: model.id.clone()
-            thinking: query.thinking
+            thinking
             max_output_tokens: query.max_output_tokens
         }
     }
@@ -73,8 +75,8 @@ pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { Invali
 pub fn describe_live(route: Route, body: str) -> str fails { CatalogError } {
     let text = "Compatible models from this lookup. Select an exact ID with --model.\n"
     for model in read_catalog(route, body)? {
-        let required = if route == .OpenCodeGo && !model.modes.contains(Thinking.Off) { " (required)" } else { "" }
-        text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens 1..${model.max_output_tokens}\n")
+        let required = if model.protocol == .ChatCompletions && !model.modes.contains(Thinking.Off) { " (required)" } else { "" }
+        text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens 1..${model.max_output_tokens}   (${model.protocol.id()}, ${default_thinking_label(model)})\n")
     }
     text.push("The default output limit is $DEFAULT_OUTPUT_TOKENS, including thinking. Account access may vary.\n")
     text

@@ -75,7 +75,7 @@ priv fn compiled_off(route: Route, model_id: str) -> bool {
     false
 }
 
-priv fn go_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
+priv fn go_deepseek_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
     if !id.starts_with(GO_MODEL_PREFIX) { return .None }
     let .Some(family) = catalog_string(item, "family")? else { return .None }
     if !family.starts_with(GO_MODEL_PREFIX) { return .None }
@@ -85,7 +85,8 @@ priv fn go_model(item: std.json.Cursor, id: str) -> Option<Model> fails { Invali
     if !canonical[GO_VENDOR.len()..canonical.len()].starts_with(GO_MODEL_PREFIX) { return .None }
     if catalog_string(item, "object")? != .Some("model") || catalog_string(item, "type")? != .Some("chat") { return .None }
     let .Some(api) = catalog_object(item, "api")? else { return .None }
-    if catalog_object(api, "chat-completions")?.is_none() { return .None }
+    let .Some(adapter) = catalog_object(api, "chat-completions")? else { return .None }
+    if !compatible_adapter(adapter)? { return .None }
     let .Some(modalities) = catalog_object(item, "modalities")? else { return .None }
     let input = catalog_strings(modalities, "input")?
     let output = catalog_strings(modalities, "output")?
@@ -106,7 +107,79 @@ priv fn go_model(item: std.json.Cursor, id: str) -> Option<Model> fails { Invali
     let toggle = catalog_flag(reasoning, "toggle")?
     if toggle == .Some(true) || (toggle.is_none() && compiled_off(.OpenCodeGo, id)) { modes.push(.Off) }
     for mode in positive { modes.push(mode) }
+    let modes = adapter_modes(adapter, modes)?
+    if modes.is_empty() { return .None }
     .Some(Model { id: id.clone(), modes, max_output_tokens })
+}
+
+priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
+    if !id.starts_with("claude-haiku-") { return .None }
+    let .Some(family) = catalog_string(item, "family")? else { return .None }
+    if family != "claude-haiku" { return .None }
+    if catalog_string(item, "canonical_id")? != .Some("anthropic/$id") { return .None }
+    if !valid_model_id(id) { fail invalid_catalog() }
+    if catalog_string(item, "object")? != .Some("model") || catalog_string(item, "type")? != .Some("chat") { return .None }
+    let .Some(api) = catalog_object(item, "api")? else { return .None }
+    let .Some(adapter) = catalog_object(api, "messages")? else { return .None }
+    if !compatible_adapter(adapter)? { return .None }
+    let .Some(modalities) = catalog_object(item, "modalities")? else { return .None }
+    if !catalog_strings(modalities, "input")?.contains("text") || !catalog_strings(modalities, "output")?.contains("text") { return .None }
+    let .Some(capabilities) = catalog_object(item, "capabilities")? else { return .None }
+    if catalog_flag(capabilities, "structured_output")? != .Some(true) { return .None }
+    let .Some(reasoning) = catalog_object(capabilities, "reasoning")? else { return .None }
+    if catalog_flag(reasoning, "supported")? != .Some(true) { return .None }
+    let efforts = catalog_strings(reasoning, "effort")?
+    let modes: Vec<Thinking> = []
+    if catalog_flag(reasoning, "toggle")? == .Some(true) { modes.push(.Off) }
+    for mode in available_efforts(.Anthropic) {
+        if efforts.contains(effort_name(mode)) { modes.push(mode) }
+    }
+    if modes.is_empty() { return .None }
+    let .Some(limit) = catalog_object(item, "limit")? else { return .None }
+    let .Some(max_output_tokens) = catalog_limit(limit, "output")? else { return .None }
+    let modes = adapter_modes(adapter, modes)?
+    let default_thinking = catalog_default(reasoning, .Medium)?
+    if !modes.contains(default_thinking) { return .None }
+    .Some(Model { id: id.clone(), protocol: .Messages, default_thinking, modes, max_output_tokens })
+}
+
+priv fn catalog_default(reasoning: std.json.Cursor, fallback: Thinking) -> Thinking fails { InvalidSelection, std.json.Bad } {
+    let .Some(value) = catalog_object(reasoning, "default")? else { return fallback }
+    if catalog_string(value, "type")? != .Some("effort") { fail invalid_catalog() }
+    let .Some(name) = catalog_string(value, "value")? else { fail invalid_catalog() }
+    for mode in available_efforts(.Anthropic) {
+        if effort_name(mode) == name { return mode }
+    }
+    fail invalid_catalog()
+}
+
+priv fn adapter_modes(adapter: std.json.Cursor, modes: Vec<Thinking>) -> Vec<Thinking> fails { InvalidSelection, std.json.Bad } {
+    let .Some(capabilities) = catalog_object(adapter, "capabilities")? else { return modes.clone() }
+    let .Some(reasoning) = catalog_object(capabilities, "reasoning")? else { return modes.clone() }
+    let efforts = catalog_strings(reasoning, "effort")?
+    let has_efforts = reasoning.get_field("effort")?.is_some()
+    let toggle = catalog_flag(reasoning, "toggle")?
+    let narrowed: Vec<Thinking> = []
+    for mode in modes {
+        if mode == .Off {
+            if toggle != .Some(false) { narrowed.push(mode) }
+        } else if !has_efforts || efforts.contains(effort_name(mode)) { narrowed.push(mode) }
+    }
+    narrowed
+}
+
+priv fn compatible_adapter(adapter: std.json.Cursor) -> bool fails { InvalidSelection, std.json.Bad } {
+    if catalog_object(adapter, "capabilities")? is .Some(capabilities) {
+        if catalog_flag(capabilities, "structured_output")? == .Some(false) { return false }
+        if catalog_object(capabilities, "reasoning")? is .Some(reasoning) {
+            if catalog_flag(reasoning, "supported")? == .Some(false) { return false }
+        }
+    }
+    true
+}
+
+priv fn go_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
+    if id.starts_with(GO_MODEL_PREFIX) { go_deepseek_model(item, id)? } else { go_claude_model(item, id)? }
 }
 
 priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {

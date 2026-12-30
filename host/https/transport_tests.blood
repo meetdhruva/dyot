@@ -121,3 +121,15 @@ test "cancellation promptly stops and reaps an unresponsive fake child" {
         assert std.sys.Clock.now() - started_ns < 1000000000
     }
 }
+
+test "Go Messages pins its own endpoint and preserves Go authorization policy" {
+    let selection = hosted.resolve(hosted.Preferences { provider: "opencode-go", model: "claude-haiku-5-5" })?
+    let command = request_command(.Completion(selection.completion_path()?))
+    assert command.args.contains("https://opencode.ai/inference/go/anthropic/v1/messages")
+    assert !command.args.contains("https://api.anthropic.com/v1/messages")
+    let body = hosted.encode_request(selection, "policy", "task", "{}")?
+    let config = encode_config(selection.route(), FAKE_KEY, FAKE_SESSION, body)?
+    assert config.contains("Authorization: Bearer $FAKE_KEY") && config.contains("x-opencode-session: $FAKE_SESSION")
+    assert !config.contains("x-api-key:") && !config.contains("anthropic-version:")
+    assert config.contains("output_config") && !config.contains("response_format")
+}

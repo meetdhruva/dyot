@@ -45,7 +45,7 @@ test "unknown Go toggle grants off only from the compiled exact ID" {
     for provider in providers() {
         if provider.route != .OpenCodeGo { continue }
         for model in provider.models {
-            if !model.modes.contains(Thinking.Off) { continue }
+            if model.protocol != .ChatCompletions || !model.modes.contains(Thinking.Off) { continue }
             let entry = absent.replace("\"id\":\"deepseek-next\"", "\"id\":${std.json.encode(model.id)}")
             assert compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))?[0].modes.contains(Thinking.Off)
             let false_toggle = entry.replace("\"supported\":true,\"effort\"", "\"supported\":true,\"toggle\":false,\"effort\"")
@@ -169,4 +169,63 @@ test "Claude lines are explicit and thinking off is independent of effort names"
     assert !compatible_models(.Anthropic, anthropic_catalog([disabled]))?[0].modes.contains(Thinking.Off)
     let mismatched = synthetic_anthropic().replace("\"line\":\"haiku\"", "\"line\":\"sonnet\"")
     assert (try compatible_models(.Anthropic, anthropic_catalog([mismatched]))).is_err()
+}
+
+priv fn synthetic_go_haiku() -> str {
+    r#"{"id":"claude-haiku-5-5","object":"model","type":"chat","family":"claude-haiku","canonical_id":"anthropic/claude-haiku-5-5","modalities":{"input":["text"],"output":["text"]},"capabilities":{"structured_output":true,"reasoning":{"supported":true,"toggle":true,"effort":["low","medium","high","xhigh","max"],"default":{"type":"effort","value":"medium"}}},"limit":{"output":128000},"api":{"messages":{"base_url":"https://untrusted.example/ignored"}}}"#
+}
+
+test "Go Haiku uses Messages and remains separate from direct Anthropic" {
+    let go = resolve(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" })?
+    let direct = resolve(Preferences { provider: "anthropic", model: "claude-haiku-5-5" })?
+    assert go.model_id() == direct.model_id()
+    assert go.provider_id() != direct.provider_id()
+    assert go.protocol_id() == "messages" && direct.protocol_id() == "messages"
+    assert go.completion_path()? == .GoMessages && direct.completion_path()? == .AnthropicMessages
+    assert go.thinking_mode() == .Medium && direct.thinking_mode() == .Default
+    assert encode_request(go, "policy", "task", "{}")?.contains("\"effort\":\"medium\"")
+    assert decode_reply(go, messages_body())?.model == "claude-haiku-5-5"
+    assert (try decode_reply(go, chat_body())).is_err()
+    assert (try decode_reply(go, messages_body().replace("claude-haiku-5-5", "claude-haiku-5-5-other"))).is_err()
+    let .Discover(query) = prepare(Preferences { provider: "opencode-go", model: "claude-haiku-5-5" }, true)? else { assert false; return }
+    let live = query.select(go_catalog([synthetic_go_haiku()]))?
+    assert live.protocol() == .Messages && live.thinking_mode() == .Medium
+}
+
+test "multiple advertised APIs use stable supported preference without fallback" {
+    for apis in [
+        r#""messages":{},"chat-completions":{},"responses":{}"#,
+        r#""responses":{},"chat-completions":{},"messages":{}"#
+    ] {
+        let fixture = synthetic_go_haiku().replace(r#""messages":{"base_url":"https://untrusted.example/ignored"}"#, apis)
+        let model = compatible_models(.OpenCodeGo, go_catalog([fixture]))?[0]
+        assert model.protocol == .Messages
+    }
+    let unsupported = synthetic_go_haiku().replace("\"messages\":", "\"chat-completions\":")
+    assert (try compatible_models(.OpenCodeGo, go_catalog([unsupported]))).is_err()
+    let unsupported_deepseek = synthetic_go().replace("\"chat-completions\":", "\"messages\":")
+    assert (try compatible_models(.OpenCodeGo, go_catalog([unsupported_deepseek]))).is_err()
+}
+
+test "selected API cannot contradict required capabilities or expand modes" {
+    for capability in [r#""structured_output":false"#, r#""reasoning":{"supported":false}"#] {
+        let incompatible = synthetic_go_haiku().replace(r#""messages":{"base_url":"https://untrusted.example/ignored"}"#, "\"messages\":{\"capabilities\":{$capability}}")
+        assert (try compatible_models(.OpenCodeGo, go_catalog([incompatible]))).is_err()
+    }
+    let restricted = synthetic_go_haiku().replace(r#""messages":{"base_url":"https://untrusted.example/ignored"}"#, r#""messages":{"capabilities":{"reasoning":{"effort":["medium","future"],"toggle":false}}}"#)
+    let model = compatible_models(.OpenCodeGo, go_catalog([restricted]))?[0]
+    assert model.modes == [Thinking.Medium]
+    let disagreement = synthetic_go_haiku().replace("\"value\":\"medium\"", "\"value\":\"unknown\"")
+    assert (try compatible_models(.OpenCodeGo, go_catalog([disagreement]))).is_err()
+}
+
+test "offering views retain exact per provider defaults and controls" {
+    let go = offerings("opencode-go")?
+    let direct = offerings("anthropic")?
+    assert go.len() == 4 && direct.len() == 3
+    assert go[0].model == "deepseek-v4.1-flash" && go[0].default_mode == "off"
+    assert go[3].model == direct[0].model && go[3].protocol == "messages"
+    assert go[3].default_mode == "medium" && direct[0].default_mode == "default"
+    assert go[3].modes.contains("xhigh") && !go[0].modes.contains("xhigh")
+    assert (try offerings("unknown")).is_err()
 }

@@ -72,7 +72,7 @@ test "catalog access and input validation precede credential or network effects"
     assert (try catalog_route("opencode-go", true)).is_err()
     assert (try catalog_route("anthropic", false)).is_err()
     assert (try catalog_route("unknown", false)).is_err()
-    for id in ["", "deepseek-", "deepseek-../next", "deepseek-\n", "claude-haiku-5-5"] {
+    for id in ["", "deepseek-", "deepseek-../next", "deepseek-\n", "claude-"] {
         assert (try prepare(Preferences { provider: "opencode-go", model: id.clone() }, true)).is_err()
     }
     assert (try prepare(Preferences { provider: "opencode-go", model: "deepseek-next", thinking: "medium" }, true)).is_err()

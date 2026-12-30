@@ -102,7 +102,8 @@ priv fn providers() -> Vec<Provider> {
             models: [
                 Model { id: "deepseek-v4.1-flash", preferred: true, modes: flash.clone() },
                 Model { id: "deepseek-v4-pro", modes: [.Off, .High, .Max] },
-                Model { id: "deepseek-v4.1-flash-fast", modes: move flash }
+                Model { id: "deepseek-v4.1-flash-fast", modes: move flash },
+                Model { id: "claude-haiku-5-5", protocol: .Messages, default_thinking: .Medium, modes: with_off(adaptive) }
             ]
         },
         Provider {
@@ -163,7 +164,7 @@ priv fn select_output_limit(value: str) -> u64 fails { InvalidSelection } {
 priv fn select_thinking(provider: Provider, value: str) -> Thinking fails { InvalidSelection } {
     if value.is_empty() { return .Default }
     if value == effort_name(.Off) { return .Off }
-    for mode in available_efforts(provider.route) {
+    for mode in available_efforts(.Anthropic) {
         if effort_name(mode) == value { return mode }
     }
     fail InvalidSelection { message: "Unsupported --thinking. Use dyot models --provider ${provider.id} for supported modes." }
@@ -201,15 +202,45 @@ pub fn describe(provider: str) -> str fails { InvalidSelection } {
     for entry in providers() {
         if !provider.is_empty() && entry.id != provider { continue }
         if !text.is_empty() { text.push("\n") }
-        let default_mode = if entry.route.default_protocol() == .Messages { "provider default" } else { effort_name(.Off) }
         let access = if entry.route.catalog_requires_key() { "needs --key-fd" } else { "anonymous" }
-        text.push("${entry.id}   (default thinking: $default_mode, live listing: $access)\n")
+        text.push("${entry.id}   (live listing: $access)\n")
         for model in entry.models {
             let preferred = if model.preferred { " (default)" } else { "" }
-            text.push("  ${model.id}$preferred   --thinking ${choices(model)}\n")
+            text.push("  ${model.id}$preferred   --thinking ${choices(model)}   (${model.protocol.id()}, ${default_thinking_label(model)})\n")
         }
     }
     if text.is_empty() { fail unknown_provider() }
     text.push("\n--max-output-tokens 1..$MAX_OUTPUT_TOKENS (default $DEFAULT_OUTPUT_TOKENS, includes thinking)\n")
     text
+}
+
+priv fn default_thinking_label(model: Model) -> str {
+    if model.default_thinking == .Default { return "provider default" }
+    if !model.modes.contains(model.default_thinking) { return "choose a mode" }
+    "default ${effort_name(model.default_thinking)}"
+}
+
+pub struct Offering {
+    model: str
+    protocol: str
+    modes: Vec<str>
+    default_mode: str
+    max_output_tokens: u64
+}
+
+pub fn offerings(provider_id: str) -> Vec<Offering> fails { InvalidSelection } {
+    let provider = provider_for(provider_id)?
+    let result: Vec<Offering> = []
+    for model in provider.models {
+        let modes: Vec<str> = []
+        for mode in model.modes { modes.push(effort_name(mode)) }
+        result.push(Offering {
+            model: model.id.clone()
+            protocol: model.protocol.id()
+            modes
+            default_mode: effort_name(model.default_thinking)
+            max_output_tokens: model.max_output_tokens
+        })
+    }
+    result
 }
