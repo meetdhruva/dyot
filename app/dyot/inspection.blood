@@ -1,0 +1,25 @@
+namespace dyot
+
+layer FrozenSources(project: localfiles.ProjectFiles): runtime.Source {
+    fn read(file: str) -> str fails { runtime.Rejected } {
+        let .Some(contents) = project.source(file) else {
+            fail runtime.Rejected { message: "file is outside the inspected project" }
+        }
+        move contents
+    }
+}
+
+priv fn inspect_project(root: str, queries: runtime.Queries) -> str needs { std.os.Libc } fails { runtime.Rejected } {
+    try {
+        let project = localfiles.capture_declared(root)?
+        let reply = provide { FrozenSources(project) } {
+            runtime.inspect(queries, project.manifest())?
+        }
+        project.confirm_current(root)?
+        move reply
+    } catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "cannot inspect the selected project" },
+        _ => ?
+    }
+}

@@ -1,0 +1,261 @@
+namespace runtime
+
+layer InspectionSource(project: identity.ProjectInputs, sources: Vec<str>): Source {
+    fn read(file: str) -> str fails { Rejected } {
+        for index in 0..project.files.len() {
+            if project.files[index].path == file { return sources[index].clone() }
+        }
+        fail Rejected { message: "unexpected source read" }
+    }
+}
+
+layer InspectionNeverRead: Source {
+    fn read(file: str) -> str {
+        assert false
+        ""
+    }
+}
+
+priv fn inspection_fixture(paths: Vec<str>, sources: Vec<str>) -> identity.ProjectInputs {
+    let files: Vec<identity.FileDigest> = []
+    for index in 0..paths.len() {
+        files.push(identity.FileDigest { path: paths[index].clone(), sha256: identity.sha256(sources[index]) })
+    }
+    identity.ProjectInputs { layout: "package", files: move files }
+}
+
+priv fn inspect_fixture(text: str, paths: Vec<str>, sources: Vec<str>) -> str fails { Rejected } {
+    let project = inspection_fixture(paths, sources)
+    provide { InspectionSource(project, sources) } {
+        inspect(read_queries(text)?, project)?
+    }
+}
+
+test "inspection parses exact typed shapes and coalesces identical ids" {
+    let queries = read_queries(r#"{"queries":[{"id":"l","op":"list","path":"."},{"path":".","op":"list","id":"l"},{"id":"s","op":"search","text":"λ"},{"id":"r","op":"read","path":"lib/a.blood","start_line":1,"line_count":100}]}"#)?
+    let control = read_queries(r#"{"queries":[{"id":"s","op":"search","text":"\u0000"}]}"#)?
+    assert control.operations[0].operation == .Search { text: "\u{0000}" }
+    assert queries.operations.len() == 3
+    assert queries.operations[0].operation == .List { path: "." }
+    assert queries.operations[1].operation == .Search { text: "λ" }
+    assert queries.operations[2].operation == .Read { path: "lib/a.blood", start_line: 1, line_count: 100 }
+}
+
+test "typed queries use the same validation and exact case as the JSON adapter" {
+    let valid = ReadQuery { id: "a", operation: .Read { path: "a.Blood", start_line: 1, line_count: 1 } }
+    let conflict = ReadQuery { id: "a", operation: .List { path: "." } }
+    assert (try prepare_queries([valid.clone(), conflict], .None)).is_err()
+    assert (try prepare_queries([valid.clone()], .Some("malformed"))).is_err()
+    let batch = prepare_queries([valid.clone(), valid.clone()], .None)?
+    assert batch.operations.len() == 1
+    let sources: Vec<str> = ["value\n", "manifest"]
+    let project = inspection_fixture(["a.Blood", "package.blood"], sources)
+    provide { InspectionSource(project, sources) } {
+        assert inspect(batch, project)?.contains("\"text\":\"value\"")
+    }
+}
+
+test "inspection refuses malformed unknown conflicting and repeated JSON fields" {
+    for text in [
+        "null", "[]", "{}", "{\"queries\":[]}", "{\"queries\":{}}", "{\"queries\":[null]}",
+        r#"{"queries":[{"id":"l","op":"list","path":"."}],"extra":0}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":".","extra":0}]}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":".","path":"."}]}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":".","pa\u0074h":"."}]}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":"."}],"queries":[{"id":"l","op":"list","path":"."}]}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":"."},{"id":"l","op":"list","path":"lib"}]}"#,
+        r#"{"queries":[{"id":"l","op":"write","path":"."}]}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":"\uD800"}]}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":"."}],"snapshot":null}"#,
+        r#"{"queries":[{"id":"l","op":"list","path":"."}],"snapshot":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#
+    ] { assert (try read_queries(text)).is_err() }
+}
+
+test "inspection refuses ambiguous numbers unsafe paths ids and literals" {
+    let valid = r#"{"queries":[{"id":"r","op":"read","path":"a.blood","start_line":1,"line_count":1}]}"#
+    for number in ["0", "-0", "-1", "1.0", "1e0", "1E0", "01", "true", "null", "\"1\"", "18446744073709551616"] {
+        assert (try read_queries(valid.replace("\"start_line\":1", "\"start_line\":$number"))).is_err()
+    }
+    assert (try read_queries(valid.replace("\"line_count\":1", "\"line_count\":101"))).is_err()
+    for path in [".", "..", "../a.blood", "/a.blood", "lib//a.blood", "lib/../a.blood", "a\\b", "CON", "a.", "a:b"] {
+        assert (try read_queries(valid.replace("a.blood", path))).is_err()
+    }
+    for id in ["", "../a", "a/b", "CON", "λ", "a."] {
+        assert (try read_queries(valid.replace("\"r\"", std.json.encode(id)))).is_err()
+    }
+    let long = ""
+    for _ in 0..65 { long.push("x") }
+    assert (try read_queries(valid.replace("\"r\"", std.json.encode(long)))).is_err()
+    for text in ["", "a\nb", "a\rb"] {
+        assert (try read_queries("{\"queries\":[{\"id\":\"s\",\"op\":\"search\",\"text\":${std.json.encode(text)}}]}")).is_err()
+    }
+    for _ in 0..257 { long.push("x") }
+    assert (try read_queries("{\"queries\":[{\"id\":\"s\",\"op\":\"search\",\"text\":${std.json.encode(long)}}]}")).is_err()
+    while long.len() <= MAX_QUERY_BYTES { long.push(" ") }
+    assert (try read_queries(long)).is_err()
+}
+
+test "inspection lists immediate children in path order and reads Unicode CRLF lines" {
+    let paths: Vec<str> = ["a-b.blood", "a/a.blood", "a/z.blood", "package.blood"]
+    let sources: Vec<str> = ["first\n", "λ total\r\n第二\r\n", "total\n", "manifest"]
+    let text = r#"{"queries":[{"id":"l","op":"list","path":"."},{"id":"n","op":"list","path":"a"},{"id":"r","op":"read","path":"a/a.blood","start_line":1,"line_count":4},{"id":"s","op":"search","text":"total"}]}"#
+    let reply = inspect_fixture(text, paths, sources)?
+    let snapshot = inspection_fixture(paths, sources).digest()
+    assert reply == "{\"snapshot\":\"$snapshot\",\"results\":[{\"id\":\"l\",\"op\":\"list\",\"entries\":[{\"path\":\"a\",\"kind\":\"directory\"},{\"path\":\"a-b.blood\",\"kind\":\"file\"},{\"path\":\"package.blood\",\"kind\":\"file\"}],\"truncated\":false},{\"id\":\"n\",\"op\":\"list\",\"entries\":[{\"path\":\"a/a.blood\",\"kind\":\"file\"},{\"path\":\"a/z.blood\",\"kind\":\"file\"}],\"truncated\":false},{\"id\":\"r\",\"op\":\"read\",\"entries\":[{\"path\":\"a/a.blood\",\"line\":1,\"text\":\"λ total\"},{\"path\":\"a/a.blood\",\"line\":2,\"text\":\"第二\"}],\"truncated\":false},{\"id\":\"s\",\"op\":\"search\",\"entries\":[{\"path\":\"a/a.blood\",\"line\":1,\"text\":\"λ total\"},{\"path\":\"a/z.blood\",\"line\":1,\"text\":\"total\"}],\"truncated\":false}]}"
+}
+
+test "inspection distinguishes missing targets from empty results and avoids phantom lines" {
+    let paths: Vec<str> = ["empty.blood", "package.blood", "short.blood"]
+    let sources: Vec<str> = ["", "manifest", "first\n"]
+    for query in [
+        r#"{"id":"r","op":"read","path":"missing.blood","start_line":1,"line_count":1}"#,
+        r#"{"id":"r","op":"read","path":"short.blood","start_line":2,"line_count":1}"#,
+        r#"{"id":"r","op":"read","path":"empty.blood","start_line":2,"line_count":1}"#,
+        r#"{"id":"l","op":"list","path":"missing"}"#,
+        r#"{"id":"l","op":"list","path":"short.blood"}"#
+    ] { assert (try inspect_fixture("{\"queries\":[$query]}", paths, sources)).is_err() }
+    let empty = inspect_fixture(r#"{"queries":[{"id":"s","op":"search","text":"absent"},{"id":"r","op":"read","path":"empty.blood","start_line":1,"line_count":1}]}"#, paths, sources)?
+    assert empty.contains("\"id\":\"s\",\"op\":\"search\",\"entries\":[],\"truncated\":false")
+    assert empty.contains("\"id\":\"r\",\"op\":\"read\",\"entries\":[],\"truncated\":false")
+    let read = inspect_fixture(r#"{"queries":[{"id":"r","op":"read","path":"short.blood","start_line":1,"line_count":100}]}"#, paths, sources)?
+    assert read.contains("\"line\":1,\"text\":\"first\"")
+    assert !read.contains("\"line\":2")
+}
+
+test "inspection refuses stale snapshots and stale bytes including unselected inputs" {
+    let paths: Vec<str> = ["a.blood", "package.blood"]
+    let sources: Vec<str> = ["one", "manifest"]
+    let project = inspection_fixture(paths, sources)
+    let query = r#"{"queries":[{"id":"l","op":"list","path":"."}]}"#
+    let digest = project.digest()
+    let pinned = "{\"snapshot\":\"$digest\",\"queries\":[{\"id\":\"l\",\"op\":\"list\",\"path\":\".\"}]}"
+    provide { InspectionSource(project, sources) } { assert inspect(read_queries(pinned)?, project)?.contains(digest) }
+    provide { InspectionSource(project, ["one", "changed"]) } { assert (try inspect(read_queries(query)?, project)).is_err() }
+    provide { InspectionNeverRead } {
+        let stale = pinned.replace(digest, identity.sha256("stale"))
+        assert (try inspect(read_queries(stale)?, project)).is_err()
+        let invalid = project.clone()
+        invalid.layout = "pair"
+        assert (try inspect(read_queries(query)?, invalid)).is_err()
+        invalid = project.clone()
+        invalid.files[0].path = "../escape.blood"
+        assert (try inspect(read_queries(query)?, invalid)).is_err()
+        invalid = project.clone()
+        invalid.files[0].sha256 = digest.upper()
+        assert (try inspect(read_queries(query)?, invalid)).is_err()
+    }
+}
+
+test "inspection marks entry line and encoded output truncation without cutting Unicode" {
+    let many = ""
+    for _ in 0..100 { many.push("λ\n") }
+    let request = r#"{"queries":[{"id":"s","op":"search","text":"λ"}]}"#
+    let exact = inspect_fixture(request, ["a.blood", "package.blood"], [many.clone(), "manifest"])?
+    assert exact.contains("\"truncated\":false")
+    many.push("λ\n")
+    let reply = inspect_fixture(request, ["a.blood", "package.blood"], [many, "manifest"])?
+    assert reply.contains("\"line\":100,\"text\":\"λ\"")
+    assert !reply.contains("\"line\":101")
+    assert reply.contains("\"truncated\":true")
+    let long = ""
+    for _ in 0..2100 { long.push("λ") }
+    long.push("\nshort λ\n")
+    let omitted = inspect_fixture(r#"{"queries":[{"id":"r","op":"read","path":"a.blood","start_line":1,"line_count":2}]}"#, ["a.blood", "package.blood"], [long, "manifest"])?
+    assert !omitted.contains("\"line\":1")
+    assert omitted.contains("\"line\":2,\"text\":\"short λ\"")
+    assert omitted.contains("\"truncated\":true")
+    let entries = InspectionEntries { encoded: "", count: 0, truncated: false }
+    let encoded = std.json.encode(LineEntry { path: "a.blood", line: 1, text: "" })
+    let padded = ""
+    for _ in 0..3000 { padded.push("x") }
+    for _ in 0..10 { entries = append_inspection_entry(move entries, "$encoded$padded") }
+    assert entries.truncated
+    assert entries.encoded.len() <= MAX_RESULT_ENTRIES_BYTES
+    assert reply.len() <= MAX_INSPECTION_BYTES
+}
+
+test "inspection enforces batch and inventory bounds before source access" {
+    let item = r#"{"id":"l","op":"list","path":"."}"#
+    let batch = "{\"queries\":["
+    for index in 0..17 {
+        if index > 0 { batch.push(",") }
+        batch.push(item)
+    }
+    batch.push("]}")
+    assert (try read_queries(batch)).is_err()
+    let query = read_queries("{\"queries\":[$item]}")?
+    let project = inspection_fixture(["a.blood", "package.blood"], ["a", "manifest"])
+    provide { InspectionNeverRead } {
+        let invalid = project.clone()
+        invalid.files[0].path = "z.blood"
+        assert (try inspect(query, invalid)).is_err()
+        invalid = project.clone()
+        invalid.files[0].path = "PACKAGE.blood"
+        assert (try inspect(query, invalid)).is_err()
+        invalid = project.clone()
+        invalid.files[0].path = "input.json"
+        assert (try inspect(query, invalid)).is_err()
+        invalid = project.clone()
+        invalid.files[1].path = "other.blood"
+        assert (try inspect(query, invalid)).is_err()
+    }
+}
+
+test "inspection supports workspace manifests and escaped Unicode literals" {
+    let sources: Vec<str> = ["😀\n", "member", "lock", "workspace"]
+    let project = inspection_fixture(["pkg/a.blood", "pkg/package.blood", "package.lock", "workspace.blood"], sources)
+    project.layout = "workspace"
+    let first = project.files[0].clone()
+    let member = project.files[1].clone()
+    let lock = project.files[2].clone()
+    project.files = [lock, first, member, project.files[3].clone()]
+    let ordered: Vec<str> = ["lock", "😀\n", "member", "workspace"]
+    provide { InspectionSource(project, ordered) } {
+        let reply = inspect(read_queries(r#"{"queries":[{"id":"s","op":"search","text":"\uD83D\uDE00"}]}"#)?, project)?
+        assert reply.contains("\"path\":\"pkg/a.blood\",\"line\":1,\"text\":\"😀\"")
+    }
+}
+
+test "inspection bounds real encoded results and aggregate replies" {
+    let source = ""
+    let line = ""
+    for _ in 0..2000 { line.push("x") }
+    for _ in 0..100 { source.push("$line\n") }
+    let batch = "{\"queries\":["
+    for index in 0..16 {
+        if index > 0 { batch.push(",") }
+        batch.push("{\"id\":\"r$index\",\"op\":\"read\",\"path\":\"a.blood\",\"start_line\":1,\"line_count\":100}")
+    }
+    batch.push("]}")
+    let reply = inspect_fixture(batch, ["a.blood", "package.blood"], [source, "manifest"])?
+    assert reply.len() <= MAX_INSPECTION_BYTES
+    assert reply.contains("\"truncated\":true")
+    let parsed = std.json.Doc.parse(reply)?
+    let .Some(results) = parsed.root().get("results") else { assert false; return }
+    assert results.len() == 16
+    for index in 0..results.len() {
+        let .Some(result) = results.at(index) else { assert false; return }
+        let .Some(entries) = result.get("entries") else { assert false; return }
+        assert entries.len() < 100
+    }
+}
+
+test "inspection reads noninitial ranges and preserves clean absence beside oversized lines" {
+    let large = ""
+    for _ in 0..5000 { large.push("x") }
+    let reply = inspect_fixture(r#"{"queries":[{"id":"r","op":"read","path":"a.blood","start_line":2,"line_count":1},{"id":"s","op":"search","text":"absent"},{"id":"t","op":"search","text":"SECOND"}]}"#, ["a.blood", "package.blood"], ["$large\nsecond\nthird\n", "manifest"])?
+    assert reply.contains("\"id\":\"r\",\"op\":\"read\",\"entries\":[{\"path\":\"a.blood\",\"line\":2,\"text\":\"second\"}],\"truncated\":false")
+    assert reply.contains("\"id\":\"s\",\"op\":\"search\",\"entries\":[],\"truncated\":false")
+    assert reply.contains("\"id\":\"t\",\"op\":\"search\",\"entries\":[],\"truncated\":false")
+}
+
+test "inspection refuses individual and aggregate oversized admitted bytes" {
+    let source = ""
+    while source.len() < domain.MAX_PROJECT_INPUT_BYTES { source.push("x") }
+    let query = r#"{"queries":[{"id":"l","op":"list","path":"."}]}"#
+    assert (try inspect_fixture(query, ["a.blood", "package.blood"], ["${source}x", "manifest"])).is_err()
+    let paths: Vec<str> = ["a.blood", "b.blood", "c.blood", "d.blood", "e.blood", "f.blood", "g.blood", "h.blood", "i.blood", "j.blood", "k.blood", "l.blood", "m.blood", "n.blood", "o.blood", "p.blood", "package.blood"]
+    let sources: Vec<str> = []
+    for _ in paths { sources.push(source.clone()) }
+    assert (try inspect_fixture(query, paths, sources)).is_err()
+}

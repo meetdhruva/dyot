@@ -1,0 +1,48 @@
+namespace runtime
+
+layer AttemptOutput(mode: u64): Output {
+    fn create(file: str, source: str) -> str fails { Rejected } {
+        assert file == "fixed.blood"
+        assert source == "after"
+        if mode == 0 { return source.clone() }
+        if mode == 1 { return "unrelated" }
+        fail Rejected { message: "response lost after write" }
+    }
+}
+
+layer ForbiddenAttemptOutput: Output {
+    fn create(file: str, source: str) -> str { assert false; "" }
+}
+
+priv fn prepared_attempt() -> domain.Attempt fails { domain.Rejection } {
+    let attempt = domain.Attempt.new("fixed.blood", "before", "after")?
+    let revision = attempt.state().revision
+    let .Ok(_) = attempt.decide(revision, true) else { let _ = attempt.finish(); fail domain.Rejection.DecisionRequired }
+    move attempt
+}
+
+test "runtime readback and lost responses preserve the consumed owner's actual obligation" {
+    for mode in 0..3 {
+        let attempt = prepared_attempt()?
+        let revision = attempt.state().revision
+        provide { AttemptOutput(mode) } {
+            let state = create_verified(move attempt, "before")?
+            let expected: domain.Disposition = if mode == 0 { .Confirmed } else { .Unresolved }
+            assert state.disposition == .Some(expected)
+            assert state.effect_revision == .Some(revision)
+        }
+    }
+}
+
+test "runtime dispatch rejects stop correction and changed baseline before output" {
+    for control in 0..3 {
+        let attempt = prepared_attempt()?
+        let revision = attempt.state().revision
+        if control == 0 { attempt.stop() }
+        if control == 1 { assert attempt.correct(revision, "fixed.blood", "before", "corrected") == .Ok(()) }
+        let baseline = if control == 2 { "changed" } else { "before" }
+        provide { ForbiddenAttemptOutput } {
+            assert (try create_verified(move attempt, baseline)).is_err()
+        }
+    }
+}

@@ -1,0 +1,261 @@
+namespace runtime
+
+pub const MAX_QUERY_BYTES: u64 = 16384
+pub const MAX_QUERIES: u64 = 16
+pub const MAX_INSPECTION_BYTES: u64 = 270336
+priv const MAX_QUERY_ENTRIES: u64 = 100
+priv const MAX_LITERAL_BYTES: u64 = 256
+priv const MAX_QUERY_ID_BYTES: u64 = 64
+priv const MAX_ENTRY_BYTES: u64 = 4096
+priv const MAX_RESULT_ENTRIES_BYTES: u64 = 16384
+
+@derive(Eq)
+pub enum ReadOperation {
+    List { path: str }
+    Search { text: str }
+    Read { path: str, start_line: u64, line_count: u64 }
+}
+
+@derive(Eq)
+pub struct ReadQuery { id: str, operation: ReadOperation }
+
+pub struct Queries {
+    priv operations: Vec<ReadQuery>
+    priv snapshot: Option<str>
+}
+
+@derive(std.Json)
+priv struct DirectoryEntry { path: str, kind: str }
+
+@derive(std.Json)
+priv struct LineEntry { path: str, line: u64, text: str }
+
+priv struct InspectionEntries {
+    encoded: str
+    count: u64
+    truncated: bool
+}
+
+priv fn query_integer(node: std.json.DocNode, name: str) -> u64 fails { Rejected } {
+    let .Some(value) = node.get(name) else { fail Rejected { message: "missing $name" } }
+    let .Some(number) = value.as_u64() else { fail Rejected { message: "expected a positive integer in $name" } }
+    if number == 0 { reject("expected a positive integer in $name")? }
+    number
+}
+
+priv fn check_read_query(query: ReadQuery) fails { Rejected } {
+    if query.id.len() > MAX_QUERY_ID_BYTES || query.id.contains("/") || !domain.is_project_path(query.id) {
+        reject("query id must be one portable path component of 1 through $MAX_QUERY_ID_BYTES bytes")?
+    }
+    match query.operation {
+        .List { path } => if path != "." && !domain.is_project_path(path) { reject("invalid list path")? },
+        .Search { text } => {
+            if text.is_empty() || text.len() > MAX_LITERAL_BYTES || text.contains("\n") || text.contains("\r") {
+                reject("search requires a nonempty single-line literal of at most $MAX_LITERAL_BYTES bytes")?
+            }
+        },
+        .Read { path, start_line, line_count } => {
+            if !domain.is_project_path(path) { reject("invalid read path")? }
+            if start_line == 0 || start_line > domain.MAX_PROJECT_INPUT_BYTES || line_count == 0 || line_count > MAX_QUERY_ENTRIES {
+                reject("expected a one-based start line and 1 through $MAX_QUERY_ENTRIES lines")?
+            }
+        }
+    }
+}
+
+pub fn prepare_queries(operations: [ReadQuery], snapshot: Option<str>) -> Queries fails { Rejected } {
+    if snapshot is .Some(hash) && !identity.is_sha256(hash) { reject("snapshot must be a lowercase SHA-256")? }
+    if operations.is_empty() || operations.len() > MAX_QUERIES { reject("expected 1 through $MAX_QUERIES queries")? }
+    let unique: Vec<ReadQuery> = []
+    for query in operations {
+        check_read_query(query)?
+        if unique.find_index(|previous| previous.id == query.id) is .Some(index) {
+            if unique[index] != query { reject("query id has conflicting operations")? }
+        } else { unique.push(query.clone()) }
+    }
+    Queries { operations: move unique, snapshot: snapshot.clone() }
+}
+
+pub fn read_queries(text: str) -> Queries fails { Rejected } {
+    if text.len() > MAX_QUERY_BYTES { reject("query exceeds its byte limit")? }
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 4, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail Rejected { message: "expected one JSON query object" }
+    }
+    let root = doc.root()
+    if !root.is_object() { reject("expected one JSON query object")? }
+    let snapshot: Option<str> = .None
+    if root.get("snapshot") is .Some(_) {
+        snapshot = .Some(field(root, "snapshot")?)
+    }
+    if root.len() != if snapshot is .Some(_) { 2 } else { 1 } { reject("unexpected query fields")? }
+    let .Some(operations) = root.get("queries") else { fail Rejected { message: "missing queries" } }
+    if !operations.is_array() || operations.len() > MAX_QUERIES { reject("expected 1 through $MAX_QUERIES queries")? }
+    let queries: Vec<ReadQuery> = []
+    for index in 0..operations.len() {
+        let .Some(node) = operations.at(index) else { fail Rejected { message: "missing query" } }
+        if !node.is_object() { reject("expected a query object")? }
+        let id = field(node, "id")?
+        let op = field(node, "op")?
+        let operation = match op {
+            "list" => {
+                if node.len() != 3 { reject("unexpected list fields")? }
+                ReadOperation.List { path: field(node, "path")? }
+            },
+            "search" => {
+                if node.len() != 3 { reject("unexpected search fields")? }
+                ReadOperation.Search { text: field(node, "text")? }
+            },
+            "read" => {
+                if node.len() != 5 { reject("unexpected read fields")? }
+                ReadOperation.Read { path: field(node, "path")?, start_line: query_integer(node, "start_line")?, line_count: query_integer(node, "line_count")? }
+            },
+            _ => { fail Rejected { message: "unsupported inspection operation" } }
+        }
+        queries.push(ReadQuery { id: move id, operation: move operation })
+    }
+    prepare_queries(queries, snapshot)?
+}
+
+priv fn inspection_project(project: identity.ProjectInputs) fails { Rejected } {
+    if project.files.is_empty() || project.files.len() > domain.MAX_PROJECT_FILES { reject("invalid project inventory")? }
+    let previous = ""
+    let names = Set.new<str>()
+    let package = false
+    let workspace = false
+    let member = false
+    for file in project.files {
+        if !domain.is_project_path(file.path) || !identity.is_sha256(file.sha256) ||
+           !(std.text.cmp(previous, file.path) is .Less) || !names.insert(std.text.ascii_lower_str(file.path)) {
+            reject("expected a measured ascending project inventory")?
+        }
+        if file.path == "package.blood" { package = true }
+        if file.path == "workspace.blood" { workspace = true }
+        if file.path.ends_with("/package.blood") { member = true }
+        if !std.text.ascii_lower_str(file.path).ends_with(".blood") && file.path != "package.lock" { reject("unsupported project input")? }
+        previous = file.path.clone()
+    }
+    let consistent = match project.layout {
+        "package" => package && !workspace && !member,
+        "workspace" => workspace && member && !package,
+        _ => false
+    }
+    if !consistent { reject("unsupported project layout")? }
+}
+
+priv fn append_inspection_entry(move entries: InspectionEntries, encoded: str) -> InspectionEntries {
+    if encoded.len() > MAX_ENTRY_BYTES || entries.count >= MAX_QUERY_ENTRIES || entries.encoded.len() + encoded.len() + 1 > MAX_RESULT_ENTRIES_BYTES {
+        entries.truncated = true
+    } else {
+        if entries.count > 0 { entries.encoded.push(",") }
+        entries.encoded.push(encoded)
+        entries.count += 1
+    }
+    move entries
+}
+
+priv fn inspection_list(path: str, project: identity.ProjectInputs) -> InspectionEntries fails { Rejected } {
+    let prefix = if path == "." { "" } else { "$path/" }
+    let children: Vec<DirectoryEntry> = []
+    for file in project.files {
+        if !file.path.starts_with(prefix) { continue }
+        let suffix = file.path[prefix.len()..file.path.len()].clone()
+        let parts = suffix.split("/")
+        let child = "$prefix${parts[0]}"
+        let kind = if parts.len() == 1 { "file" } else { "directory" }
+        let repeated = false
+        for previous in children {
+            if previous.path == child {
+                if previous.kind != kind { reject("conflicting project paths")? }
+                repeated = true
+            }
+        }
+        if !repeated { children.push(DirectoryEntry { path: move child, kind: kind.clone() }) }
+    }
+    if children.is_empty() { reject("list directory is missing or outside the project")? }
+    let entries = InspectionEntries { encoded: "", count: 0, truncated: false }
+    children.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    for child in children { entries = append_inspection_entry(move entries, std.json.encode(child)) }
+    move entries
+}
+
+priv fn inspection_lines(query: ReadOperation, project: identity.ProjectInputs, sources: Vec<str>) -> InspectionEntries fails { Rejected } {
+    let entries = InspectionEntries { encoded: "", count: 0, truncated: false }
+    let found = false
+    for index in 0..project.files.len() {
+        let file = project.files[index]
+        let source = sources[index]
+        let start: u64 = 1
+        let count = domain.MAX_PROJECT_INPUT_BYTES
+        let literal = ""
+        match query {
+            .Read { path, start_line, line_count } => {
+                if path != file.path { continue }
+                found = true
+                start = start_line
+                count = line_count
+            },
+            .Search { text } => {
+                if !source.contains(text) { continue }
+                literal = text.clone()
+            },
+            .List { .. } => { reject("expected a line operation")? }
+        }
+        let offset: u64 = 0
+        let line_number: u64 = 0
+        while offset < source.len() {
+            let line_start = offset
+            let end = source.find_from("\n", offset) catch { std.NotFound { .. } => source.len() }
+            offset = if end < source.len() { end + 1 } else { end }
+            line_number += 1
+            if line_number < start { continue }
+            if line_number - start >= count { break }
+            let line_end = if end < source.len() && end > line_start && source.byte(end - 1) == 13 { end - 1 } else { end }
+            let line = source[line_start..line_end]
+            if !literal.is_empty() && !line.contains(literal) { continue }
+            if entries.count >= MAX_QUERY_ENTRIES {
+                entries.truncated = true
+                return move entries
+            }
+            if line.len() > MAX_ENTRY_BYTES {
+                entries.truncated = true
+                continue
+            }
+            entries = append_inspection_entry(move entries, std.json.encode(LineEntry { path: file.path.clone(), line: line_number, text: line.clone() }))
+        }
+        if found && start > line_number && !(line_number == 0 && start == 1) { reject("read starts beyond the file")? }
+    }
+    if query is .Read { .. } && !found { reject("read file is missing or outside the project")? }
+    move entries
+}
+
+pub fn inspect(queries: Queries, project: identity.ProjectInputs) -> str needs { Source } fails { Rejected } {
+    inspection_project(project)?
+    let snapshot = project.digest()
+    if queries.snapshot is .Some(expected) {
+        if expected != snapshot { reject("snapshot no longer matches the project")? }
+    }
+    let sources: Vec<str> = []
+    let input_bytes: u64 = 0
+    for file in project.files {
+        let source = Source.read(file.path)?
+        if source.len() > domain.MAX_PROJECT_INPUT_BYTES || identity.sha256(source) != file.sha256 { reject("project input no longer matches its snapshot")? }
+        input_bytes += source.len()
+        if input_bytes > domain.MAX_PROJECT_BYTES { reject("project inventory exceeds its byte limit")? }
+        sources.push(move source)
+    }
+    let reply = "{\"snapshot\":${std.json.encode(snapshot)},\"results\":["
+    let first = true
+    for query in queries.operations {
+        let op = match query.operation { .List { .. } => "list", .Search { .. } => "search", .Read { .. } => "read" }
+        let entries = match query.operation {
+            .List { path } => inspection_list(path, project)?,
+            _ => inspection_lines(query.operation, project, sources)?
+        }
+        if !first { reply.push(",") }
+        first = false
+        reply.push("{\"id\":${std.json.encode(query.id)},\"op\":${std.json.encode(op)},\"entries\":[${entries.encoded}],\"truncated\":${if entries.truncated { "true" } else { "false" }}}")
+    }
+    reply.push("]}")
+    if reply.len() > MAX_INSPECTION_BYTES { reject("inspection exceeds its encoded output limit")? }
+    move reply
+}

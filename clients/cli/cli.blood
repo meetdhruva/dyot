@@ -1,7 +1,7 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models }
+pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect }
 
 pub struct Invalid { message: str }
 
@@ -57,7 +57,8 @@ priv fn is_model(value: str) -> bool {
 
 priv fn allows(mode: Mode, flag: str) -> bool {
     match flag {
-        "--root" | "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
+        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect,
+        "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
         "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
@@ -78,6 +79,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "edit" => .Edit,
         "acp" => .Acp,
         "models" => .Models,
+        "inspect" => .Inspect,
         _ => { fail Invalid { message: "Unknown command. Use --help." } }
     }
     if options.mode is .Help | .Version {
@@ -145,6 +147,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }
     }
     if !is_absolute(options.root) { fail Invalid { message: "--root must be an absolute physical directory without aliases or control characters." } }
+    if options.mode == .Inspect { return move options }
     if !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
     if options.mode is .Run | .Edit | .Acp {
         let hosted = seen.contains("--provider") || seen.contains("--key-fd")

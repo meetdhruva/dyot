@@ -3,6 +3,16 @@ namespace dyotcli
 priv fn run_args() -> Vec<str> { ["run", "--root", "/work/demo", "--file", "rules.blood", "--model", "qwen2.5-coder:7b", "--prompt", "Fix threshold"] }
 priv fn verify_args() -> Vec<str> { ["verify", "--root", "/work/demo", "--file", "rules.blood", "--tests", "rules_tests.blood", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--output", "reviewed.blood"] }
 
+test "inspect accepts only an absolute project root" {
+    let options = parse(["inspect", "--root", "/work/demo"])?
+    assert options.mode == .Inspect && options.root == "/work/demo"
+    assert (try parse(["inspect"])).is_err()
+    assert (try parse(["inspect", "--root", "./demo"])).is_err()
+    for flag in ["--root", "--file", "--provider", "--key-fd", "--model", "--port", "--prompt", "--compiler", "--tests", "--scratch", "--output", "--catalog", "--thinking", "--max-output-tokens"] {
+        assert (try parse(["inspect", "--root", "/work/demo", flag.clone(), "5"])).is_err()
+    }
+}
+
 test "help version run and acp expose explicit options" {
     assert parse([])?.mode == .Help
     assert parse(["--help"])?.mode == .Help

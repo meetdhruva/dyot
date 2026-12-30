@@ -1,0 +1,259 @@
+namespace domain
+
+priv fn new_attempt() -> Attempt fails { Rejection } {
+    Attempt.new("fixed.blood", "before", "after")?
+}
+
+priv fn approved_attempt() -> Attempt fails { Rejection } {
+    let attempt = new_attempt()?
+    let revision = attempt.state().revision
+    let .Ok(_) = attempt.decide(revision, true) else { let _ = attempt.finish(); fail Rejection.DecisionRequired }
+    move attempt
+}
+
+test "an empty target cannot create an attempt" {
+    match Attempt.new("", "before", "after") {
+        .Err(reason) => assert reason == .EmptyTarget,
+        .Ok(attempt) => { let _ = attempt.finish(); assert false }
+    }
+}
+
+test "the linear dispatch owns the exact proposal and an unresolved effect before observation" {
+    let attempt = approved_attempt()?
+    let revision = attempt.state().revision
+    assert attempt.decide(revision, true) == .Err(.DecisionResolved)
+    let dispatch = attempt.dispatch("before")?
+    assert dispatch.target() == "fixed.blood"
+    assert dispatch.baseline() == "before"
+    assert dispatch.replacement() == "after"
+    assert dispatch.revision() == revision
+    assert dispatch.state().disposition == .Some(.Unresolved)
+    assert dispatch.state().effect_revision == .Some(revision)
+    assert dispatch.observe(.Applied) == .Confirmed
+    assert dispatch.observe(.Lost) == .Confirmed
+    assert dispatch.observe(.Applied) == .Confirmed
+    assert dispatch.finish().disposition == .Some(.Confirmed)
+}
+
+test "correction invalidates approval and rejects both stale approval and stale correction" {
+    let attempt = approved_attempt()?
+    let original = attempt.state().revision
+    assert attempt.correct(original, "other.blood", "new before", "new after") == .Ok(())
+    assert attempt.decide(original, true) == .Err(.StaleRevision)
+    assert attempt.correct(original, "stale.blood", "before", "stale") == .Err(.StaleRevision)
+    match attempt.dispatch("new before") {
+        .Err(reason) => assert reason == .DecisionRequired,
+        .Ok(dispatch) => { let _ = dispatch.finish(); assert false }
+    }
+}
+
+test "a new current decision dispatches only the corrected exact proposal" {
+    let attempt = approved_attempt()?
+    let original = attempt.state().revision
+    assert attempt.correct(original, "other.blood", "new before", "new after") == .Ok(())
+    let current = attempt.state().revision
+    assert current.value == original.value + 1
+    assert attempt.decide(current, true) == .Ok(())
+    let dispatch = attempt.dispatch("new before")?
+    assert dispatch.target() == "other.blood"
+    assert dispatch.replacement() == "new after"
+    assert dispatch.revision() == current
+    assert dispatch.finish().disposition == .Some(.Unresolved)
+}
+
+test "stop closes admission before decisions corrections and dispatch in either approval order" {
+    for approved in [false, true] {
+        let attempt = new_attempt()?
+        let revision = attempt.state().revision
+        if approved { assert attempt.decide(revision, true) == .Ok(()) }
+        attempt.stop()
+        attempt.stop()
+        assert attempt.decide(revision, true) == .Err(.Stopped)
+        assert attempt.correct(revision, "new.blood", "before", "new") == .Err(.Stopped)
+        assert attempt.state().stopped
+        match attempt.dispatch("before") {
+            .Err(reason) => assert reason == .Stopped,
+            .Ok(dispatch) => { let _ = dispatch.finish(); assert false }
+        }
+    }
+}
+
+test "stop after dispatch retains uncertainty and permits late settlement without reopening" {
+    let dispatch = approved_attempt()?.dispatch("before")?
+    dispatch.stop()
+    assert dispatch.observe(.Lost) == .Unresolved
+    assert dispatch.observe(.Applied) == .Confirmed
+    assert dispatch.observe(.Applied) == .Confirmed
+    assert dispatch.correct(dispatch.state().revision, "fixed.blood", "after", "latest") == .Err(.Stopped)
+    let state = dispatch.finish()
+    assert state.stopped && state.disposition == .Some(.Confirmed)
+}
+
+test "late confirmation settles the original effect after correction without creating another grant" {
+    let dispatch = approved_attempt()?.dispatch("before")?
+    let original = dispatch.revision()
+    assert dispatch.correct(original, "corrected.blood", "after", "latest") == .Ok(())
+    assert dispatch.correct(original, "stale.blood", "after", "stale") == .Err(.StaleRevision)
+    assert dispatch.state().revision.value == original.value + 1
+    assert dispatch.target() == "fixed.blood"
+    assert dispatch.replacement() == "after"
+    assert dispatch.observe(.Lost) == .Unresolved
+    assert dispatch.observe(.Applied) == .Confirmed
+    let state = dispatch.finish()
+    assert state.effect_revision == .Some(original)
+    assert state.revision.value == original.value + 1
+    assert state.disposition == .Some(.Confirmed)
+}
+
+test "same revision effects in distinct attempts cannot settle each other" {
+    let first = approved_attempt()?.dispatch("before")?
+    let .Ok(second_attempt) = Attempt.new("other.blood", "before", "different") else { let _ = first.finish(); assert false; return }
+    let revision = second_attempt.state().revision
+    assert second_attempt.decide(revision, true) == .Ok(())
+    let .Ok(second) = second_attempt.dispatch("before") else { let _ = first.finish(); assert false; return }
+    assert first.revision() == second.revision()
+    assert first.observe(.Applied) == .Confirmed
+    assert second.state().disposition == .Some(.Unresolved)
+    assert second.observe(.Lost) == .Unresolved
+    assert first.finish().disposition == .Some(.Confirmed)
+    assert second.finish().disposition == .Some(.Unresolved)
+}
+
+test "even identical proposals retain separate linear owners" {
+    let first = approved_attempt()?.dispatch("before")?
+    let .Ok(second_attempt) = try approved_attempt() else { let _ = first.finish(); assert false; return }
+    let .Ok(second) = second_attempt.dispatch("before") else { let _ = first.finish(); assert false; return }
+    assert first.observe(.Applied) == .Confirmed
+    assert second.state().disposition == .Some(.Unresolved)
+    assert first.finish().disposition == .Some(.Confirmed)
+    assert second.finish().disposition == .Some(.Unresolved)
+}
+
+test "refusal cannot be answered twice or create an effect" {
+    let attempt = new_attempt()?
+    let revision = attempt.state().revision
+    assert attempt.decide(revision, false) == .Err(.Refused)
+    assert attempt.decide(revision, true) == .Err(.DecisionResolved)
+    match attempt.dispatch("before") {
+        .Err(reason) => assert reason == .DecisionResolved,
+        .Ok(dispatch) => { let _ = dispatch.finish(); assert false }
+    }
+}
+
+test "changed baseline prevents dispatch and consumes the linear owner" {
+    let attempt = approved_attempt()?
+    assert attempt.validate("changed") == .Err(.StaleBaseline)
+    assert attempt.validate("before") == .Ok(())
+    match attempt.dispatch("changed") {
+        .Err(reason) => assert reason == .StaleBaseline,
+        .Ok(dispatch) => { let _ = dispatch.finish(); assert false }
+    }
+}
+
+
+test "invalid corrections preserve the current proposal and revision exhaustion cannot wrap" {
+    let attempt = approved_attempt()?
+    let revision = attempt.state().revision
+    assert attempt.correct(revision, "", "changed", "unapproved") == .Err(.EmptyTarget)
+    let dispatch = attempt.dispatch("before")?
+    assert dispatch.target() == "fixed.blood" && dispatch.replacement() == "after"
+    let _ = dispatch.finish()
+    let exhausted = Attempt {
+        proposal: ProposedChange {
+            revision: Revision { value: 18446744073709551615 }
+            target: "fixed.blood"
+            baseline: "before"
+            replacement: "after"
+        }
+        decision: .Waiting
+        stopped: false
+    }
+    let last = exhausted.state().revision
+    assert exhausted.correct(last, "fixed.blood", "after", "new") == .Err(.RevisionExhausted)
+    assert exhausted.finish().revision == last
+}
+
+@derive(Copy)
+priv struct ReferenceAttempt { revision: u64, stopped: bool, decision: u64 }
+
+priv fn reference_step(mut model: ReferenceAttempt, command: u64) -> Option<Rejection> {
+    if command == 3 { model.stopped = true; return .None }
+    if model.stopped { return .Some(.Stopped) }
+    if command == 4 || command == 5 {
+        if model.revision != 0 { return .Some(.StaleRevision) }
+    }
+    if command == 0 || command == 5 {
+        model.revision += 1
+        model.decision = 0
+        return .None
+    }
+    if model.decision != 0 { return .Some(.DecisionResolved) }
+    model.decision = if command == 2 { 2 } else { 1 }
+    if command == 2 { .Some(.Refused) } else { .None }
+}
+
+priv fn actual_step(mut attempt: Attempt, command: u64) -> Option<Rejection> {
+    if command == 3 { attempt.stop(); return .None }
+    let revision = if command >= 4 { Revision { value: 0 } } else { attempt.state().revision }
+    let result = if command == 0 || command == 5 { attempt.correct(revision, "fixed.blood", "before", "after") }
+        else { attempt.decide(revision, command != 2) }
+    match result { .Ok(_) => .None, .Err(reason) => .Some(reason) }
+}
+
+test "bounded command and late observation histories match an independent transition table" {
+    let prefix_limit: u64 = 1
+    for prefix_length in 0..=3 {
+        let suffix_limit: u64 = 1
+        for suffix_length in 0..=3 {
+            for prefix in 0..prefix_limit {
+                for suffix in 0..suffix_limit {
+                    let attempt = new_attempt()?
+                    let model = ReferenceAttempt { revision: 0, stopped: false, decision: 0 }
+                    let remaining = prefix
+                    for index in 0..prefix_length {
+                        let command = remaining % 6
+                        remaining /= 6
+                        assert actual_step(mut attempt, command) == reference_step(mut model, command)
+                        assert attempt.state().revision.value == model.revision
+                        assert attempt.state().stopped == model.stopped
+                    }
+                    let expected: Option<Rejection> = if model.stopped { .Some(.Stopped) }
+                        else if model.decision == 0 { .Some(.DecisionRequired) }
+                        else if model.decision == 2 { .Some(.DecisionResolved) }
+                        else { .None }
+                    match attempt.dispatch("before") {
+                        .Err(reason) => assert expected == .Some(reason),
+                        .Ok(dispatch) => {
+                            assert expected.is_none()
+                            let effect_revision = dispatch.revision()
+                            let confirmed = false
+                            let remaining_suffix = suffix
+                            for index in 0..suffix_length {
+                                let command = remaining_suffix % 4
+                                remaining_suffix /= 4
+                                if command == 0 { dispatch.stop(); model.stopped = true }
+                                else if command == 1 {
+                                    let result = dispatch.correct(dispatch.state().revision, "new.blood", "after", "latest")
+                                    if model.stopped { assert result == .Err(.Stopped) }
+                                    else { assert result == .Ok(()); model.revision += 1 }
+                                } else {
+                                    if command == 2 { confirmed = true }
+                                    let actual = dispatch.observe(if command == 2 { .Applied } else { .Lost })
+                                    assert actual == if confirmed { .Confirmed } else { .Unresolved }
+                                }
+                                let state = dispatch.state()
+                                assert state.revision.value == model.revision
+                                assert state.stopped == model.stopped
+                                assert state.effect_revision == .Some(effect_revision)
+                                assert state.disposition == .Some(if confirmed { .Confirmed } else { .Unresolved })
+                            }
+                            let _ = dispatch.finish()
+                        }
+                    }
+                }
+            }
+            suffix_limit *= 4
+        }
+        prefix_limit *= 6
+    }
+}

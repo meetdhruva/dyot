@@ -2,6 +2,8 @@ namespace domain
 
 pub const MAX_PROJECT_PATH_BYTES: u64 = 1024
 pub const MAX_PROJECT_FILES: u64 = 512
+pub const MAX_PROJECT_INPUT_BYTES: u64 = 262144
+pub const MAX_PROJECT_BYTES: u64 = 4194304
 priv const MAX_COMPONENT_BYTES: u64 = 255
 priv const MAX_COMPONENTS: u64 = 24
 
