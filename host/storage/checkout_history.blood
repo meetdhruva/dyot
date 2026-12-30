@@ -1,0 +1,124 @@
+namespace sessionstore
+
+pub fn directory(store: Store) -> str { store.directory.clone() }
+
+priv fn separate_history(directory: str, root: str) fails { runtime.Rejected } {
+    let left = directory.lower()
+    let right = root.lower()
+    if left == right || left.starts_with("$right/") || right.starts_with("$left/") {
+        error("session storage and the checkout must be separate directories")?
+    }
+}
+
+priv fn history_home(home: str) needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected } {
+    let _ = root_id(home, false)?
+    let info = std.os.lstat(home)?
+    let .Some(owner) = std.os.current_euid() else { fail runtime.Rejected { message: "cannot establish the current user" } }
+    if std.sys.stat_uid(info) != owner || (std.sys.stat_mode(info).to_u32() & 18) != 0 {
+        error("history requires an owned home without group or other write access")?
+    }
+}
+
+pub fn checkout_history_directory(home: str, root: str) -> str
+    needs { std.os.Libc } fails { runtime.Rejected }
+{
+    try {
+        history_home(home)?
+        let checkout = root_id(root, false)?
+        let profile = std.path.join(home, ".dyot")
+        separate_history(profile, root)?
+        std.path.join(std.path.join(std.path.join(profile, "history"), checkout), "v$FORMAT")
+    } catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "history requires an existing physical home and checkout" },
+        _ => ?
+    }
+}
+
+priv fn history_parent(move parent: std.os.DirFd, parts: Vec<str>, at: u64) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    if at == parts.len() { return move parent }
+    let child = parent.open_dir_at_nofollow(parts[at]) catch {
+        std.os.Errno { code } => { std.os.DirFd.close_quiet(move parent); fail std.os.Errno { code } }
+    }
+    std.os.DirFd.close_quiet(move parent)
+    history_parent(move child, parts, at + 1)?
+}
+
+priv fn check_history_layout(store: Store)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { runtime.Rejected }
+{
+    let db = connect(store.database, false)?
+    defer bsqlite.Database.close(move db)
+    exec(mut db, "BEGIN")?
+    let _ = query(mut db, "SELECT id,session_id,sequence,updated,tokens,state FROM objectives LIMIT 0", [])?
+    let _ = query(mut db, "SELECT id,digest,objective FROM requests LIMIT 0", [])?
+    let _ = query(mut db, "SELECT id,objective,request,sequence,entry FROM events LIMIT 0", [])?
+    let _ = query(mut db, "SELECT digest,body FROM artifacts LIMIT 0", [])?
+    let editor_tables = query(mut db, "SELECT name FROM sqlite_schema WHERE type='table' AND name IN ('editor_sessions','editor_updates')", [])?.len()
+    if editor_tables != 0 {
+        if editor_tables != 2 { error("the editor conversation schema is incomplete")? }
+        let _ = query(mut db, "SELECT ordinal,id,object FROM editor_sessions LIMIT 0", [])?
+        let _ = query(mut db, "SELECT session,sequence,body,digest FROM editor_updates LIMIT 0", [])?
+    }
+}
+
+priv fn history_child(parent: std.os.DirFd, leaf: str, create_if_absent: bool) -> (std.os.DirFd, bool)
+    needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected }
+{
+    let fresh = if create_if_absent {
+        try {
+            parent.mkdir_at_bytes(std.bytes.of_str(leaf), 448)?
+            parent.sync()?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } }
+        }
+    } else { false }
+    let child = parent.open_dir_at_nofollow(leaf)?
+    try {
+        let info = child.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+        let .Some(owner) = std.os.current_euid() else { fail runtime.Rejected { message: "cannot establish history ownership" } }
+        if std.sys.stat_uid(info) != owner || (std.sys.stat_mode(info).to_u32() & 511) != 448 {
+            error("history directories require their current owner and mode 0700")?
+        }
+    } catch {
+        cause => { std.os.DirFd.close_quiet(move child); fail cause }
+    }
+    (move child, fresh)
+}
+
+pub fn checkout_history(home: str, root: str, create_if_absent: bool, token_limit: u64) -> Store
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    if token_limit == 0 || token_limit > runtime.MAX_EXACT_INTEGER { error("choose a positive session token limit")? }
+    let path = checkout_history_directory(home, root)?
+    try {
+        let checkout_id = root_id(root, false)?
+        let home_id = std.sys.stat_meta(std.os.lstat(home)?).file_id()
+        let home_dir = history_parent(move std.os.DirFd.open_dir_nofollow("/")?, home.split("/"), 1)?
+        defer std.os.DirFd.close_quiet(move home_dir)
+        let pinned_home = std.sys.stat_meta(home_dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?).file_id()
+        if home_id.is_none() || home_id != pinned_home { error("history home identity changed")? }
+        let (profile, _) = history_child(home_dir, ".dyot", create_if_absent)?
+        defer std.os.DirFd.close_quiet(move profile)
+        let (history, _) = history_child(profile, "history", create_if_absent)?
+        defer std.os.DirFd.close_quiet(move history)
+        let (checkout, _) = history_child(history, checkout_id, create_if_absent)?
+        defer std.os.DirFd.close_quiet(move checkout)
+        let (generation, fresh) = history_child(checkout, "v$FORMAT", create_if_absent)?
+        defer std.os.DirFd.close_quiet(move generation)
+        let expected = std.sys.stat_meta(generation.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?).file_id()
+        let observed = std.sys.stat_meta(std.os.lstat(path)?).file_id()
+        if expected.is_none() || expected != observed { error("history directory identity changed")? }
+        let store = if fresh { initialize(path, root, token_limit)? } else { open(path)? }
+        if store.scope.root != root || store.scope.checkout != root_id(root, false)? {
+            error("history belongs to another checkout")?
+        }
+        check_history_layout(store)?
+        store
+    } catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "current history is unavailable. Inspect it before retrying" },
+        _ => ?
+    }
+}

@@ -1,0 +1,56 @@
+namespace dyotcli
+
+test "checkout session inspection requires a root and permits scoped checking" {
+    for command in ["init", "sessions", "doctor"] {
+        assert parse([command.clone(), "--root", "/work/demo", "--json"])?.root == "/work/demo"
+    }
+    for command in ["show", "resume"] {
+        let selected = parse([command.clone(), SESSION_OBJECTIVE, "--root", "/work/demo", "--scope", SESSION_SCOPE])?
+        assert selected.scope == SESSION_SCOPE && selected.session_dir.is_empty()
+    }
+    assert parse(["sessions", "--root", "/work/demo", "--scope", SESSION_SCOPE])?.scope == SESSION_SCOPE
+    for command in ["init", "sessions", "show", "resume", "stop", "fork"] {
+        assert (try parse([command.clone()])).is_err()
+        assert (try parse([command.clone(), "--root", "relative"])).is_err()
+    }
+    assert parse(["doctor"])?.root.is_empty()
+    assert (try parse(["doctor", "--scope", SESSION_SCOPE])).is_err()
+}
+
+test "checkout retained work keeps every admission selector without an explicit directory" {
+    let args = omit_session_flag(session_solve_args(), "--session-dir")
+    for mode in ["run", "solve"] {
+        args[0] = mode.clone()
+        let selected = parse(args)?
+        assert selected.mode == .Solve && selected.scope == SESSION_SCOPE && selected.session_dir.is_empty()
+        for flag in ["--scope", "--request-id", "--root", "--compiler", "--scratch"] {
+            let invalid = omit_session_flag(args, flag)
+            if flag == "--scope" { invalid.push("--revision"); invalid.push("1") }
+            assert (try parse(invalid)).is_err()
+        }
+    }
+    let standalone = omit_session_flag(omit_session_flag(args, "--scope"), "--request-id")
+    assert parse(standalone)?.scope.is_empty()
+    for flag in ["--scope", "--session-dir", "--revision", "--request-id", "--resume"] {
+        assert (try parse(["run", flag.clone(), "--root", "/work/demo"])).is_err()
+    }
+}
+
+test "project clients retain checkout history by default and ephemeral ACP is explicit" {
+    let args = omit_session_flag(omit_session_flag(omit_session_flag(omit_session_flag(session_solve_args(), "--session-dir"), "--scope"), "--request-id"), "--prompt")
+    args[0] = "tui"
+    assert parse(args)?.scope.is_empty()
+    assert parse(omit_session_flag(args, "--key-fd"))?.key_fd == -1
+    args[0] = "acp"
+    args.push("--agent")
+    assert parse(args)?.agent && !parse(args)?.ephemeral
+    assert (try parse(set_session_flag(args, "--catalog", "live"))).is_err()
+    args.push("--ephemeral")
+    assert parse(args)?.ephemeral
+    let live = set_session_flag(set_session_flag(args, "--catalog", "live"), "--model", "explicit")
+    assert parse(live)?.live_catalog && parse(live)?.ephemeral
+    assert (try parse(set_session_flag(args, "--scope", SESSION_SCOPE))).is_err()
+    assert (try parse(set_session_flag(args, "--session-dir", "/private/sessions"))).is_err()
+    assert (try parse(omit_session_flag(args, "--key-fd"))).is_err()
+    assert (try parse(["acp", "--ephemeral", "--root", "/work/demo", "--file", "rule.blood", "--model", "local"])).is_err()
+}

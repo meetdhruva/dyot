@@ -59,7 +59,8 @@ test "ACP agent excludes a selected file and requires compiler scratch and hoste
     let options = parse(args)?
     assert options.mode == .Acp && options.agent && options.allow_model_switch
     assert options.file.is_empty()
-    for flag in ["--compiler", "--scratch", "--provider", "--key-fd"] { assert (try parse(without_flag(args, flag))).is_err() }
+    for flag in ["--compiler", "--scratch", "--provider"] { assert (try parse(without_flag(args, flag))).is_err() }
+    assert parse(without_flag(args, "--key-fd"))?.key_fd == -1
     let selected_file = args.clone()
     selected_file.push("--file")
     selected_file.push("rules.blood")

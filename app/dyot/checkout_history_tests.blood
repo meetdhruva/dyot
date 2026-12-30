@@ -1,0 +1,95 @@
+namespace dyot
+
+priv fn refuses_session_history(options: dyotcli.Options, home: str) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
+{
+    let result: Option<dyotcli.Options> = try resolve_session_history(options.clone(), home)
+    result.is_none()
+}
+
+test "checkout initialization and inspection reopen the same scope without explicit storage" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-root")?
+        defer std.os.remove_all(root)?
+        let init = dyotcli.parse(["init", "--root", root.clone()])?
+        assert uses_checkout_history(init)
+        let first = resolve_session_history(init.clone(), home)?
+        let second = resolve_session_history(init.clone(), home)?
+        assert first.scope == second.scope && first.session_dir == second.session_dir
+        let listing = resolve_session_history(dyotcli.parse(["sessions", "--root", root.clone(), "--scope", first.scope.clone()])?, home)?
+        assert listing.scope == first.scope && listing.session_dir == first.session_dir
+        let health = resolve_session_history(dyotcli.parse(["doctor", "--root", root.clone()])?, home)?
+        assert health.scope == first.scope
+        assert !uses_checkout_history(dyotcli.parse(["doctor"])?)
+        assert !uses_checkout_history(dyotcli.parse(["solve", "--root", root.clone(), "--compiler", "/tools/blood", "--scratch", "/private/scratch", "--prompt", "Check", "--provider", "openai", "--key-fd", "3"])?)
+    }
+}
+
+test "missing scoped history and inspection never initialize a profile" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-missing-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-missing-root")?
+        defer std.os.remove_all(root)?
+        for command in ["sessions", "doctor"] {
+            let options = dyotcli.parse([command.clone(), "--root", root.clone()])?
+            assert refuses_session_history(options, home)
+            assert (try std.os.lstat("$home/.dyot")).is_err()
+        }
+        let options = dyotcli.parse(["sessions", "--root", root.clone(), "--scope", "3194a57b-9342-44fc-b6a6-df4088433586"])?
+        assert refuses_session_history(options, home)
+        assert (try std.os.lstat("$home/.dyot")).is_err()
+    }
+}
+
+test "invalid editor selection and overlapping scratch refuse before profile creation" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-invalid-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-invalid-root")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-invalid-scratch")?
+        defer std.os.remove_all(scratch)?
+        let compiler = std.os.physical_path("/usr/bin/true")?
+        let invalid = dyotcli.parse(["acp", "--agent", "--root", root.clone(), "--scratch", scratch.clone(), "--compiler", compiler.clone(), "--provider", "openai", "--model", "missing-model"])?
+        assert refuses_session_history(invalid, home)
+        assert (try std.os.lstat("$home/.dyot")).is_err()
+        let overlap = invalid.clone()
+        overlap.model = ""
+        overlap.scratch = home.clone()
+        assert refuses_session_history(overlap, home)
+        assert (try std.os.lstat("$home/.dyot")).is_err()
+        for paths in [["/private/scratch", "/private/scratch/history"], ["/private/history/scratch", "/private/history"], ["/private/history", "/private/history"]] {
+            assert (try require_separate_history(paths[0], paths[1])).is_err()
+        }
+        require_separate_history("/private/scratch", "/private/history")?
+    }
+}
+
+test "editor history opens without inference and a supplied scope must match" {
+    provide { std.os.Libc, std.sys.Host } {
+        let home = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-editor-home")?
+        defer std.os.remove_all(home)?
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-editor-root")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "history-client-editor-scratch")?
+        defer std.os.remove_all(scratch)?
+        let compiler = std.os.physical_path("/usr/bin/true")?
+        let editor = dyotcli.parse(["acp", "--agent", "--root", root.clone(), "--scratch", scratch.clone(), "--compiler", compiler.clone(), "--provider", "openai"])?
+        let first = resolve_session_history(editor.clone(), home)?
+        assert !first.scope.is_empty() && first.key_fd == -1
+        let second = resolve_session_history(editor.clone(), home)?
+        assert second.scope == first.scope
+        let wrong = editor.clone()
+        wrong.scope = "3194a57b-9342-44fc-b6a6-df4088433586"
+        assert refuses_session_history(wrong, home)
+        let after = resolve_session_history(editor.clone(), home)?
+        assert after.scope == first.scope
+        let ephemeral = editor.clone()
+        ephemeral.ephemeral = true
+        assert !uses_checkout_history(ephemeral)
+        assert resolve_session_history(ephemeral, "")?.session_dir.is_empty()
+    }
+}

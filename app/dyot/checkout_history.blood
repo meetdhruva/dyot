@@ -1,0 +1,38 @@
+namespace dyot
+
+priv fn uses_checkout_history(options: dyotcli.Options) -> bool {
+    options.session_dir.is_empty() && (!options.scope.is_empty() || options.mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Tui || (options.mode == .Doctor && !options.root.is_empty()) || (options.mode == .Acp && options.agent && !options.ephemeral))
+}
+
+priv fn require_separate_history(scratch: str, directory: str) fails { runtime.Rejected } {
+    if scratch.is_empty() { return }
+    let first = scratch.lower()
+    let second = directory.lower()
+    if first == second || first.starts_with("$second/") || second.starts_with("$first/") {
+        fail runtime.Rejected { message: "choose a scratch directory that does not overlap the session history directory" }
+    }
+}
+
+priv fn resolve_session_history(move options: dyotcli.Options, home: str) -> dyotcli.Options
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random }
+    fails { runtime.Rejected, hosted.InvalidSelection }
+{
+    let implicit = uses_checkout_history(options)
+    if !implicit && options.session_dir.is_empty() { return move options }
+    if options.mode is .Solve | .Apply | .Recover | .Acp | .Tui { validate_paths(options)? }
+    let directory = if implicit { sessionstore.checkout_history_directory(home, options.root)? } else { options.session_dir.clone() }
+    require_separate_history(options.scratch, directory)?
+    if !implicit { return move options }
+    if options.mode is .Tui | .Acp {
+        let _ = hosted.prepare(preferences(options), false)?
+        if options.mode == .Tui && (!std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32)) {
+            fail runtime.Rejected { message: "tui requires a terminal. Use sessions, show or run --json on a pipe." }
+        }
+    }
+    let create = options.mode == .Init || ((options.mode is .Tui | .Acp) && options.scope.is_empty() && options.objective.is_empty())
+    let store = sessionstore.checkout_history(home, options.root, create, runtime.MAX_SESSION_TOKENS)?
+    require_scope(store, options)?
+    options.session_dir = sessionstore.directory(store)
+    options.scope = store.scope.scope.clone()
+    move options
+}

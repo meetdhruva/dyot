@@ -163,13 +163,16 @@ priv fn session_command(options: dyotcli.Options) -> u8
     fails { runtime.Rejected, std.sys.IoError }
 {
     if options.mode == .Doctor {
+        if !options.session_dir.is_empty() { require_scope(sessionstore.open(options.session_dir)?, options)? }
         let info = doctor(options.session_dir)?
         if options.json { print_result(std.json.encode(info))? }
         else { print_result("Dyot ${info.dyot}   Blood ${info.blood}   ${info.operating_system}\nInteractive terminal  ${info.terminal}\nSessions  ${info.storage}\nProvider  ${info.provider}\nVerifier  ${info.verifier}")? }
         return 0
     }
     if options.mode == .Init {
-        let store = sessionstore.initialize(options.session_dir, options.root, runtime.MAX_SESSION_TOKENS)?
+        let store = if options.scope.is_empty() {
+            sessionstore.initialize(options.session_dir, options.root, runtime.MAX_SESSION_TOKENS)?
+        } else { sessionstore.open(options.session_dir)? }
         if options.json { print_result(std.json.encode(store.scope))? }
         else { print_result("Session scope ${store.scope.scope}\nProject ${dyotcli.plain(store.scope.root)}\nAllowance ${store.scope.token_limit} tokens")? }
         return 0

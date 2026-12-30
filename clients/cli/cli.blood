@@ -20,6 +20,7 @@ pub struct Options {
     pick: bool,
     allow_model_switch: bool = false,
     agent: bool = false,
+    ephemeral: bool = false,
     review: bool = false,
     rerun_tests: bool = false,
     approval: str = "",
@@ -81,13 +82,14 @@ priv fn is_model(value: str) -> bool {
 }
 
 @derive(Copy)
-priv enum Switch { RerunTests, Pick, Agent, Review, Json, ReadOnly, TrustReport, AllowVerifierObservation, AllowModelSwitch }
+priv enum Switch { RerunTests, Pick, Agent, Review, Json, ReadOnly, TrustReport, AllowVerifierObservation, AllowModelSwitch, Ephemeral }
 
 priv fn boolean_option(flag: str) -> Option<Switch> {
     match flag {
         "--rerun-tests" => .Some(.RerunTests),
         "--pick" => .Some(.Pick),
         "--agent" => .Some(.Agent),
+        "--ephemeral" => .Some(.Ephemeral),
         "--review" => .Some(.Review),
         "--json" => .Some(.Json),
         "--read-only" => .Some(.ReadOnly),
@@ -101,10 +103,10 @@ priv fn boolean_option(flag: str) -> Option<Switch> {
 priv fn allows(mode: Mode, flag: str) -> bool {
     if session_flag(mode, flag) { return true }
     match flag {
-        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Reassess | .Recover | .Init | .Tui,
+        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Reassess | .Recover | .Init | .Tui | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--pick" => mode is .Edit | .Solve,
-        "--allow-model-switch" | "--agent" => mode == .Acp,
+        "--allow-model-switch" | "--agent" | "--ephemeral" => mode == .Acp,
         "--report" | "--trust-report" | "--report-current-executable" | "--report-observed-executable" => mode is .Solve | .Apply | .Recover | .Run,
         "--review" => mode == .Solve,
         "--allow-verifier-observation" => mode is .Solve | .Acp | .Tui,
@@ -151,7 +153,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if args.len() != 1 { fail Invalid { message: "--help and --version accept no arguments." } }
         return move options
     }
-    let persistent = has_session_directory(args)
+    let persistent = has_session_selection(args) || options.mode == .Tui || (options.mode == .Acp && has_session_option(args, "--agent") && !has_session_option(args, "--ephemeral"))
     if options.mode == .Run && persistent { options.mode = .Solve }
     let seen = Vec.new<str>()
     let binding_values = Vec.new<str>()
@@ -178,6 +180,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
                 .RerunTests => options.rerun_tests = true,
                 .Pick => options.pick = true,
                 .Agent => options.agent = true,
+                .Ephemeral => options.ephemeral = true,
                 .Review => options.review = true,
                 .Json => options.json = true,
                 .ReadOnly => options.read_only = true,
@@ -192,7 +195,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if index + 1 == args.len() { fail Invalid { message: "A flag is missing its required value." } }
         let value = args[index + 1]
         if value.is_empty() || has_controls(value) { fail Invalid { message: "Flag values must be nonempty and contain no control characters." } }
-        if value == "--" || (persistent && flag != "--prompt" && value.starts_with("--")) {
+        if value == "--" || (flag != "--prompt" && value.starts_with("--")) {
             fail Invalid { message: "A flag is missing its required operand." }
         }
         match flag {
@@ -350,7 +353,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
 }
 
 priv fn can_open_history(options: Options) -> bool {
-    options.mode == .Tui || (options.mode == .Acp && options.agent && !options.session_dir.is_empty())
+    options.mode == .Tui || (options.mode == .Acp && options.agent && !options.ephemeral)
 }
 
 priv fn select_options(move options: Options) -> Options fails { Invalid } {
