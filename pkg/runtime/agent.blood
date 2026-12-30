@@ -30,21 +30,6 @@ pub struct AgentResult {
     route: Option<Attribution> = .None
 }
 
-@derive(std.Json)
-pub struct AgentAction {
-    op: str
-    path: str
-    text: str
-    before: str
-    after: str
-    tests: str
-    summary: str
-    start_line: u64
-    line_count: u64
-}
-
-pub const ACTION_SCHEMA: str = r#"{"type":"object","properties":{"op":{"type":"string","enum":["list","search","read","patch","check","finish"]},"path":{"type":"string"},"text":{"type":"string"},"before":{"type":"string"},"after":{"type":"string"},"tests":{"type":"string"},"summary":{"type":"string"},"start_line":{"type":"integer"},"line_count":{"type":"integer"}},"required":["op","path","text","before","after","tests","summary","start_line","line_count"],"additionalProperties":false}"#
-
 pub fn agent_system_prompt() -> str {
     let prompt = "Repair a declared Blood ${identity.BLOOD_VERSION} project from the user's issue. Return exactly ONE JSON action per turn with all nine keys. Use empty strings and 0 for unused fields. Give a short summary.\n"
     prompt.push("Example {\"op\":\"read\",\"path\":\"rules.blood\",\"text\":\"\",\"before\":\"\",\"after\":\"\",\"tests\":\"\",\"summary\":\"Inspect boundary\",\"start_line\":1,\"line_count\":100}.\n")
@@ -54,50 +39,7 @@ pub fn agent_system_prompt() -> str {
     move prompt
 }
 
-pub fn read_agent_action(text: str) -> AgentAction fails { Rejected } {
-    let doc = object(text)?
-    let node = doc.root()
-    if node.len() != 9 { reject("expected all nine action fields")? }
-    let action = AgentAction {
-        op: field(node, "op")?, path: field(node, "path")?, text: field(node, "text")?
-        before: field(node, "before")?, after: field(node, "after")?, tests: field(node, "tests")?
-        summary: field(node, "summary")?, start_line: count_tokens(node, "start_line")?, line_count: count_tokens(node, "line_count")?
-    }
-    validate_text(action.summary, MAX_SUMMARY_BYTES)?
-    if action.summary.trim().is_empty() { reject("action requires a summary")? }
-    if action.op != "patch" && (!action.before.is_empty() || !action.after.is_empty()) { reject("unused patch fields must be empty")? }
-    if action.op != "search" && !action.text.is_empty() { reject("unused text must be empty")? }
-    if action.op != "check" && !action.tests.is_empty() { reject("unused tests must be empty")? }
-    if action.op != "read" && (action.start_line != 0 || action.line_count != 0) { reject("unused line numbers must be zero")? }
-    if (action.op == "check" || action.op == "finish" || action.op == "search") && !action.path.is_empty() { reject("unused path must be empty")? }
-    match action.op {
-        "list" | "search" | "read" => { let _ = agent_queries(action)? },
-        "patch" => {
-            if !domain.is_source_path(action.path, false) && !domain.is_source_path(action.path, true) { reject("patch requires a Blood source path")? }
-            validate_text(action.before, MAX_SOURCE_BYTES)?
-            validate_text(action.after, MAX_SOURCE_BYTES)?
-            if action.before == action.after || (action.before.is_empty() && !domain.is_source_path(action.path, true)) {
-                reject("source patches require a unique nonempty snippet")?
-            }
-        },
-        "check" => if !domain.is_source_path(action.tests, true) { reject("check requires an existing regression suite path")? },
-        "finish" => {},
-        _ => reject("unsupported agent action")?
-    }
-    move action
-}
-
-priv fn agent_queries(action: AgentAction) -> Queries fails { Rejected } {
-    let operation = match action.op {
-        "list" => ReadOperation.List { path: action.path.clone() },
-        "search" => ReadOperation.Search { text: action.text.clone() },
-        "read" => ReadOperation.Read { path: action.path.clone(), start_line: action.start_line, line_count: action.line_count },
-        _ => { fail Rejected { message: "expected inspection action" } }
-    }
-    prepare_queries([ReadQuery { id: "agent", operation: move operation }], .None)?
-}
-
-priv fn agent_patch(action: AgentAction, project: identity.ProjectInputs, read_paths: Vec<str>, mut changes: Vec<domain.Change>) -> Vec<domain.Change> needs { Source } fails { Rejected } {
+priv fn agent_patch(action: PatchOperation, summary: str, project: identity.ProjectInputs, read_paths: Vec<str>, mut changes: Vec<domain.Change>) -> Vec<domain.Change> needs { Source } fails { Rejected } {
     if !read_paths.contains(action.path) { reject("read the file before proposing a patch")? }
     let baseline = Source.read(action.path)?
     let measured = false
@@ -122,7 +64,7 @@ priv fn agent_patch(action: AgentAction, project: identity.ProjectInputs, read_p
     } else {
         apply_edit(Proposal {
             status: "proposed", file: action.path.clone(), baseline: current.clone()
-            summary: action.summary.clone(), find: action.before.clone(), replacement: action.after.clone()
+            summary: summary.clone(), find: action.before.clone(), replacement: action.after.clone()
             model: "agent", prompt_tokens: 0, output_tokens: 0
         })?
     }
@@ -135,9 +77,9 @@ priv fn agent_patch(action: AgentAction, project: identity.ProjectInputs, read_p
     move effective
 }
 
-priv fn agent_observe(action: AgentAction, project: identity.ProjectInputs, mut read_paths: Vec<str>) -> str needs { Source } fails { Rejected } {
-    let observation = inspect(agent_queries(action)?, project)?
-    if action.op == "read" && !read_paths.contains(action.path) { read_paths.push(action.path.clone()) }
+priv fn agent_observe(query: ReadOperation, project: identity.ProjectInputs, mut read_paths: Vec<str>) -> str needs { Source } fails { Rejected } {
+    let observation = inspect(agent_queries(query)?, project)?
+    if query is .Read { path, .. } && !read_paths.contains(path) { read_paths.push(path.clone()) }
     observation
 }
 
@@ -180,7 +122,7 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
         result.output_tokens = result.output_tokens.checked_add(completion.output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "output token counts overflow" } }
         let total = result.prompt_tokens.checked_add(result.output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "total token counts overflow" } }
         if total > MAX_AGENT_TOKENS { result.status = "blocked"; result.evidence = ""; result.summary = "Reported token limit exceeded. No action dispatched"; break }
-        let action = read_agent_action(completion.content) catch {
+        let prepared = prepare_agent_action(completion.content) catch {
             Rejected { message } => {
                 result.status = "blocked"
                 result.evidence = ""
@@ -193,39 +135,35 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
                 continue
             }
         }
-        if action.op == "check" && result.status == "ready_for_review" {
+        let action = prepared.action
+        let operation = prepared.operation
+        if operation is .Check { .. } && result.status == "ready_for_review" {
             result.summary = "Every declared suite passed on the current changes. No additional check was needed."
             return move result
         }
-        let fingerprint_action = action.clone()
-        fingerprint_action.summary = ""
-        let admitted = match action.op {
-            "check" => read_paths.contains(action.tests),
-            "patch" => read_paths.contains(action.path),
-            _ => true
-        }
-        let fingerprint = identity.sha256("${std.json.encode(fingerprint_action)}:$admitted:${std.json.encode(result.changes)}")
+        let admitted = agent_operation_admitted(operation, read_paths)
+        let fingerprint = agent_operation_fingerprint(operation, admitted, result.changes)
         if !seen.insert(fingerprint) {
-            result.summary = "Repeated action without progress (${action.op})"
+            result.summary = "Repeated action without progress (${agent_operation_name(operation)})"
             break
         }
-        AgentEvents.before(action.op)?
-        if action.op == "finish" {
+        AgentEvents.before(agent_operation_name(operation))?
+        if operation is .Finish {
             if result.status != "ready_for_review" { result.status = if result.changes.is_empty() { "explanation" } else { "blocked" } }
             result.summary = action.summary.clone()
             return move result
         }
-        if action.op == "check" {
+        if operation is .Check { tests } {
             result.status = "blocked"
             result.evidence = ""
             if !admitted {
-                history.push("\nCheck rejected. First read ${action.tests}, then check that suite.")
+                history.push("\nCheck rejected. First read $tests, then check that suite.")
                 continue
             }
-            let verdict = Checks.check(action.tests, result.changes)?
+            let verdict = Checks.check(tests, result.changes)?
             if verdict.verdict != "ready_for_review" && verdict.verdict != "failed" && verdict.verdict != "blocked" { reject("host returned an unsupported check verdict")? }
             validate_text(verdict.summary, 16384)?
-            result.tests = action.tests.clone()
+            result.tests = tests.clone()
             if verdict.verdict == "ready_for_review" && !result.changes.is_empty() {
                 if verdict.evidence.is_empty() { reject("host proof is missing")? }
                 result.status = "ready_for_review"
@@ -235,10 +173,10 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
             continue
         }
         let observation = try {
-            match action.op {
-                "list" | "search" | "read" => agent_observe(action, project, mut read_paths)?,
-                "patch" => {
-                    result.changes = agent_patch(action, project, read_paths, mut result.changes)?
+            match operation {
+                .Inspect { query } => agent_observe(query, project, mut read_paths)?,
+                .Patch { patch } => {
+                    result.changes = agent_patch(patch, action.summary, project, read_paths, mut result.changes)?
                     result.status = "blocked"
                     result.evidence = ""
                     "Patch staged in memory. No project files written"
@@ -250,7 +188,7 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
         match observation {
             .Ok(value) => history.push(value),
             .Err(Rejected { message }) => {
-                if action.op == "patch" {
+                if operation is .Patch { .. } {
                     result.status = "blocked"
                     result.evidence = ""
                 }

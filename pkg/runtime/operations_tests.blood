@@ -1,0 +1,81 @@
+namespace runtime
+
+priv fn operation_examples() -> Vec<AgentOperation> {
+    [
+        AgentOperation.Inspect { query: ReadOperation.List { path: "." } },
+        AgentOperation.Inspect { query: ReadOperation.Search { text: "allowed" } },
+        AgentOperation.Inspect { query: ReadOperation.Read { path: "rules.blood", start_line: 1, line_count: 100 } },
+        AgentOperation.Patch { patch: PatchOperation { path: "rules.blood", before: "v <= 1", after: "v < 1" } },
+        AgentOperation.Check { tests: "rules_tests.blood" },
+        AgentOperation.Finish
+    ]
+}
+
+test "typed operation catalog exactly matches portable schema and nine field wire actions" {
+    let doc = std.json.Doc.parse(ACTION_SCHEMA)?
+    let .Some(properties) = doc.root().get("properties") else { assert false; return }
+    let .Some(op) = properties.get("op") else { assert false; return }
+    let .Some(names) = op.get("enum") else { assert false; return }
+    let .Some(required) = doc.root().get("required") else { assert false; return }
+    let .Some(additional) = doc.root().get("additionalProperties") else { assert false; return }
+    assert properties.len() == 9
+    assert required.len() == 9
+    for index in 0..required.len() {
+        let .Some(entry) = required.at(index) else { assert false; return }
+        let .Some(name) = entry.as_str() else { assert false; return }
+        assert properties.get(name).is_some()
+    }
+    assert additional.as_bool() == .Some(false)
+    let catalog = agent_operation_names()
+    let examples = operation_examples()
+    assert names.len() == catalog.len()
+    assert examples.len() == catalog.len()
+    for index in 0..catalog.len() {
+        let .Some(name) = names.at(index) else { assert false; return }
+        assert name.as_str() == .Some(catalog[index].clone())
+        assert agent_operation_name(examples[index]) == catalog[index]
+        let wire = agent_operation_action(examples[index])
+        wire.summary = "Investigate"
+        let encoded = std.json.encode(wire)
+        let parsed = read_agent_action(encoded)?
+        assert prepare_agent_operation(parsed)? == examples[index]
+        assert object(encoded)?.root().len() == 9
+    }
+}
+
+test "operation identity excludes summary while retaining target parameters admission and candidate" {
+    let original = agent_read("rules.blood")
+    let revised = original.clone()
+    revised.summary = "Another explanation"
+    let first = prepare_agent_operation(original)?
+    let second = prepare_agent_operation(revised)?
+    assert first == second
+    let fingerprint = agent_operation_fingerprint(first, true, [])
+    let previous_wire = original.clone()
+    previous_wire.summary = ""
+    assert fingerprint == identity.sha256("${std.json.encode(previous_wire)}:true:[]")
+    assert fingerprint == agent_operation_fingerprint(second, true, [])
+    let range = original.clone()
+    range.start_line = 2
+    assert fingerprint != agent_operation_fingerprint(prepare_agent_operation(range)?, true, [])
+    assert fingerprint != agent_operation_fingerprint(first, false, [])
+    assert fingerprint != agent_operation_fingerprint(first, true, [domain.Change { path: "rules.blood", before: "old", after: "new" }])
+}
+
+test "operation admission changes only after reading its exact source or suite" {
+    let patch = prepare_agent_operation(agent_edit("rules.blood", "v <= 1", "v < 1"))?
+    let check = prepare_agent_operation(agent_check())?
+    assert !agent_operation_admitted(patch, [])
+    assert !agent_operation_admitted(patch, ["rules_tests.blood"])
+    assert agent_operation_admitted(patch, ["rules.blood"])
+    assert !agent_operation_admitted(check, ["rules.blood"])
+    assert agent_operation_admitted(check, ["rules_tests.blood"])
+}
+
+test "wire field order and summary do not create operation progress" {
+    let reordered = r#"{"summary":"Inspect again","line_count":100,"start_line":1,"tests":"","after":"","before":"","text":"","path":"rules.blood","op":"read"}"#
+    let canonical = prepare_agent_operation(agent_read("rules.blood"))?
+    let parsed = prepare_agent_operation(read_agent_action(reordered)?)?
+    assert canonical == parsed
+    assert agent_operation_fingerprint(canonical, true, []) == agent_operation_fingerprint(parsed, true, [])
+}

@@ -276,7 +276,7 @@ layer AgentStaleSource: Source {
 test "agent refuses source changes after a prior admitted read" {
     let changes: Vec<domain.Change> = []
     provide { AgentStaleSource } {
-        assert (try agent_patch(agent_edit("rules.blood", "source", "other"), agent_project(), ["rules.blood"], mut changes)).is_err()
+        assert (try agent_patch(PatchOperation { path: "rules.blood", before: "source", after: "other" }, "Investigate", agent_project(), ["rules.blood"], mut changes)).is_err()
         assert changes.is_empty()
     }
 }
@@ -340,7 +340,7 @@ test "agent preserves original assertions for every supported regression path ca
     let project = inspection_fixture(["RULES_TESTS.blood", "package.blood"], [suite.clone(), "manifest"])
     let changes: Vec<domain.Change> = []
     provide { InspectionSource(project, [suite, "manifest"]) } {
-        assert (try agent_patch(agent_edit("RULES_TESTS.blood", "allowed(0)", "allowed(2)"), project, ["RULES_TESTS.blood"], mut changes)).is_err()
+        assert (try agent_patch(PatchOperation { path: "RULES_TESTS.blood", before: "allowed(0)", after: "allowed(2)" }, "Investigate", project, ["RULES_TESTS.blood"], mut changes)).is_err()
     }
 }
 
@@ -428,4 +428,28 @@ test "a redundant check of another suite cannot discard whole-project evidence" 
     assert result.status == "ready_for_review"
     assert result.tests == "rules_tests.blood"
     assert result.evidence == "PRIVATE_HOST_PROOF"
+}
+
+layer AgentCandidateProof: Checks {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult {
+        let generation = calls.fetch_add(1, .Relaxed) + 1
+        assert changes.len() == generation
+        CheckResult { verdict: "ready_for_review", summary: "Candidate generation $generation passed", evidence: "PRIVATE_HOST_PROOF_$generation" }
+    }
+}
+
+test "agent checks changed regression inputs instead of reusing an earlier candidate proof" {
+    provide { AgentFixtureSource, AgentScript([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        agent_edit("rules_tests.blood", "", "test \"boundary\" { assert !allowed(1) }"),
+        agent_check(), agent_action("finish")
+    ]), AgentProgress, AgentCandidateProof } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "ready_for_review"
+        assert result.evidence == "PRIVATE_HOST_PROOF_2"
+        assert result.changes.len() == 2
+        assert result.model_calls == 7
+    }
 }
