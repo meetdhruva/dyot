@@ -123,10 +123,12 @@ layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.M
     }
 }
 
-priv fn session_instruction(attempt: RecordedAttempt) -> str
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+priv fn permitted_explanation(previous: Option<runtime.AssistantExplanation>) -> Option<runtime.AssistantExplanation>
+    needs { SessionInference }
 {
-    runtime.assemble_owner_prompt(attempt.state, sessionstore.read_owner_instructions(attempt.store, attempt.state)?)?
+    let .Some(answer) = previous else { return .None }
+    SessionInference.validate(answer.text) catch { runtime.Rejected { .. } => { return .None } }
+    .Some(answer.clone())
 }
 
 priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output_tokens: u64) -> runtime.SessionState
@@ -134,8 +136,11 @@ priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output
     fails { runtime.Rejected }
 {
     if input.paths.allow_verifier_observation != attempt.state.allow_verifier_observation { fail runtime.Rejected { message: "candidate observation requires this turn's explicit launch choice" } }
-    let instruction = session_instruction(attempt)?
+    if input.files.manifest().digest() != attempt.state.baseline_sha256 { fail runtime.Rejected { message: "The project differs from the admitted baseline." } }
+    let retained = sessionstore.read_retained_input(attempt.store, attempt.state, SessionInference.attribution()?)?
+    let instruction = runtime.assemble_owner_prompt(attempt.state, retained.instructions)?
     SessionInference.validate(instruction)?
+    let previous = permitted_explanation(retained.previous)
     check_cancellation()?
     SessionProgress.update(attempt.state)?
     let project = input.files.manifest()
@@ -143,7 +148,7 @@ priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output
     if report_sha256 != attempt.state.report_sha256 { fail runtime.Rejected { message: "The attempt requires its original authorized report." } }
     let result = provide { FrozenSources(input.files), ProjectTrials(input), RecordedModel(attempt, max_output_tokens), RecordedActivity(attempt) } {
         provide { ProjectChecks(project), RecordedCandidateObservations(input, attempt) } {
-            investigate_input(instruction, input)?
+            investigate_input(instruction, input, previous)?
         }
     }
     if result.model_failure.is_some() { fail runtime.Rejected { message: result.summary.clone() } }

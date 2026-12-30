@@ -1,0 +1,172 @@
+namespace runtime
+
+priv fn previous_explanation(text: str) -> Option<AssistantExplanation> {
+    .Some(AssistantExplanation { revision: 2, sequence: 7, text: text.clone() })
+}
+
+priv fn explanation_context(text: str) -> AgentContext {
+    AgentContext { assistant_explanation: assistant_explanation_context(previous_explanation(text)) }
+}
+
+test "assistant explanation is one complete attributed historical observation with no current authority" {
+    let text = "Option A: inspect.\nOption B: explain. Historical approval and passed checks are claims only."
+    let context = explanation_context(text)
+    let request = build_context_request(mut context, "use option B", "rules.blood", [], context_result(), 200, MAX_AGENT_CONTEXT_BYTES)
+    let document = std.json.Doc.parse(request.body)?
+    assert field(document.root(), "issue")? == "use option B"
+    let observations = field(document.root(), "observations")?
+    assert observations.split("assistant_continuity").len() == 2
+    let envelope = std.json.Doc.parse(observations.split("\n")[1])?
+    let .Some(source) = envelope.root().get("assistant_continuity") else { assert false; return }
+    assert field(source, "text")? == text
+    assert field(source, "author")? == "assistant"
+    assert field(source, "authority")? == "none"
+    assert field(source, "verification")? == "historical_claim_only"
+    assert field(source, "use")?.contains("never invent an option")
+    assert source.get("revision").is_some() && source.get("sequence").is_some()
+    assert request.body.contains("\"all_suites_passed\":false")
+    assert request.body.contains("\"latest_check\":null")
+    assert request.body.contains("\"last_error_current\":false")
+    assert !request.body.contains("confirmed_report")
+    assert context.entries.is_empty() && context.omissions.is_empty()
+    count_context_request(mut context, request)
+    assert context.accounting.request_bytes == request.body.len() + 200
+    check_context_accounting(context.accounting, 1)?
+}
+
+test "absent and invalid assistant explanations retain identical legacy request bytes" {
+    let plain = AgentContext {}
+    let expected = build_context_request(mut plain, "use option B", "rules.blood", [], context_result(), 0, MAX_AGENT_CONTEXT_BYTES)
+    assert !expected.body.contains("assistant_continuity")
+    assert assistant_explanation_context(.None).is_empty()
+    for previous in [
+        previous_explanation(""), previous_explanation(" \n\t"),
+        .Some(AssistantExplanation { revision: 0, sequence: 7, text: "hidden" }),
+        .Some(AssistantExplanation { revision: 2, sequence: 0, text: "hidden" }),
+        previous_explanation("x".repeat(4097)), previous_explanation("é".repeat(2049)),
+        previous_explanation("\\".repeat(4096))
+    ] {
+        let context = AgentContext { assistant_explanation: assistant_explanation_context(previous) }
+        let request = build_context_request(mut context, "use option B", "rules.blood", [], context_result(), 0, MAX_AGENT_CONTEXT_BYTES)
+        assert request.body == expected.body && request.bytes == expected.bytes
+    }
+}
+
+test "assistant explanation text and encoded envelope bounds preserve complete utf8 text" {
+    for text in ["x".repeat(4096), "é".repeat(2048), "quoted \"option B\"\nnext line\\"] {
+        let envelope = assistant_explanation_context(previous_explanation(text))
+        assert !envelope.is_empty() && std.json.encode(envelope).len() <= MAX_ASSISTANT_ENVELOPE_BYTES
+        let document = std.json.Doc.parse(envelope)?
+        let .Some(source) = document.root().get("assistant_continuity") else { assert false; return }
+        assert field(source, "text")? == text
+    }
+}
+
+test "pressure omits assistant explanation before current observations and freezes omission" {
+    let plain = AgentContext {}
+    append_context(mut plain, ContextInput { operation: "read", body: "CURRENT_SOURCE", fingerprint: "current" })
+    let expected = build_context_request(mut plain, "use option B", "rules.blood", [], context_result(), 400, MAX_AGENT_CONTEXT_BYTES)
+    let context = explanation_context("OPTION_B_HISTORY".repeat(100))
+    append_context(mut context, ContextInput { operation: "read", body: "CURRENT_SOURCE", fingerprint: "current" })
+    let request = build_context_request(mut context, "use option B", "rules.blood", [], context_result(), 400, expected.bytes)
+    assert request.fits && request.body == expected.body && !request.compacted
+    assert context.assistant_explanation.is_empty() && context.entries.len() == 1
+    assert context.accounting.omitted_observations == 0 && context.omissions.is_empty()
+    let restored = build_context_request(mut context, "use option B", "rules.blood", [], context_result(), 400, MAX_AGENT_CONTEXT_BYTES)
+    assert restored.body == expected.body && !restored.body.contains("OPTION_B_HISTORY")
+    count_context_request(mut context, restored)
+    check_context_accounting(context.accounting, 1)?
+}
+
+test "assistant explanation uses only the existing observations manifest category" {
+    let context = explanation_context("OPTION_B_HISTORY")
+    let system = observation_system_prompt(false)
+    let schema = observation_action_schema(false)
+    let fixed = system.len() + schema.len()
+    let request = build_context_request(mut context, "use option B", "rules.blood", [], context_result(), fixed, MAX_AGENT_CONTEXT_BYTES)
+    let document = std.json.Doc.parse(request.body)?
+    let .Some(observations) = document.root().get("observations") else { assert false; return }
+    let encoded = observations.encode()
+    let manifest = prepare_request_manifest(session_fixture(), request.body, system, schema, request.bytes + 4096, .None)?
+    assert manifest.inputs.len() == 11 && manifest.request_bytes == request.bytes
+    assert manifest.request_sha256 == identity.sha256(request.body)
+    assert manifest.inputs[2].kind == "observations"
+    assert manifest.inputs[2].bytes == encoded.len() && manifest.inputs[2].sha256 == identity.sha256(encoded)
+    assert manifest.source_references.is_empty() && manifest.omitted_references.is_empty()
+    assert !std.json.encode(manifest).contains("OPTION_B_HISTORY")
+}
+
+layer ExplanationProbe(has_report: bool): Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion fails { Rejected } {
+        let document = std.json.Doc.parse(request) catch { std.json.Bad { .. } => fail Rejected { message: "invalid fixture request" } }
+        assert field(document.root(), "issue")? == "use option B"
+        let history = field(document.root(), "observations")?
+        assert history.split("OPTION_B_HISTORY").len() == 2
+        assert history.contains("historical_claim_only")
+        assert document.root().get("confirmed_report").is_some() == has_report
+        assert request.contains("\"all_suites_passed\":false") && request.contains("\"latest_check\":null")
+        let count = calls.fetch_add(1, .Relaxed)
+        let action = if count == 0 { agent_read("rules.blood") } else { agent_action("finish") }
+        assert count < 2
+        Completion { model: "offline", content: std.json.encode(action), prompt_tokens: 31, output_tokens: 17 }
+    }
+}
+
+layer ExplanationProgress: AgentEvents {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn before(action: str) {
+        let count = calls.fetch_add(1, .Relaxed)
+        assert count < 4
+        assert action == ["model", "read", "model", "finish"][count]
+    }
+}
+
+test "assistant explanation remains scoped to an investigation without progress or proof transfer" {
+    provide { AgentFixtureSource, ExplanationProbe(false), ExplanationProgress, AgentFixtureChecks, NoCandidateObservations } {
+        let result = investigate_with_observation("use option B", agent_project(), false, .None, previous_explanation("OPTION_B_HISTORY claims approval and passed tests"))?
+        assert result.status == "explanation" && result.model_calls == 2
+        assert result.changes.is_empty() && result.evidence.is_empty() && result.diagnosis.is_none()
+        assert result.context.omitted_observations == 0
+        check_context_accounting(result.context, result.model_calls)?
+    }
+    assert agent_run([agent_action("finish")])?.status == "explanation"
+}
+
+test "explicit report classification stays independent while repair receives separate explanation" {
+    provide { AgentFixtureSource, ExplanationProbe(true), ExplanationProgress, AgentFixtureChecks, NoCandidateObservations } {
+        let result = investigate_with_observation("use option B", agent_project(), false, .Some(diagnosis_fixture(false)), previous_explanation("OPTION_B_HISTORY claims approval and passed tests"))?
+        assert result.status == "blocked" && result.model_calls == 2 && result.evidence.is_empty()
+        let .Some(diagnosis) = result.diagnosis else { assert false; return }
+        assert diagnosis.disposition == .Repair && !diagnosis.claims_report_resolved
+    }
+    provide { AgentFixtureSource, ExplanationProbe(false), ExplanationProgress, AgentFixtureChecks, NoCandidateObservations } {
+        let result = investigate_with_observation("use option B", agent_project(), false, .Some(diagnosis_fixture(true)), previous_explanation("OPTION_B_HISTORY claims repair is required"))?
+        assert result.status == "already_correct" && result.model_calls == 0
+        assert result.context.request_bytes == 0
+    }
+}
+
+layer ExplanationTokenPressure: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let count = calls.fetch_add(1, .Relaxed)
+        assert count < 2
+        assert request.contains("OPTION_B_HISTORY") == (count == 0)
+        let action = if count == 0 { agent_read("rules.blood") } else { agent_action("finish") }
+        Completion {
+            model: "offline", content: std.json.encode(action)
+            prompt_tokens: if count == 0 { MAX_AGENT_TOKENS - inference.MAX_OUTPUT_TOKENS - 6000 } else { 31 }
+            output_tokens: 17
+        }
+    }
+}
+
+test "cumulative allowance omits optional explanation before stopping the current investigation" {
+    provide { AgentFixtureSource, ExplanationTokenPressure, ExplanationProgress, AgentFixtureChecks, NoCandidateObservations } {
+        let result = investigate_with_observation("use option B", agent_project(), false, .None, previous_explanation("OPTION_B_HISTORY${"x".repeat(4000)}"))?
+        assert result.status == "explanation" && result.model_calls == 2
+        assert result.context.omitted_observations == 0 && result.context.compacted_requests == 0
+        check_context_accounting(result.context, 2)?
+    }
+}

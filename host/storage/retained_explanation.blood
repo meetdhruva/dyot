@@ -1,0 +1,42 @@
+namespace sessionstore
+
+pub struct RetainedInput { instructions: Vec<runtime.OwnerInstruction>, previous: Option<runtime.AssistantExplanation> }
+
+priv fn explanation_offer(body: str) -> runtime.ProjectOffer fails { runtime.Rejected } {
+    let doc = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: 16, surrogates: .Reject }) catch { _ => fail runtime.Rejected { message: "previous explanation is unavailable" } }
+    let offer = doc.decode<runtime.ProjectOffer>() catch { _ => fail runtime.Rejected { message: "previous explanation is unavailable" } }
+    if body != std.json.encode(offer) { error("previous explanation is unavailable")? }
+    move offer
+}
+
+priv fn previous_explanation(mut db: bsqlite.Database, current: runtime.SessionState, entries: Vec<runtime.SessionEntry>, route: Option<runtime.Attribution>, scope_limit: u64) -> Option<runtime.AssistantExplanation>
+    needs { std.sys.Fs } fails { runtime.Rejected }
+{
+    let .Some(source) = runtime.explanation_source(current, entries, route) else { return .None }
+    let offer = explanation_offer(recorded(mut db, source.offer_sha256)?)?
+    let manifest = runtime.read_request_manifest(recorded(mut db, source.manifest_sha256)?)?
+    let used = scope_charge(mut db)?
+    let charged = runtime.session_charge(current)?
+    if used >= scope_limit || charged >= runtime.MAX_SESSION_TOKENS { return .None }
+    let shared = scope_limit - used
+    let session = runtime.MAX_SESSION_TOKENS - charged
+    source.select(offer, manifest, if shared < session { shared } else { session })?
+}
+
+pub fn read_retained_input(store: Store, expected: runtime.SessionState, route: Option<runtime.Attribution>) -> RetainedInput
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    let checkout = root_id(store.scope.root, false) catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "the checkout is unavailable" },
+        _ => ?
+    }
+    if checkout != store.scope.checkout { error("the checkout was replaced. Inspect prior work separately")? }
+    let current = current_owner_admission(mut db, expected, false)?
+    let capture = route.is_some() && runtime.can_recall_explanation(current)
+    let history = read_owner_history(mut db, current, capture)?
+    let _ = runtime.resolve_owner_instructions(current, history.instructions)?
+    let previous = previous_explanation(mut db, current, history.entries, route, store.scope.token_limit) catch { runtime.Rejected { .. } => .None }
+    RetainedInput { instructions: history.instructions.clone(), previous: move previous }
+}

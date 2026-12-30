@@ -173,6 +173,12 @@ pub fn admit(store: Store, writer: Writer, request: runtime.SessionRequest) -> r
     runtime.Admission { state: move state, replay: false }
 }
 
+priv fn scope_charge(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { runtime.Rejected } {
+    let total = number(query(mut db, "SELECT COALESCE(SUM(tokens),0) FROM objectives", [])?, 0)?
+    if total < 0 { error("the shared scope has insufficient tokens")? }
+    total.to_u64()
+}
+
 pub fn record(store: Store, expected: runtime.SessionState, event: runtime.SessionEvent, body: str = "") -> runtime.SessionState
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
 {
@@ -211,8 +217,7 @@ pub fn record(store: Store, expected: runtime.SessionState, event: runtime.Sessi
     stamp(mut state)?
     save_state(mut db, state)?
     if event is .Reserve(_) {
-        let total = number(query(mut db, "SELECT COALESCE(SUM(tokens),0) FROM objectives", [])?, 0)?
-        if total < 0 || total.to_u64() > store.scope.token_limit { error("the shared scope has insufficient tokens")? }
+        if scope_charge(mut db)? > store.scope.token_limit { error("the shared scope has insufficient tokens")? }
     }
     commit_event(mut db, state, false)?
     move state

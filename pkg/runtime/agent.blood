@@ -111,14 +111,14 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs, report: Op
     provide { NoCandidateObservations } { investigate_with_observation(instruction, project, false, report)? }
 }
 
-pub fn investigate_with_observation(instruction: str, project: identity.ProjectInputs, observation_allowed: bool, report: Option<DiagnosisReport> = .None)
+pub fn investigate_with_observation(instruction: str, project: identity.ProjectInputs, observation_allowed: bool, report: Option<DiagnosisReport> = .None, previous: Option<AssistantExplanation> = .None)
     -> AgentResult needs { Source, Model, Checks, AgentEvents, CandidateObservations } fails { Rejected }
 {
-    if report is .Some(confirmed) { return investigate_report(instruction, project, confirmed, observation_allowed)? }
-    investigate_context(instruction, project, .None, observation_allowed)?
+    if report is .Some(confirmed) { return investigate_report(instruction, project, confirmed, observation_allowed, previous)? }
+    investigate_context(instruction, project, .None, observation_allowed, previous)?
 }
 
-priv fn investigate_context(instruction: str, project: identity.ProjectInputs, report: Option<DiagnosisReport>, observation_allowed: bool)
+priv fn investigate_context(instruction: str, project: identity.ProjectInputs, report: Option<DiagnosisReport>, observation_allowed: bool, previous: Option<AssistantExplanation>)
     -> AgentResult needs { Source, Model, Checks, AgentEvents, CandidateObservations } fails { Rejected }
 {
     validate_text(instruction, MAX_TASK_BYTES)?
@@ -130,13 +130,19 @@ priv fn investigate_context(instruction: str, project: identity.ProjectInputs, r
     let rejected_patches = Map.new<str, str>()
     let duplicate_recovery_used = false
     let recheck_used = false
-    let context = AgentContext { confirmed_report: report.clone() }
+    let context = AgentContext { confirmed_report: report.clone(), assistant_explanation: assistant_explanation_context(previous) }
+    let input_allowance = if previous is .Some(answer) { answer.input_allowance } else { MAX_AGENT_TOKENS }
     let observed: Set<str> = Set.new()
     let map = ""
     for file in project.files { map.push("${file.path}\n") }
     let fixed_bytes = observation_system_prompt(observation_allowed).len() + observation_action_schema(observation_allowed).len()
     while result.model_calls < MAX_AGENT_CALLS {
         let request = build_context_request(mut context, instruction, map, read_paths, result, fixed_bytes, MAX_AGENT_CONTEXT_BYTES)
+        let estimated = result.prompt_tokens + result.output_tokens + request.bytes
+        if !context.assistant_explanation.is_empty() && (estimated > input_allowance || estimated + inference.MAX_OUTPUT_TOKENS > MAX_AGENT_TOKENS) {
+            context.assistant_explanation = ""
+            request = build_context_request(mut context, instruction, map, read_paths, result, fixed_bytes, MAX_AGENT_CONTEXT_BYTES)
+        }
         if !request.fits {
             result.summary = "Context byte limit reached by required task, candidate, evidence and omission references before dispatch"
             break

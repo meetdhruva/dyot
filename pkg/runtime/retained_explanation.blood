@@ -1,0 +1,94 @@
+namespace runtime
+
+pub struct ExplanationSource {
+    offer_sha256: str
+    manifest_sha256: str
+    priv reservation: SessionState
+    priv destination: Attribution
+    priv completed: AssistantExplanation
+    priv calls: u64
+}
+
+pub fn can_recall_explanation(current: SessionState) -> bool {
+    current.revision > 1 && current.parent_id.is_empty() && current.supersedes_revision == 0 &&
+    current.status == "running" && !current.stopped && current.pending.is_empty() && current.disclosure.is_some()
+}
+
+priv fn explanation_activity(activity: str) -> bool {
+    match activity {
+        "received" | "list" | "read" | "search" | "inspect" | "thinking" | "locate" | "finish" => true,
+        _ => false
+    }
+}
+
+priv fn same_explanation_route(left: Attribution, right: Attribution) -> bool {
+    left.connection == right.connection && left.provider == right.provider && left.protocol == right.protocol && left.requested_model == right.requested_model && left.thinking == right.thinking
+}
+
+pub fn explanation_source(current: SessionState, entries: Vec<SessionEntry>, route: Option<Attribution>) -> Option<ExplanationSource> {
+    let .Some(destination) = route else { return .None }
+    let .Some(disclosure) = current.disclosure else { return .None }
+    if !can_recall_explanation(current) || destination.provider != disclosure.provider || destination.connection != disclosure.connection { return .None }
+    let admission = 0u64
+    for index in 0..entries.len() {
+        if entries[index].revision == current.revision && entries[index].activity == "admitted" { admission = index }
+    }
+    if admission == 0 { return .None }
+    let completed = entries[admission - 1]
+    if completed.revision != current.revision - 1 || completed.activity != "completed" || completed.status != "explanation" || !completed.pending.is_empty() || completed.held_tokens != 0 || !completed.save_sha256.is_empty() || !completed.report_sha256.is_empty() || !completed.candidate_observation_sha256.is_empty() || completed.disclosure != current.disclosure { return .None }
+    let source_admission = 0u64
+    let calls = 0u64
+    let total_calls = 0u64
+    let reservation = 0u64
+    for index in 0..admission {
+        let entry = entries[index]
+        if entry.activity == "requesting" { total_calls += 1 }
+        if entry.revision != completed.revision { continue }
+        if entry.request_id != completed.request_id || entry.attempt_id != completed.attempt_id || entry.disclosure != completed.disclosure || !entry.report_sha256.is_empty() || !entry.save_sha256.is_empty() || !entry.candidate_observation_sha256.is_empty() { return .None }
+        if entry.activity == "admitted" { source_admission = index }
+        else if entry.activity == "requesting" { calls += 1; reservation = index }
+        else if entry.activity == "completed" {
+            if index != admission - 1 { return .None }
+        } else if entry.status != "running" || !explanation_activity(entry.activity) { return .None }
+    }
+    if entries[source_admission].revision != completed.revision || entries[source_admission].activity != "admitted" || calls == 0 || total_calls != current.model_calls || reservation + 3 != admission - 1 { return .None }
+    let held = entries[reservation]
+    let received = entries[reservation + 1]
+    let finished = entries[reservation + 2]
+    if finished.activity != "finish" || finished.status != "running" || !finished.pending.is_empty() || finished.held_tokens != 0 || finished.request_manifest_sha256 != completed.request_manifest_sha256 { return .None }
+    if held.pending != "model" || held.held_tokens == 0 || held.status != "running" || received.activity != "received" || !received.pending.is_empty() || received.held_tokens != 0 || received.observed_usage.is_none() || held.request_manifest_sha256 != completed.request_manifest_sha256 || received.request_manifest_sha256 != completed.request_manifest_sha256 { return .None }
+    let reservation_state = current.clone()
+    reservation_state.attempt_id = completed.attempt_id.clone()
+    reservation_state.request_id = completed.request_id.clone()
+    reservation_state.revision = completed.revision
+    reservation_state.sequence = held.sequence
+    reservation_state.model_calls = total_calls
+    reservation_state.held_tokens = held.held_tokens
+    reservation_state.allow_verifier_observation = false
+    reservation_state.report_sha256 = ""
+    .Some(ExplanationSource {
+        offer_sha256: completed.review_sha256.clone()
+        manifest_sha256: completed.request_manifest_sha256.clone()
+        reservation: move reservation_state, destination: destination.clone(), calls
+        completed: AssistantExplanation { revision: completed.revision, sequence: completed.sequence, text: completed.summary.clone() }
+    })
+}
+
+pub fn ExplanationSource.select(source: ExplanationSource, offer: ProjectOffer, manifest: RequestManifest, available_tokens: u64 = MAX_SESSION_TOKENS) -> Option<AssistantExplanation> fails { Rejected } {
+    if offer.status != "explanation" || offer.summary != source.completed.text || offer.model_calls != source.calls { return .None }
+    if offer.review.is_some() || offer.diagnosis.is_some() || offer.model_failure.is_some() ||
+       offer.required_verifier.is_some() || !offer.approval_sha256.is_empty() { return .None }
+    if !valid_assistant_explanation(source.completed) { return .None }
+    check_context_accounting(offer.context, offer.model_calls)?
+    let .Some(source_route) = offer.route else { return .None }
+    if !same_explanation_route(source_route, source.destination) || offer.model != source_route.requested_model { return .None }
+    let .Some(manifest_route) = manifest.route else { return .None }
+    if std.json.encode(source_route) != std.json.encode(manifest_route) || manifest.allow_verifier_observation ||
+       manifest.baseline_sha256 != source.reservation.baseline_sha256 || manifest.reservation_sequence != source.reservation.sequence ||
+       manifest.ordinal != source.reservation.model_calls { return .None }
+    validate_request_manifest(manifest, source.reservation, true)?
+    if available_tokens <= source.destination.max_output_tokens { return .None }
+    let answer = source.completed.clone()
+    answer.input_allowance = available_tokens - source.destination.max_output_tokens
+    .Some(move answer)
+}

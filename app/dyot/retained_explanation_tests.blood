@@ -1,0 +1,102 @@
+namespace dyot
+
+priv fn option_route() -> runtime.Attribution {
+    runtime.Attribution {
+        connection: "work", provider: "example-host", protocol: "messages"
+        requested_model: "offline", thinking: "high", max_output_tokens: 1024, catalog: "bundled"
+    }
+}
+
+priv fn check_option_request(request: str, follow_up: bool, available: bool) fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(request))
+    let issue = root.field("issue")?.as_str()?
+    let observations = root.field("observations")?.as_str()?
+    assert issue.contains("Compare alternatives") && issue.contains("Use option B") == follow_up
+    assert !issue.contains("reserve-a-seat")
+    assert observations.contains("assistant_continuity") == available
+    assert request.contains("reserve-a-seat") == available
+    assert root.field("latest_check")?.kind()? == .Null && !root.field("all_suites_passed")?.as_bool()?
+}
+
+layer OptionProbe(follow_up: bool, withhold: bool, available: bool): SessionInference {
+    fn attribution() -> Option<runtime.Attribution> { .Some(option_route()) }
+
+    fn validate(instruction: str) fails { runtime.Rejected } {
+        if withhold && instruction.contains("reserve-a-seat") { fail runtime.Rejected { message: "local refusal" } }
+    }
+
+    fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
+        check_option_request(request, follow_up, available) catch {
+            std.json.Bad { .. } => fail runtime.Rejected { message: "unreadable option request" }
+        }
+        let action = runtime.AgentAction {
+            op: "finish", path: "", text: "", before: "", after: "", tests: "", start_line: 0, line_count: 0
+            summary: if !follow_up { "Option A is walk-in. Option B is reserve-a-seat." } else if !available { "Please restate option B." } else { "Option B reserves a seat." }
+        }
+        SessionReply {
+            usage: inference.TokenUsage { input_tokens: 11, output_tokens: 5 }
+            completion: .Ok(runtime.Completion {
+                content: std.json.encode(action), model: "offline", prompt_tokens: 11, output_tokens: 5, route: .Some(option_route())
+            })
+        }
+    }
+}
+
+test "a reopened investigation carries one permitted explanation only when the reservation fits" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, QuietProgress } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "options-project")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "options-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(root)?
+        let paths = fixture_editor_paths(root, scratch)?
+        let full = 0u64
+        let required = 0u64
+        for name in ["visible", "withheld", "exact", "omit", "required", "blocked"] {
+            let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "options-records")?
+            defer std.os.remove_all(records)?
+            let withhold = name == "withheld"
+            let available = name == "visible" || name == "exact"
+            let limit = match name {
+                "exact" => full, "omit" => full - 1, "required" => required, "blocked" => required - 1,
+                _ => runtime.MAX_SESSION_TOKENS
+            }
+            let store = sessionstore.initialize(records, root, limit)?
+            let request = runtime.SessionRequest {
+                kind: .Investigate, scope: store.scope.scope.clone(), request_id: "first-$name", input_sha256: identity.sha256("first-$name")
+                route: "same", disclosure: .Some(runtime.DisclosureRoute { connection: "work", provider: "example-host" })
+                task: "Compare alternatives", read_only: true
+            }
+            let sibling = request.clone()
+            sibling.request_id = "independent"
+            sibling.input_sha256 = identity.sha256("independent")
+            let other = provide { OptionProbe(false, false, false) } { investigate_session(store, paths, sibling, 1024)? }
+            assert other.state.status == "explanation"
+            let first = provide { OptionProbe(false, false, false) } { investigate_session(store, paths, request, 1024)? }
+            assert first.state.status == "explanation" && first.state.summary.contains("reserve-a-seat")
+            request.objective_id = first.state.objective_id.clone()
+            request.expected_revision = first.state.revision
+            request.request_id = "second-$name"
+            request.input_sha256 = identity.sha256("second-$name")
+            request.task = "Use option B"
+            let reopened = sessionstore.open(records)?
+            let second = provide { OptionProbe(true, withhold, available) } { investigate_session(reopened, paths, request, 1024)? }
+            let view = session_view(reopened, second.state, "resume", false)?
+            if name == "blocked" {
+                assert second.state.status == "blocked" && second.state.model_calls == 1
+                assert second.state.summary.contains("insufficient tokens") && view.request_manifests.len() == 1
+                continue
+            }
+            assert view.request_manifests.len() == 2
+            let charged = runtime.session_charge(other.state)? + runtime.session_charge(first.state)?
+            let total = charged + view.request_manifests[1].reserved_tokens
+            if name == "visible" { full = total }
+            if withhold { required = total; assert required < full }
+            assert total == if available { full } else { required }
+            assert second.state.status == "explanation" && second.state.model_calls == 2 && second.state.prompt_tokens == 22
+            assert second.state.read_only && second.state.approval_sha256.is_empty() && !second.state.allow_verifier_observation
+            assert second.state.summary == if !available { "Please restate option B." } else { "Option B reserves a seat." }
+            assert !std.json.encode(second.state).contains("reserve-a-seat")
+        }
+    }
+}
