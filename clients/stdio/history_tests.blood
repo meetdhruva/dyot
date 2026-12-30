@@ -201,3 +201,24 @@ test "withdrawn history authority invalidates an approved publication before the
         }
     }
 }
+
+
+test "resume accepts a declared incomplete transcript without replaying its visible fragments" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory("incomplete"), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+        run_history_input(load_record("session/resume"))?
+        let output = std.sys.Stdio.Capture.stdout_text()?
+        assert output.contains("\"id\":2,\"result\":{}") && !output.contains("session/update")
+        assert !std.sys.Stdio.Capture.stderr_text()?.contains("admitted")
+    }
+}
+
+
+test "resume still refuses malformed or withdrawn editor history" {
+    for mode in ["malformed", "revoked"] {
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, BufferedInput, std.tasks.PoolTasks, FixtureHistory(mode), ContextEcho, HistoryApproval = NoHistoryWork, HistoryConfirmation = NoHistoryWork } {
+            run_history_input(load_record("session/resume"))?
+            let output = std.sys.Stdio.Capture.stdout_text()?
+            assert output.contains("\"error\":") && !output.contains("session/update")
+        }
+    }
+}

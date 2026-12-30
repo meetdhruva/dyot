@@ -35,8 +35,10 @@ priv fn history_request(mut adapter: Adapter, method: str, params: std.json.DocN
     let .Some(session_id) = get_string(params, "sessionId") else { return .Reply(encode_error(id, -32602, "Missing sessionId")) }
     if !cwd.starts_with("/") || cwd.contains("\u{0}") || !valid_history_id(session_id) { return .Reply(encode_error(id, -32602, "Invalid session binding")) }
     if params.get("mcpServers") is .Some(servers) {
-        if !(method == "session/resume" && servers.is_null()) && (!servers.is_array() || servers.len() != 0) { return .Reply(encode_error(id, -32602, "Only empty mcpServers are supported")) }
-    } else if method == "session/load" { return .Reply(encode_error(id, -32602, "Missing mcpServers")) }
+        if !(method == "session/resume" && servers.is_null() && adapter.attachment.is_none()) {
+            validate_attachments(servers, adapter.attachment) catch { AttachmentError { message } => return .Reply(encode_error(id, -32602, message)) }
+        }
+    } else if method == "session/load" || adapter.attachment.is_some() { return .Reply(encode_error(id, -32602, "Provide the selected mcpServers descriptor again")) }
     if nonempty_history_array(params, "additionalDirectories") || has_value(params, "systemPrompt") || nonempty_history_array(params, "configOptions") {
         return .Reply(encode_error(id, -32602, "Only the preauthorized root and empty mcpServers are supported"))
     }

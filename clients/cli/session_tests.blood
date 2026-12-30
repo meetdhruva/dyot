@@ -157,6 +157,11 @@ test "terminal and persistent editor launches validate their own controls" {
     acp[0] = "acp"
     acp.push("--agent")
     assert parse(acp)?.mode == .Acp
+    let offline_editor = omit_session_flag(acp, "--key-fd")
+    assert parse(offline_editor)?.key_fd == -1
+    offline_editor.push("--read-only")
+    assert parse(offline_editor)?.read_only
+    assert (try parse(set_session_flag(acp, "--catalog", "live"))).is_err()
     assert (try parse(omit_session_flag(acp, "--scope"))).is_err()
     let legacy = omit_session_flag(session_solve_args(), "--session-dir")
     assert (try parse(legacy)).is_err()

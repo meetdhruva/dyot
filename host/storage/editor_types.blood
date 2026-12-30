@@ -1,0 +1,105 @@
+namespace sessionstore
+
+pub const MAX_EDITOR_UPDATES: u64 = 2048
+pub const MAX_EDITOR_BYTES: u64 = 8388608
+
+@derive(std.Json, Eq)
+pub struct EditorAttachment { selection_sha256: str = "", descriptor_sha256: str = "" }
+
+@derive(std.Json)
+pub struct EditorSession {
+    session_id: str
+    root: str
+    objective_id: str = ""
+    attempt_id: str = ""
+    revision: u64 = 0
+    model_json: str = "null"
+    attachment: EditorAttachment = EditorAttachment {}
+    ordinal: u64 = 0
+    updated_ms: u64 = 0
+    count: u64 = 0
+    bytes: u64 = 0
+    chain: str
+    complete: bool = true
+}
+
+pub struct EditorPage { sessions: Vec<EditorSession>, next_cursor: str = "" }
+pub struct EditorRecord { session: EditorSession, updates: Vec<str> }
+
+priv fn editor_origin(store: Store, session_id: str) -> str {
+    identity.sha256("dyot.editor.v1\n${store.scope.scope}\n$session_id\n${store.scope.root}")
+}
+
+priv fn editor_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { runtime.Rejected } {
+    exec(mut db, "CREATE TABLE IF NOT EXISTS editor_sessions(ordinal INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, object TEXT NOT NULL)")?
+    exec(mut db, "CREATE TABLE IF NOT EXISTS editor_updates(session TEXT NOT NULL REFERENCES editor_sessions(id), sequence INTEGER NOT NULL, body TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(session,sequence))")?
+}
+
+priv fn editor_exists(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { runtime.Rejected } {
+    !query(mut db, "SELECT name FROM sqlite_schema WHERE type='table' AND name='editor_sessions'", [])?.is_empty()
+}
+
+priv fn editor_load(mut db: bsqlite.Database, store: Store, session_id: str) -> EditorSession needs { std.sys.Fs } fails { runtime.Rejected } {
+    if editor_exists(mut db)? {
+        let rows = query(mut db, "SELECT object, ordinal FROM editor_sessions WHERE id=?", [string(session_id)])?
+        if !rows.is_empty() {
+            let object = text(rows, 0, 0)?
+            let session = std.json.decode<EditorSession>(object) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "invalid editor conversation" } }
+            let ordinal = number(rows, 1)?
+            if session.session_id != session_id || session.root != store.scope.root || ordinal <= 0 || session.ordinal != ordinal.to_u64() || session.count > MAX_EDITOR_UPDATES || session.bytes > MAX_EDITOR_BYTES || !identity.is_sha256(session.chain) {
+                error("the editor conversation binding is invalid")?
+            }
+            return move session
+        }
+    }
+    let rows = query(mut db, "SELECT state, id, session_id FROM objectives WHERE session_id=?", [string(session_id)])?
+    if rows.len() != 1 { error("unknown conversation in this scope")? }
+    let state = decode_state(rows, 0)?
+    EditorSession { session_id: session_id.clone(), root: store.scope.root.clone(), objective_id: state.objective_id.clone(), attempt_id: state.attempt_id.clone(), revision: state.revision, updated_ms: state.updated_ms, chain: editor_origin(store, session_id), complete: false }
+}
+
+priv fn editor_current(mut db: bsqlite.Database, session: EditorSession) -> EditorSession needs { std.sys.Fs } fails { runtime.Rejected } {
+    if session.objective_id.is_empty() { return session.clone() }
+    let state = load(mut db, session.objective_id)?
+    if state.session_id != session.session_id { error("conversation no longer belongs to this objective")? }
+    let current = session.clone()
+    if state.attempt_id != session.attempt_id || state.revision != session.revision { current.complete = false }
+    current.attempt_id = state.attempt_id.clone()
+    current.revision = state.revision
+    current.updated_ms = state.updated_ms
+    move current
+}
+
+priv fn editor_match(session: EditorSession, expected: EditorSession) fails { runtime.Rejected } {
+    if session.session_id != expected.session_id || session.root != expected.root || session.objective_id != expected.objective_id || session.attempt_id != expected.attempt_id || session.revision != expected.revision {
+        error("the editor conversation changed. Reload before continuing")?
+    }
+}
+
+priv fn editor_write(mut db: bsqlite.Database, session: EditorSession) needs { std.sys.Fs } fails { runtime.Rejected } {
+    write_row(mut db, "UPDATE editor_sessions SET object=? WHERE id=? AND ordinal=?", [string(std.json.encode(session)), string(session.session_id), .Int(session.ordinal.to_i64())])?
+}
+
+priv fn editor_insert(mut db: bsqlite.Database, session: EditorSession) -> EditorSession needs { std.sys.Fs } fails { runtime.Rejected } {
+    editor_schema(mut db)?
+    let next = number(query(mut db, "SELECT COALESCE(MAX(ordinal),0)+1 FROM editor_sessions", [])?, 0)?
+    if next <= 0 || next.to_u64() > runtime.MAX_EXACT_INTEGER { error("conversation identifier exhausted")? }
+    let inserted = session.clone()
+    inserted.ordinal = next.to_u64()
+    write_row(mut db, "INSERT INTO editor_sessions(ordinal,id,object) VALUES(?,?,?)", [.Int(next), string(inserted.session_id), string(std.json.encode(inserted))])?
+    move inserted
+}
+
+priv fn editor_append(mut db: bsqlite.Database, mut session: EditorSession, update: str) needs { std.sys.Fs, std.sys.Clock } fails { runtime.Rejected } {
+    if update.is_empty() || update.len() > 4193280 || session.count >= MAX_EDITOR_UPDATES || update.len() > MAX_EDITOR_BYTES - session.bytes { error("editor transcript limit reached. Inspect local work before creating another conversation")? }
+    let _ = std.json.Doc.parse(update) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "invalid visible conversation item" } }
+    let next = session.count + 1
+    let digest = identity.sha256("${session.chain}\n$next\n$update")
+    write_row(mut db, "INSERT INTO editor_updates(session,sequence,body,digest) VALUES(?,?,?,?)", [string(session.session_id), .Int(next.to_i64()), string(update), string(digest)])?
+    session.count = next
+    session.bytes += update.len()
+    session.chain = digest
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { error("invalid wall clock")? }
+    session.updated_ms = now.to_u64() / 1000000
+}

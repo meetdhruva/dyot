@@ -1,0 +1,166 @@
+namespace dyot
+
+@derive(std.Json)
+priv struct StoredEditorChoice { model: str, thinking: str }
+
+priv fn encode_editor_choice(choice: Option<acp.ModelChoice>) -> str {
+    let saved: Option<StoredEditorChoice> = if choice is .Some(picked) { .Some(StoredEditorChoice { model: picked.model.clone(), thinking: picked.thinking.clone() }) } else { .None }
+    std.json.encode(saved)
+}
+
+priv fn decode_editor_choice(text: str) -> Option<acp.ModelChoice> fails { acpstdio.PromptError } {
+    let saved = std.json.decode<Option<StoredEditorChoice>>(text) catch { std.json.Bad { .. } => fail acpstdio.PromptError { message: "The saved model selection is invalid." } }
+    if saved is .Some(picked) { .Some(acp.ModelChoice { model: picked.model.clone(), thinking: picked.thinking.clone() }) } else { .None }
+}
+
+pub shareable service EditorRoute {
+    fn describe(choice: Option<acp.ModelChoice>) -> str fails { acpstdio.PromptError }
+    fn output_limit(choice: Option<acp.ModelChoice>) -> u64 fails { acpstdio.PromptError }
+    fn validate(task: str) fails { acpstdio.PromptError }
+    fn exchange(choice: Option<acp.ModelChoice>, request: str) -> SessionReply fails { runtime.Rejected }
+}
+
+priv fn ready_editor_connection(connection: Option<inferencehttp.Session>) -> inferencehttp.Session fails { acpstdio.PromptError } {
+    let .Some(session) = connection else { fail acpstdio.PromptError { message: "This editor can inspect history. Supply the selected account's descriptor to begin a new turn." } }
+    session.clone()
+}
+
+priv fn select_editor_turn(connection: Option<inferencehttp.Session>, selectable: bool, choice: Option<acp.ModelChoice>) -> inferencehttp.Session fails { acpstdio.PromptError } {
+    if choice.is_some() != selectable { fail acpstdio.PromptError { message: "Invalid model selection for this connection." } }
+    let session = ready_editor_connection(connection)?
+    if choice is .Some(picked) { editor_session(session, picked)? } else { move session }
+}
+
+layer HostedEditorRoute(connection: Option<inferencehttp.Session>, selectable: bool): EditorRoute
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    fn describe(choice: Option<acp.ModelChoice>) -> str fails { acpstdio.PromptError } {
+        selection_label(select_editor_turn(connection, selectable, choice)?.selection())
+    }
+    fn output_limit(choice: Option<acp.ModelChoice>) -> u64 fails { acpstdio.PromptError } {
+        select_editor_turn(connection, selectable, choice)?.selection().output_limit()
+    }
+    fn validate(task: str) fails { acpstdio.PromptError } {
+        let session = ready_editor_connection(connection)?
+        validate_private_task(session, task) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+    }
+    fn exchange(choice: Option<acp.ModelChoice>, request: str) -> SessionReply fails { runtime.Rejected } {
+        let turn = select_editor_turn(connection, selectable, choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
+        provide { QuietTransfers } {
+            provide { UseHostedSession(turn) } { SessionInference.exchange(request)? }
+        }
+    }
+}
+
+priv fn editor_context(session: sessionstore.EditorSession) -> acpstdio.HistoryContext {
+    acpstdio.HistoryContext { session_id: session.session_id.clone(), objective_id: session.objective_id.clone(), attempt_id: session.attempt_id.clone(), revision: session.revision, cwd: session.root.clone(), attachment_binding: acp.AttachmentBinding { selection_sha256: session.attachment.selection_sha256.clone(), descriptor_sha256: session.attachment.descriptor_sha256.clone() } }
+}
+
+priv fn editor_expected(store: sessionstore.Store, context: acpstdio.HistoryContext) -> sessionstore.EditorSession
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    let record = sessionstore.editor_restore(store, context.session_id)?
+    let current = record.session.clone()
+    if context != editor_context(current) { fail runtime.Rejected { message: "the editor context changed. Reload this conversation" } }
+    move current
+}
+
+priv fn editor_task(blocks: Vec<acp.Block>, root: str, project: identity.ProjectInputs) -> str fails { acpstdio.PromptError } {
+    let task = ""
+    for block in blocks {
+        match block {
+            .Text(text) => { if !task.is_empty() { task.push("\n") }; task.push(text) },
+            .ResourceLink { uri, .. } => {
+                let prefix = "file://$root/"
+                if !uri.starts_with(prefix) { fail acpstdio.PromptError { message: "Attach only saved files inside the selected project." } }
+                let path = uri[prefix.len()..uri.len()]
+                if !domain.is_project_path(path) { fail acpstdio.PromptError { message: "The attachment path is ambiguous or unavailable." } }
+                let found = false
+                for file in project.files { if file.path == path { found = true } }
+                if !found { fail acpstdio.PromptError { message: "The attachment is not a declared project input." } }
+                task.push("\nAttached saved project file ${std.json.encode(path)}.")
+            }
+        }
+        if task.len() > runtime.MAX_TASK_BYTES { fail acpstdio.PromptError { message: "Limit the task and attachment references to ${runtime.MAX_TASK_BYTES} bytes." } }
+    }
+    if task.trim().is_empty() { fail acpstdio.PromptError { message: "Provide a text task." } }
+    move task
+}
+
+layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_only: bool, attachment: sessionstore.EditorAttachment): acpstdio.History
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, EditorRoute, acpstdio.Attachments }
+{
+    fn create(cwd: str) -> acpstdio.HistoryContext fails { acpstdio.PromptError } {
+        if cwd != store.scope.root { fail acpstdio.PromptError { message: "Choose this scope's original project." } }
+        authorize_editor_attachment(attachment)?
+        let created = sessionstore.editor_create(store, attachment) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        editor_context(created)
+    }
+    fn list(cwd: Option<str>, cursor: Option<str>) -> acpstdio.HistoryPage fails { acpstdio.PromptError } {
+        if cwd.is_some() && cwd != .Some(store.scope.root.clone()) { return acpstdio.HistoryPage { sessions: [] } }
+        authorize_editor_attachment(attachment)?
+        let marker = match cursor { .Some(value) => value.clone(), .None => "" }
+        let page = sessionstore.editor_page(store, marker) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        let sessions: Vec<acpstdio.HistorySession> = []
+        for session in page.sessions {
+            if session.attachment != attachment { continue }
+            let title = if session.objective_id.is_empty() { "New conversation" } else {
+                let state = sessionstore.show(store, session.objective_id) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+                state.task.clone()
+            }
+            sessions.push(acpstdio.HistorySession { session_id: session.session_id.clone(), cwd: session.root.clone(), title })
+        }
+        acpstdio.HistoryPage { sessions: move sessions, next_cursor: page.next_cursor.clone() }
+    }
+    fn restore(session_id: str, cwd: str) -> acpstdio.HistoryRecord fails { acpstdio.PromptError } {
+        if cwd != store.scope.root { fail acpstdio.PromptError { message: "Choose this scope's original project." } }
+        let record = sessionstore.editor_restore(store, session_id) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        authorize_editor_attachment(attachment)?
+        if record.session.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment differs from this conversation. Restore its reviewed selection or create a new conversation." } }
+        let updates: Vec<acpstdio.HistoryItem> = []
+        for update in record.updates { updates.push(acpstdio.HistoryItem { session_update: update.clone() }) }
+        let choice = decode_editor_choice(record.session.model_json)?
+        acpstdio.HistoryRecord { context: editor_context(record.session), complete: record.session.complete, model_choice: move choice, updates: move updates }
+    }
+    fn authorize(context: acpstdio.HistoryContext) fails { acpstdio.PromptError } {
+        let current = editor_expected(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        authorize_editor_attachment(attachment)?
+        if current.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment changed." } }
+    }
+    fn admit(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> acpstdio.HistoryContext fails { acpstdio.PromptError } {
+        let current = editor_expected(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        authorize_editor_attachment(attachment)?
+        if current.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment changed." } }
+        let input = capture_inputs(paths) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        let task = editor_task(blocks, paths.root, input.files.manifest())?
+        EditorRoute.validate(task)?
+        let route = EditorRoute.describe(choice)?
+        let updates: Vec<str> = []
+        for item in acpstdio.user_history(blocks) { updates.push(item.session_update.clone()) }
+        EditorRoute.validate(std.json.encode(updates))?
+        try {
+            let writer = sessionstore.acquire(store)?
+            defer sessionstore.Writer.release(move writer)
+            let request = runtime.SessionRequest {
+                kind: .Investigate, scope: store.scope.scope.clone(), request_id: sessionstore.random_id()?
+                objective_id: current.objective_id.clone(), expected_revision: current.revision
+                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${encode_editor_choice(choice)}")
+                task, route, read_only, project_sha256: input.files.manifest().digest()
+            }
+            let admitted = sessionstore.editor_admit(store, writer, current, request, updates, encode_editor_choice(choice))?
+            editor_context(admitted.session)
+        } catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+    }
+    fn record(context: acpstdio.HistoryContext, update: acpstdio.HistoryItem) fails { acpstdio.PromptError } {
+        authorize_editor_attachment(attachment)?
+        try {
+            let current = editor_expected(store, context)?
+            sessionstore.editor_record(store, current, update.session_update)?
+        } catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+    }
+}
+
+
+priv fn authorize_editor_attachment(binding: sessionstore.EditorAttachment) needs { acpstdio.Attachments } fails { acpstdio.PromptError } {
+    acpstdio.authorize_attachment(acp.AttachmentBinding { selection_sha256: binding.selection_sha256.clone(), descriptor_sha256: binding.descriptor_sha256.clone() })?
+}

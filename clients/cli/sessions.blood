@@ -22,7 +22,7 @@ priv fn session_flag(mode: Mode, flag: str) -> bool {
         "--revision" => mode is .Run | .Solve | .Apply | .Recover | .Stop | .Fork,
         "--resume" => mode is .Run | .Solve | .Apply | .Recover | .Tui,
         "--json" => session_command(mode) || mode is .Run | .Solve | .Apply | .Recover,
-        "--read-only" => mode is .Run | .Solve,
+        "--read-only" => mode is .Run | .Solve | .Acp,
         _ => false
     }
 }
@@ -107,6 +107,7 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
     if options.mode == .Tui && options.scope.is_empty() { fail Invalid { message: "The terminal client requires --scope." } }
     if options.mode == .Tui && options.live_catalog { fail Invalid { message: "The terminal client requires the bundled model catalog." } }
     if options.mode == .Acp {
+        if options.live_catalog { fail Invalid { message: "Persistent ACP requires the bundled model catalog." } }
         if !options.agent || options.scope.is_empty() {
             fail Invalid { message: "Persistent ACP requires --agent and --scope." }
         }

@@ -1,0 +1,110 @@
+namespace sessionstore
+
+pub struct EditorAdmission { session: EditorSession, admission: runtime.Admission }
+
+priv fn editor_access(store: Store) needs { std.os.Libc } fails { runtime.Rejected } {
+    let current = root_id(store.scope.root, false) catch { std.os.Errno { .. } => fail runtime.Rejected { message: "the original checkout is unavailable" }, _ => ? }
+    if current != store.scope.checkout { error("the original checkout identity changed")? }
+}
+
+pub fn editor_create(store: Store, attachment: EditorAttachment = EditorAttachment {}) -> EditorSession
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
+{
+    if attachment.selection_sha256.is_empty() != attachment.descriptor_sha256.is_empty() || (!attachment.selection_sha256.is_empty() && (!identity.is_sha256(attachment.selection_sha256) || !identity.is_sha256(attachment.descriptor_sha256))) {
+        error("invalid verifier attachment identity")?
+    }
+    let writer = acquire(store)?
+    defer Writer.release(move writer)
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    let session_id = random_id()?
+    let session = editor_insert(mut db, EditorSession { session_id: session_id.clone(), root: store.scope.root.clone(), attachment: attachment.clone(), chain: editor_origin(store, session_id) })?
+    exec(mut db, "COMMIT")?
+    move session
+}
+
+pub fn editor_session(store: Store, session_id: str) -> EditorSession
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
+{
+    editor_access(store)?
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    editor_current(mut db, editor_load(mut db, store, session_id)?)?
+}
+
+pub fn editor_authorize(store: Store, expected: EditorSession)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
+{
+    editor_match(editor_session(store, expected.session_id)?, expected)?
+}
+
+pub fn editor_restore(store: Store, session_id: str) -> EditorRecord
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
+{
+    editor_access(store)?
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    let original = editor_load(mut db, store, session_id)?
+    let session = editor_current(mut db, original)?
+    let updates: Vec<str> = []
+    if original.ordinal == 0 { return EditorRecord { session: session.clone(), updates: move updates } }
+    let rows = query(mut db, "SELECT body, digest, sequence FROM editor_updates WHERE session=? ORDER BY sequence LIMIT 2049", [string(session_id)])?
+    if rows.len() != original.count { error("editor transcript is missing a retained item")? }
+    let hash = editor_origin(store, session_id)
+    let bytes = 0u64
+    for i in 0..rows.len() {
+        let body = text(rows, i, 0)?
+        let digest = text(rows, i, 1)?
+        let .Some(cell) = rows.cell(i, 2) else { error("missing conversation sequence")?; continue }
+        if cell.as_i64() != .Some((i + 1).to_i64()) || body.len() > MAX_EDITOR_BYTES - bytes { error("conversation sequence or size changed")? }
+        let actual = identity.sha256("$hash\n${i + 1}\n$body")
+        if actual != digest { error("editor transcript identity changed")? }
+        hash = actual
+        bytes += body.len()
+        updates.push(body)
+    }
+    if hash != original.chain || bytes != original.bytes { error("editor transcript checkpoint differs")? }
+    EditorRecord { session: session.clone(), updates: move updates }
+}
+
+pub fn editor_record(store: Store, expected: EditorSession, update: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
+{
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    let session = editor_current(mut db, editor_load(mut db, store, expected.session_id)?)?
+    editor_match(session, expected)?
+    if session.ordinal == 0 { error("admit this conversation before appending a visible response")? }
+    editor_append(mut db, mut session, update)?
+    editor_write(mut db, session)?
+    exec(mut db, "COMMIT")?
+}
+
+pub fn editor_admit(store: Store, writer: Writer, expected: EditorSession, request: runtime.SessionRequest, updates: Vec<str>, model_json: str) -> EditorAdmission
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { runtime.Rejected }
+{
+    check_writer(store, writer)?
+    runtime.check_request(store.scope, request)?
+    if updates.is_empty() || updates.len() > 128 || model_json.len() > 1024 { error("invalid editor admission size")? }
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    let session = editor_current(mut db, editor_load(mut db, store, expected.session_id)?)?
+    editor_match(session, expected)?
+    if lookup(mut db, request.request_id, request.input_sha256)? is .Some(previous) {
+        if previous.session_id != session.session_id { error("the request belongs to another conversation")? }
+        exec(mut db, "ROLLBACK")?
+        return EditorAdmission { session: session.clone(), admission: runtime.Admission { state: previous.clone(), replay: true } }
+    }
+    if request.objective_id != session.objective_id || request.expected_revision != session.revision { error("the requested objective has changed")? }
+    if session.ordinal == 0 { session = editor_insert(mut db, session)? }
+    let fresh = runtime.SessionIdentity { session_id: session.session_id.clone(), objective_id: random_id()?, attempt_id: random_id()? }
+    let state = admit_rows(mut db, store, request, fresh)?
+    session.objective_id = state.objective_id.clone()
+    session.attempt_id = state.attempt_id.clone()
+    session.revision = state.revision
+    session.model_json = model_json.clone()
+    for update in updates { editor_append(mut db, mut session, update)? }
+    editor_write(mut db, session)?
+    commit_event(mut db, state, true)?
+    EditorAdmission { session: move session, admission: runtime.Admission { state: move state, replay: false } }
+}

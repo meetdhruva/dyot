@@ -5,6 +5,7 @@ pub const MAX_HISTORY_BYTES: u64 = 8388608
 
 @derive(Eq)
 pub struct HistoryContext {
+    attachment_binding: acp.AttachmentBinding = acp.AttachmentBinding {}
     session_id: str
     objective_id: str = ""
     attempt_id: str = ""
@@ -114,8 +115,8 @@ priv fn valid_replay(item: HistoryItem) -> bool {
     kind == .Some("user_message_chunk") && content_type == .Some("resource_link") && acp.get_string(content, "uri").is_some() && acp.get_string(content, "name").is_some()
 }
 
-priv fn preflight(record: HistoryRecord, session_id: str, root: str) fails { PromptError } {
-    if !record.complete || record.context.session_id != session_id || record.context.cwd != root || record.updates.len() > MAX_HISTORY_ITEMS {
+priv fn preflight(record: HistoryRecord, session_id: str, root: str, replay: bool = true) fails { PromptError } {
+    if (replay && !record.complete) || record.context.session_id != session_id || record.context.cwd != root || record.updates.len() > MAX_HISTORY_ITEMS {
         fail PromptError { message: "Complete authorized session history is unavailable. Inspect local work or start a new session." }
     }
     let bytes = 0u64
@@ -167,7 +168,7 @@ priv fn restore_history(root: str, session_id: str, replay: bool, mut adapter: a
     needs { std.sys.Stdio, History } fails { std.sys.IoError, PromptError }
 {
     let record = History.restore(session_id, root)?
-    preflight(record, session_id, root)?
+    preflight(record, session_id, root, replay)?
     if !adapter.restore_model(record.model_choice) { fail PromptError { message: "The saved model selection is unavailable on this connection." } }
     History.authorize(record.context)?
     if replay {

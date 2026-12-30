@@ -5,6 +5,7 @@ struct InteractiveController {
     preview: Option<InteractiveSnapshot> = .None,
     preview_reference: str = "",
     preview_sequence: u64 = 0,
+    dispatch_sequence: u64 = 0,
     queued: Vec<str> = [],
     next_request: Option<InteractiveRequest> = .None,
     pending_route: str = "",

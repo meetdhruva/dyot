@@ -274,7 +274,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         }
         if hosted {
             if seen.contains("--port") { fail Invalid { message: "--port applies only to local model selection." } }
-            if !named && (!seen.contains("--provider") || (!seen.contains("--key-fd") && options.mode != .Tui)) { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
+            if !named && (!seen.contains("--provider") || (!seen.contains("--key-fd") && !can_open_history(options))) { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
         } else {
             if seen.contains("--thinking") || seen.contains("--max-output-tokens") { fail Invalid { message: "Thinking and output-token controls require a hosted provider." } }
             if !seen.contains("--model") { fail Invalid { message: "Select a hosted provider with --key-fd or a local model with --model." } }
@@ -291,13 +291,17 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     move options
 }
 
+priv fn can_open_history(options: Options) -> bool {
+    options.mode == .Tui || (options.mode == .Acp && options.agent && !options.session_dir.is_empty())
+}
+
 priv fn select_options(move options: Options) -> Options fails { Invalid } {
     let named = !options.bindings.is_empty()
     if named && !options.connection.is_empty() {
         let selected = inference.binding_index(options.bindings, options.connection) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
         options.provider = options.bindings[selected].provider.clone()
         options.key_fd = options.bindings[selected].key_fd
-        if options.mode != .Models && options.mode != .Tui && options.key_fd == -1 { fail Invalid { message: "Named inference requires the selected connection's descriptor." } }
+        if options.mode != .Models && !can_open_history(options) && options.key_fd == -1 { fail Invalid { message: "Named inference requires the selected connection's descriptor." } }
     }
     if options.mode == .Models {
         if named {

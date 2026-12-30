@@ -119,6 +119,16 @@ priv fn run(move launch: dyotcli.Options) -> u8
             let state = recover_retained_session(store, launch)?
             return session_result(store, runtime.Admission { state: move state, replay: false }, launch.json, started)?
         }
+        if launch.mode == .Acp {
+            validate_paths(launch)?
+            let store = sessionstore.open(launch.session_dir)?
+            require_scope(store, launch)?
+            let plan = hosted.prepare(preferences(launch), false)?
+            let .Ready(selection) = plan else { fail hosted.InvalidSelection { message: "Retained editor sessions use the bundled catalog." } }
+            let session: Option<inferencehttp.Session> = if launch.key_fd == -1 { .None } else { .Some(start_session(plan, launch)?) }
+            serve_stored_project(launch, store, selection, session)?
+            return 0
+        }
         if launch.mode == .Tui {
             if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) {
                 fail runtime.Rejected { message: "tui requires a terminal. Use sessions, show or run --json on a pipe." }

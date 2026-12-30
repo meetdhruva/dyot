@@ -79,7 +79,25 @@ layer BackendProgress(progress: InteractiveProgress): SessionProgress needs { te
     }
 }
 
-layer PersistentInteractive(options: dyotcli.Options, store: sessionstore.Store, initial: hosted.Selection, session: Option<inferencehttp.Session>, move last_request: std.sync.Mutex<str>): InteractiveWork
+struct InteractiveDispatch { dispatch_id: u64 = 0, request_id: str = "", input_sha256: str = "" }
+
+priv fn backend_reconcile(store: sessionstore.Store, request: InteractiveRequest, dispatched: InteractiveDispatch) -> InteractiveSnapshot
+needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { InteractiveFailure } {
+    if request.dispatch_id == 0 || request.dispatch_id != dispatched.dispatch_id || dispatched.request_id.is_empty() || !identity.is_sha256(dispatched.input_sha256) {
+        fail InteractiveFailure { message: "The stopped request has no matching dispatch identity. Inspect the task before continuing." }
+    }
+    let previous = sessionstore.by_request(store, dispatched.request_id, dispatched.input_sha256) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+    let .Some(state) = previous else { fail InteractiveFailure { message: "The stopped request was not admitted. Inspect the task before continuing." } }
+    if state.request_id != dispatched.request_id || state.revision != request.context.revision + 1 || (!request.context.objective_id.is_empty() && (state.objective_id != request.context.objective_id || state.session_id != request.context.session_id)) {
+        fail InteractiveFailure { message: "The stopped request no longer owns the current objective revision. Inspect its current state." }
+    }
+    let snapshot = backend_snapshot(store, state, request.context.route_id, false)?
+    let occupied = sessionstore.occupied(store) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+    if state.pending.is_empty() && !occupied && state.status != "saved_unverified" { snapshot.reconciled_dispatch_id = request.dispatch_id }
+    snapshot
+}
+
+layer PersistentInteractive(options: dyotcli.Options, store: sessionstore.Store, initial: hosted.Selection, session: Option<inferencehttp.Session>, move last_request: std.sync.Mutex<InteractiveDispatch>): InteractiveWork
 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys } {
     fn initial() -> InteractiveSnapshot fails { InteractiveFailure } {
         let menu = editor_models(initial) catch { hosted.InvalidSelection { message } => fail InteractiveFailure { message } }
@@ -101,7 +119,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
     fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure } {
         let objective = if session_id == context.session_id && !context.objective_id.is_empty() { context.objective_id.clone() } else { session_id.clone() }
         if objective.is_empty() {
-            let request_id = last_request.with() { value => value.clone() }
+            let request_id = last_request.with() { value => value.request_id.clone() }
             if request_id.is_empty() { return InteractiveSnapshot { context: context.clone(), messages: [.Sessions(backend_rows(store)?)] } }
             let previous = sessionstore.by_request(store, request_id, "") catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
             if previous is .Some(state) { objective = state.objective_id.clone() }
@@ -115,6 +133,11 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
         }
         snapshot.messages.push(.ResumePreview { id: state.session_id.clone(), text: move preview })
         snapshot
+    }
+
+    fn reconcile(request: InteractiveRequest) -> InteractiveSnapshot fails { InteractiveFailure } {
+        let dispatched = last_request.with() { value => value.clone() }
+        backend_reconcile(store, request, dispatched)?
     }
 
     fn accept(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure } {
@@ -166,8 +189,8 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
             }
         }
-        last_request.with() { mut value => { value = turn.request_id.clone() } }
         let command = runtime.SessionRequest { kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+        last_request.with() { mut value => { value = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() } } }
         let admission = if action == .Apply {
             let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
             apply_session(store, state, project_paths(turn), command) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
@@ -192,7 +215,7 @@ fails { runtime.Rejected, hosted.InvalidSelection } {
     let store = sessionstore.open(options.session_dir)?
     require_scope(store, options)?
     let initial = hosted.resolve(preferences(options))?
-    let last_request = std.sync.Mutex.new<str>("")
+    let last_request = std.sync.Mutex.new<InteractiveDispatch>(InteractiveDispatch {})
     let result = provide { PersistentInteractive(options, store, initial, session, move last_request) } { interactive_terminal() }
     result
 }

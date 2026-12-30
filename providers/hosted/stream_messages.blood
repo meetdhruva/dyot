@@ -103,7 +103,7 @@ priv fn stream_messages(mut stream: StreamDecoder, event: str, root: std.json.Cu
         return
     }
     if kind == "message_stop" {
-        if !stream.stopped || !stream.usage_final || (stream.text_blocks != 1 && !stream.invalid_content) { fail Error.MalformedReply }
+        if !stream.stopped || !stream.usage_final { fail Error.MalformedReply }
         stream.terminal = true
         return
     }

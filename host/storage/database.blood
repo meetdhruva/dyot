@@ -1,6 +1,8 @@
 namespace sessionstore
 
-priv const FORMAT: i64 = 1
+priv const FORMAT: i64 = 2
+priv const SESSION_BUSY_TIMEOUT_MS: i64 = 250
+priv const SESSION_BUSY_RETRY_MS: i64 = 5
 
 priv fn failure(cause: bsqlite.Error) -> runtime.Rejected {
     runtime.Rejected { message: "session database unavailable ($cause). Inspect the current state before retrying" }
@@ -34,9 +36,10 @@ priv fn connect(path: str, writable: bool) -> bsqlite.Database
 {
     let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => fail runtime.Rejected { message: "session randomness unavailable" } }
     let db = try {
-        if writable { bsqlite.Database.open_rw_with_key(path, key)? } else { bsqlite.Database.open_with_key(path, key)? }
+        if writable { bsqlite.Database.open_rw_with_key(path, key)? } else { open_read_with_deadline(path, key)? }
     } catch { cause => fail failure(cause) }
     db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.millis(SESSION_BUSY_TIMEOUT_MS))
     move db
 }
 
@@ -53,7 +56,7 @@ priv fn schema(mut db: bsqlite.Database, scope: runtime.SessionScope) needs { st
     configure(mut db)?
     exec(mut db, "BEGIN IMMEDIATE")?
     exec(mut db, "CREATE TABLE configuration(format INTEGER PRIMARY KEY, scope TEXT NOT NULL)")?
-    exec(mut db, "CREATE TABLE objectives(id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, updated INTEGER NOT NULL, tokens INTEGER NOT NULL, state TEXT NOT NULL)")?
+    exec(mut db, "CREATE TABLE objectives(id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, sequence INTEGER NOT NULL, updated INTEGER NOT NULL, tokens INTEGER NOT NULL, state TEXT NOT NULL)")?
     exec(mut db, "CREATE INDEX recent ON objectives(updated DESC, id)")?
     exec(mut db, "CREATE TABLE requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, objective TEXT NOT NULL REFERENCES objectives(id))")?
     exec(mut db, "CREATE TABLE events(id INTEGER PRIMARY KEY, objective TEXT NOT NULL REFERENCES objectives(id), request TEXT NOT NULL REFERENCES requests(id), sequence INTEGER NOT NULL, entry TEXT NOT NULL, UNIQUE(objective, sequence))")?
@@ -167,4 +170,23 @@ pub fn open(directory: str) -> Store
     let scope = read_scope(mut db)?
     if scope.directory != id { error("session directory identity changed")? }
     Store { directory: directory.clone(), database: move database, scope: move scope }
+}
+
+priv fn open_read_with_deadline(path: str, key: std.crypto.SipKey) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error }
+{
+    let start = std.sys.Clock.now()
+    let max_attempts = (SESSION_BUSY_TIMEOUT_MS / SESSION_BUSY_RETRY_MS).to_u64()
+    for attempt in 0u64..(max_attempts + 1) {
+        let opened = try bsqlite.Database.open_with_key(path, key)
+        match move opened {
+            .Ok(db) => return move db,
+            .Err(.Busy) => {
+                if attempt == max_attempts || std.sys.Clock.now() - start >= SESSION_BUSY_TIMEOUT_MS.to_u64() * 1000000 { fail bsqlite.Error.Busy }
+            },
+            .Err(cause) => fail cause
+        }
+        std.sys.Clock.sleep(std.time.millis(SESSION_BUSY_RETRY_MS))
+    }
+    fail bsqlite.Error.Busy
 }

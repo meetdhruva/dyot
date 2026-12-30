@@ -110,6 +110,7 @@ pub enum SessionEvent {
     Settle(inference.TokenUsage)
     Offer { review: ProjectOffer, digest: str }
     RecoveryBaseline { approval: str, project: str }
+    Approve(str)
     SaveStarted(str)
     Saved { receipt: str, verified: bool }
     Confirmed { saved: str, verified: str }
@@ -285,6 +286,14 @@ pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionSt
         if state.status != "ready_for_review" || state.approval_sha256 != approval { reject("this decision is stale")? }
         state.status = "declined"
         state.activity = "declined"
+        return move state
+    }
+    if event is .Approve(approval) {
+        if state.status != "ready_for_review" || state.approval_sha256 != approval || !identity.is_sha256(approval) || state.read_only {
+            reject("no current review for this decision")?
+        }
+        state.status = "approved"
+        state.activity = "approval"
         return move state
     }
     if event is .SaveStarted(approval) {

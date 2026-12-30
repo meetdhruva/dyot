@@ -1,7 +1,7 @@
 namespace dyot
 
-priv fn interactive_reconcile(mut controller: InteractiveController, context: InteractiveContext, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { InteractiveWork, terminal.TermWakeSys } {
-    let fresh = InteractiveWork.inspect(context, context.session_id) catch {
+priv fn interactive_reconcile(mut controller: InteractiveController, dispatched: InteractiveRequest, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { InteractiveWork, terminal.TermWakeSys } {
+    let fresh = InteractiveWork.reconcile(dispatched) catch {
         InteractiveFailure { message } => {
             if controller.next_request is .Some(request) {
                 if request.action is .Run(text) { interactive_restore(output, waker, text, "Correction retained because reconciliation is unavailable.") }
@@ -13,10 +13,12 @@ priv fn interactive_reconcile(mut controller: InteractiveController, context: In
         }
     }
     if controller.next_request is .Some(request) {
-        if request.correction && (request.context.objective_id != fresh.context.objective_id || request.context.session_id != fresh.context.session_id) {
-            if request.action is .Run(text) { interactive_restore(output, waker, text, "Correction belongs to the previous objective. Resubmit after inspection.") }
+        let same_objective = request.context.objective_id == fresh.context.objective_id && request.context.session_id == fresh.context.session_id
+        let admitted_initial = request.context.objective_id.is_empty() && request.context.session_id.is_empty() && !fresh.context.objective_id.is_empty() && !fresh.context.session_id.is_empty()
+        if request.correction && (fresh.reconciled_dispatch_id != dispatched.dispatch_id || (!same_objective && !admitted_initial)) {
+            if request.action is .Run(text) { interactive_restore(output, waker, text, "Correction retained. Inspect the stopped task before resubmitting it.") }
             controller.next_request = .None
-            interactive_fault(output, waker, "The objective changed during stop. Correction was not admitted.")
+            interactive_fault(output, waker, "The stopped request could not be safely continued. Correction was not admitted.")
         } else if request.correction {
             let replacement = request.clone()
             replacement.context = fresh.context.clone()
@@ -49,7 +51,9 @@ priv fn interactive_job(mut controller: InteractiveController, request: Interact
 needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } {
     let progress = std.sync.Channel.new<InteractiveProgressEvent>(32)
     defer { progress.close(); std.sync.Channel.release(move progress) }
-    let context = request.context.clone()
+    controller.dispatch_sequence += 1
+    let dispatched = request.clone()
+    dispatched.dispatch_id = controller.dispatch_sequence
     let timeout = std.num.min(std.num.max(controller.snapshot.timeout_ns, 1000000000), 300000000000)
     let started = std.sys.Clock.now()
     let cancelled = false
@@ -59,7 +63,7 @@ needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } 
         let pending: Option<std.tasks.Task<InteractiveSnapshot, InteractiveFailure>> = .Some(fork {
             let reporter = InteractiveProgress { sink: progress.sink(), waker }
             defer std.sync.Sink.release(move reporter.sink)
-            InteractiveWork.execute(request, reporter)?
+            InteractiveWork.execute(dispatched, reporter)?
         })
         defer cancel_interactive_pending(move pending)
         loop {
@@ -117,7 +121,7 @@ needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } 
         }
     }
     if omitted > 0 { let _ = interactive_notice(output, waker, .Activity("$omitted progress updates were coalesced while the terminal was busy.")) }
-    if cancelled { controller.queue_paused = true; interactive_reconcile(mut controller, context, output, waker) }
+    if cancelled { controller.queue_paused = true; interactive_reconcile(mut controller, dispatched, output, waker) }
 }
 
 priv fn interactive_worker(commands: std.sync.Channel<interactive.Command>, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker)

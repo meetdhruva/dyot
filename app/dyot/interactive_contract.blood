@@ -16,7 +16,8 @@ pub enum InteractiveAction { Run(str), Apply(str) }
 pub struct InteractiveRequest {
     context: InteractiveContext,
     action: InteractiveAction,
-    correction: bool = false
+    correction: bool = false,
+    dispatch_id: u64 = 0
 }
 
 pub struct InteractiveSnapshot {
@@ -26,6 +27,7 @@ pub struct InteractiveSnapshot {
     review_id: str = "",
     inspect_objective: str = "",
     accept_next: bool = false,
+    reconciled_dispatch_id: u64 = 0,
     timeout_ns: u64 = 180000000000
 }
 
@@ -48,6 +50,7 @@ pub fn InteractiveProgress.emit(progress: InteractiveProgress, move event: Inter
 pub shareable service InteractiveWork {
     fn initial() -> InteractiveSnapshot fails { InteractiveFailure }
     fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
+    fn reconcile(request: InteractiveRequest) -> InteractiveSnapshot fails { InteractiveFailure }
     fn accept(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
     fn select_route(context: InteractiveContext, route_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
     fn reject(context: InteractiveContext, review_id: str) -> InteractiveSnapshot fails { InteractiveFailure }

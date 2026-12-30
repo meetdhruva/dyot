@@ -8,14 +8,14 @@ priv fn decode_state(rows: bsqlite.RowSet, index: u64) -> runtime.SessionState f
     let state = std.json.decode<runtime.SessionState>(encoded) catch {
         std.json.Bad { .. } => fail runtime.Rejected { message: "invalid session record" }
     }
-    if state.objective_id != text(rows, index, 1)? || state.revision == 0 || state.sequence == 0 || state.attempt_id.is_empty() {
+    if state.objective_id != text(rows, index, 1)? || state.session_id.is_empty() || state.session_id != text(rows, index, 2)? || state.revision == 0 || state.sequence == 0 || state.attempt_id.is_empty() {
         error("invalid session record identity")?
     }
     move state
 }
 
 priv fn load(mut db: bsqlite.Database, objective: str) -> runtime.SessionState needs { std.sys.Fs } fails { runtime.Rejected } {
-    let rows = query(mut db, "SELECT state, id FROM objectives WHERE id=?", [string(objective)])?
+    let rows = query(mut db, "SELECT state, id, session_id FROM objectives WHERE id=?", [string(objective)])?
     if rows.len() != 1 { error("objective not found in this scope")? }
     decode_state(rows, 0)?
 }
@@ -51,7 +51,7 @@ pub fn sessions(store: Store, offset: u64) -> Vec<runtime.SessionState>
     if offset > 1000000 { error("session offset exceeds its limit")? }
     let db = open_store(store, false)?
     defer bsqlite.Database.close(move db)
-    let rows = query(mut db, "SELECT state, id FROM objectives ORDER BY updated DESC, id LIMIT 50 OFFSET ?", [.Int(offset.to_i64())])?
+    let rows = query(mut db, "SELECT state, id, session_id FROM objectives ORDER BY updated DESC, id LIMIT 50 OFFSET ?", [.Int(offset.to_i64())])?
     let result: Vec<runtime.SessionState> = []
     for i in 0..rows.len() { result.push(decode_state(rows, i)?) }
     move result
@@ -91,11 +91,11 @@ priv fn save_state(mut db: bsqlite.Database, state: runtime.SessionState) needs 
     let content = std.json.encode(state)
     let tokens = session_charge_value(state)?
     if state.sequence == 1 {
-        write_row(mut db, "INSERT INTO objectives(id, sequence, updated, tokens, state) VALUES(?,?,?,?,?)",
-            [string(state.objective_id), .Int(1), .Int(state.updated_ms.to_i64()), .Int(tokens), string(content)])?
+        write_row(mut db, "INSERT INTO objectives(id, session_id, sequence, updated, tokens, state) VALUES(?,?,?,?,?,?)",
+            [string(state.objective_id), string(state.session_id), .Int(1), .Int(state.updated_ms.to_i64()), .Int(tokens), string(content)])?
     } else {
-        write_row(mut db, "UPDATE objectives SET sequence=?, updated=?, tokens=?, state=? WHERE id=? AND sequence=?",
-            [.Int(state.sequence.to_i64()), .Int(state.updated_ms.to_i64()), .Int(tokens), string(content), string(state.objective_id), .Int((state.sequence - 1).to_i64())])?
+        write_row(mut db, "UPDATE objectives SET sequence=?, updated=?, tokens=?, state=? WHERE id=? AND session_id=? AND sequence=?",
+            [.Int(state.sequence.to_i64()), .Int(state.updated_ms.to_i64()), .Int(tokens), string(content), string(state.objective_id), string(state.session_id), .Int((state.sequence - 1).to_i64())])?
     }
 }
 
@@ -143,12 +143,8 @@ pub fn admit(store: Store, writer: Writer, request: runtime.SessionRequest) -> r
         exec(mut db, "ROLLBACK")?
         return runtime.Admission { state: previous.clone(), replay: true }
     }
-    let prior: Option<runtime.SessionState> = if request.objective_id.is_empty() { .None } else { .Some(load(mut db, request.objective_id)?) }
     let fresh = runtime.SessionIdentity { session_id: random_id()?, objective_id: random_id()?, attempt_id: random_id()? }
-    let state = runtime.admit_request(store.scope, request, prior, fresh)?
-    stamp(mut state)?
-    save_state(mut db, state)?
-    write_row(mut db, "INSERT INTO requests(id, digest, objective) VALUES(?,?,?)", [string(request.request_id), string(request.input_sha256), string(state.objective_id)])?
+    let state = admit_rows(mut db, store, request, fresh)?
     commit_event(mut db, state, true)?
     runtime.Admission { state: move state, replay: false }
 }
@@ -179,5 +175,16 @@ pub fn record(store: Store, expected: runtime.SessionState, event: runtime.Sessi
         if total < 0 || total.to_u64() > store.scope.token_limit { error("the shared scope has insufficient tokens")? }
     }
     commit_event(mut db, state, false)?
+    move state
+}
+
+priv fn admit_rows(mut db: bsqlite.Database, store: Store, request: runtime.SessionRequest, fresh: runtime.SessionIdentity) -> runtime.SessionState
+    needs { std.sys.Fs, std.sys.Clock } fails { runtime.Rejected }
+{
+    let prior: Option<runtime.SessionState> = if request.objective_id.is_empty() { .None } else { .Some(load(mut db, request.objective_id)?) }
+    let state = runtime.admit_request(store.scope, request, prior, fresh)?
+    stamp(mut state)?
+    save_state(mut db, state)?
+    write_row(mut db, "INSERT INTO requests(id,digest,objective) VALUES(?,?,?)", [string(request.request_id), string(request.input_sha256), string(state.objective_id)])?
     move state
 }
