@@ -38,7 +38,7 @@ test "new provider models resolve only inside the selected live lookup" {
     assert chat.route() == .OpenCodeGo && chat.model_id() == go.model
     assert chat.thinking_mode() == .Low && chat.output_limit() == 1200
     assert messages.route() == .Anthropic && messages.model_id() == anthropic.model
-    assert messages.thinking_mode() == .Xhigh && messages.output_limit() == 768
+    assert messages.thinking_mode() == .Xhigh && messages.output_limit() == DEFAULT_OUTPUT_TOKENS
     let encoded = encode_request(chat, "policy", "task", "{}")?
     assert encoded.contains("\"model\":\"deepseek-next\"")
     assert !encoded.contains("invalid.example")

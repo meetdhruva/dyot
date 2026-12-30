@@ -66,7 +66,7 @@ pub fn Selection.model_id(selection: Selection) -> str { selection.model.clone()
 pub fn Selection.thinking_mode(selection: Selection) -> inference.Thinking { selection.thinking }
 pub fn Selection.output_limit(selection: Selection) -> u64 { selection.max_output_tokens }
 
-priv const DEFAULT_OUTPUT_TOKENS: u64 = 768
+priv const DEFAULT_OUTPUT_TOKENS: u64 = 4096
 priv const DEEPSEEK_DEFAULT_THINKING: inference.Thinking = .High
 
 priv struct Model {
