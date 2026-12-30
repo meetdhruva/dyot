@@ -1,0 +1,277 @@
+namespace localfiles
+
+priv fn changes_test_parent() -> str needs { std.sys.Env, std.os.Libc } fails { std.os.Errno } {
+    let parent = std.os.env("TMPDIR") catch { std.NotFound => "/tmp" }
+    std.os.physical_path(parent)?
+}
+
+priv fn refused_apply(project: ProjectFiles, root: str, scratch: str, changes: Vec<domain.Change>) -> bool needs { std.os.Libc } {
+    let result: Option<str> = try project.apply_reviewed(root, scratch, changes)
+    result.is_none()
+}
+
+priv fn set_test_mode(dir: std.os.DirFd, path: str, mode: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let file = dir.open_at_bytes(std.bytes.of_str(path), std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move file)
+    std.os.fchmod(file.borrow().raw_fd(), mode)?
+}
+
+priv fn changed_rule(project: ProjectFiles) -> domain.Change {
+    domain.Change { path: "rule.blood", before: project.source("rule.blood") ?? "missing", after: "pub fn answer() -> u64 { 42 }" }
+}
+
+priv fn changes_project(root: str) -> ProjectFiles needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    project_pair(dir)?
+    create_at(dir, "package.blood", STANDALONE_PACKAGE)?
+    write_input(dir, ["src", "second.blood"], 0, "pub const LIMIT: u64 = 2")?
+    capture_declared(root)?
+}
+
+test "change trials preserve the captured project and verify every staged byte" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-trials")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project), domain.Change { path: "src/second.blood", before: "pub const LIMIT: u64 = 2", after: "pub const LIMIT: u64 = 3" }]
+        let baseline = project.stage_trial(scratch, [])?
+        project.confirm_trial(baseline, [])?
+        let candidate = project.stage_trial(scratch, changes)?
+        project.confirm_trial(candidate, changes)?
+        project.confirm_current(root)?
+        assert read_source(candidate, "rule.blood", 1024)? == changes[0].after
+        guarded_replace(candidate, domain.Change { path: "src/second.blood", before: changes[1].after.clone(), after: "different" })?
+        let refused: Option<()> = try project.confirm_trial(candidate, changes)
+        assert refused.is_none()
+        let copy = project.stage_trial(scratch, changes)?
+        let dir = open_root(copy)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, "unrelated.txt", "new")?
+        let refused_extra: Option<()> = try project.confirm_trial(copy, changes)
+        assert refused_extra.is_none()
+    }
+}
+
+test "change validation rejects stale duplicate metadata outside and oversized targets" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-validation")?
+        defer std.os.remove_all(root)?
+        let project = changes_project(root)?
+        let change = changed_rule(project)
+        project.validate_changes([])?
+        for path in ["../rule.blood", "RULE.blood", "package.blood", "workspace.blood", "new.blood", "rule.blood/../rule.blood", "rule.txt"] {
+            let invalid = domain.Change { path: path.clone(), before: change.before.clone(), after: change.after.clone() }
+            assert (try project.validate_changes([invalid])).is_err()
+        }
+        assert (try project.validate_changes([change.clone(), change.clone()])).is_err()
+        assert (try project.validate_changes([domain.Change { path: change.path.clone(), before: "stale", after: change.after.clone() }])).is_err()
+        assert (try project.validate_changes([domain.Change { path: change.path.clone(), before: change.before.clone(), after: change.before.clone() }])).is_err()
+        assert (try project.validate_changes([domain.Change { path: change.path.clone(), before: change.before.clone(), after: "x".repeat(domain.MAX_PROJECT_INPUT_BYTES + 1) }])).is_err()
+    }
+}
+
+test "reviewed application saves multiple files retains independent originals and rejects stale replay" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-apply")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-recovery")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project), domain.Change { path: "src/second.blood", before: "pub const LIMIT: u64 = 2", after: "pub const LIMIT: u64 = 3" }]
+        let recovery = project.apply_reviewed(root, scratch, changes)?
+        project.confirm_applied(root, changes)?
+        assert refused_apply(project, root, scratch, changes)
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert !has_entry(dir, APPLY_MARKER)?
+        let saved = open_root(recovery)?
+        defer std.os.DirFd.close_quiet(move saved)
+        let text = read_project_input(saved, "", "copies.json")?
+        let locations = std.json.decode<CopyLocations>(text)?
+        project.confirm_trial(locations.before, [])?
+        project.confirm_trial(locations.after, changes)?
+        assert std.sys.stat_ino(std.os.lstat(std.path.join(root, "rule.blood"))?) != std.sys.stat_ino(std.os.lstat(std.path.join(locations.before, "rule.blood"))?)
+    }
+}
+
+test "recovery accepts a partial application and refuses unrelated edits without writing" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-rollback")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-retained")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project), domain.Change { path: "src/second.blood", before: "pub const LIMIT: u64 = 2", after: "pub const LIMIT: u64 = 3" }]
+        let recovery = fresh_directory(scratch)?
+        let journal = application_journal(project, root, recovery, changes)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, APPLY_MARKER, std.json.encode(journal))?
+        assert refused_apply(project, root, scratch, changes)
+        guarded_replace(root, changes[0])?
+        guarded_replace(root, domain.Change { path: changes[1].path.clone(), before: changes[1].before.clone(), after: "external edit" })?
+        let blocked: Option<()> = try project.rollback_reviewed(root, changes)
+        assert blocked.is_none()
+        assert read_source(root, changes[0].path, 1024)? == changes[0].after
+        assert read_source(root, changes[1].path, 1024)? == "external edit"
+        guarded_replace(root, domain.Change { path: changes[1].path.clone(), before: "external edit", after: changes[1].before.clone() })?
+        project.rollback_reviewed(root, changes)?
+        project.confirm_current(root)?
+        assert !has_entry(dir, APPLY_MARKER)?
+    }
+}
+
+test "reviewed replacement refuses symlinks hard links and changed untouched inputs" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-links")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-link-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let change = changed_rule(project)
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.link_at_bytes(std.bytes.of_str("rule.blood"), dir, std.bytes.of_str("alias.txt"), 0)?
+        let earlier = domain.Change { path: "src/second.blood", before: "pub const LIMIT: u64 = 2", after: "pub const LIMIT: u64 = 3" }
+        assert refused_apply(project, root, scratch, [earlier.clone(), change.clone()])
+        assert read_source(root, earlier.path, 1024)? == earlier.before
+        assert read_source(root, change.path, 1024)? == change.before
+        require_idle_project(root)?
+        dir.unlink_at("alias.txt", 0)?
+        guarded_replace(root, domain.Change { path: "src/second.blood", before: "pub const LIMIT: u64 = 2", after: "external edit" })?
+        assert refused_apply(project, root, scratch, [change.clone()])
+        assert read_source(root, change.path, 1024)? == change.before
+        dir.unlink_at("rule.blood", 0)?
+        std.os.symlinkat("src/second.blood", dir, "rule.blood")?
+        assert refused_apply(project, root, scratch, [change])
+        assert read_source(root, "src/second.blood", 1024)? == "external edit"
+    }
+}
+
+test "restart recovery validates the approved digest copies and active writer lock" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-restart")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-restart-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project)]
+        let recovery = fresh_directory(scratch)?
+        let journal = application_journal(project, root, recovery, changes)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        {
+        let lock = create_application_marker(dir, std.json.encode(journal))?
+        defer std.os.close_quiet(move lock)
+        let inactive: Option<()> = try require_idle_project(root)
+        assert inactive.is_none()
+        apply_project_changes(project, root, recovery, changes, "{\"approved\":true}")?
+        let blocked: Option<()> = try project.rollback_reviewed(root, changes)
+        assert blocked.is_none()
+        assert read_source(root, "rule.blood", 1024)? == changes[0].after
+        }
+        let stale: Option<str> = try recover_reviewed(root, changes, "wrong digest")
+        assert stale.is_none()
+        assert read_source(root, "rule.blood", 1024)? == changes[0].after
+        assert recover_reviewed(root, changes, project.manifest().digest())? == recovery
+        project.confirm_current(root)?
+        assert !has_entry(dir, APPLY_MARKER)?
+        let retained = open_root(recovery)?
+        defer std.os.DirFd.close_quiet(move retained)
+        assert read_project_input(retained, "", "review.json")? == "{\"approved\":true}"
+    }
+}
+
+test "reviewed application preserves basic permissions and refuses special bits" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-modes")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-modes-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let change = changed_rule(project)
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        set_test_mode(dir, change.path, 416)?
+        let recovery = project.apply_reviewed_with_record(root, scratch, [change.clone()], "{\"approved\":true}")?
+        assert (std.sys.stat_mode(std.os.lstat(std.path.join(root, change.path))?).to_u32() & 4095) == 416
+        let retained = open_root(recovery)?
+        defer std.os.DirFd.close_quiet(move retained)
+        assert read_project_input(retained, "", "review.json")? == "{\"approved\":true}"
+        let applied = capture_declared(root)?
+        let reverse = domain.Change { path: change.path.clone(), before: change.after.clone(), after: change.before.clone() }
+        set_test_mode(dir, change.path, 2464)?
+        assert refused_apply(applied, root, scratch, [reverse.clone()])
+        assert read_source(root, change.path, 1024)? == change.after
+        set_test_mode(dir, change.path, 256)?
+        assert refused_apply(applied, root, scratch, [reverse])
+        require_idle_project(root)?
+        assert !has_entry(dir, APPLY_MARKER)?
+    }
+}
+
+test "review records reject invalid and oversized JSON before application" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-records")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-record-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project)]
+        for record in ["invalid JSON", "x".repeat(MAX_LOCAL_TEXT_BYTES + 1)] {
+            let refused: Option<str> = try project.apply_reviewed_with_record(root, scratch, changes, record)
+            assert refused.is_none()
+            project.confirm_current(root)?
+            let dir = open_root(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            assert !has_entry(dir, APPLY_MARKER)?
+        }
+    }
+}
+
+test "trial confirmation refuses a source replaced by a hard link" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-copy-link")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-copy-link-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let copy = project.stage_trial(scratch, [])?
+        let original = open_root(root)?
+        defer std.os.DirFd.close_quiet(move original)
+        let trial = open_root(copy)?
+        defer std.os.DirFd.close_quiet(move trial)
+        trial.unlink_at("rule.blood", 0)?
+        original.link_at_bytes(std.bytes.of_str("rule.blood"), trial, std.bytes.of_str("rule.blood"), 0)?
+        let refused: Option<()> = try project.confirm_trial(copy, [])
+        assert refused.is_none()
+        project.confirm_current(root)?
+    }
+}
+
+test "restart recovery clears an interrupted preparation only for the exact baseline" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-prepare")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-prepare-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project)]
+        let recovery = fresh_directory(scratch)?
+        let journal = application_journal(project, root, recovery, changes)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, APPLY_MARKER, std.json.encode(journal))?
+        guarded_replace(root, changes[0])?
+        let blocked: Option<str> = try recover_reviewed(root, changes, project.manifest().digest())
+        assert blocked.is_none()
+        assert has_entry(dir, APPLY_MARKER)?
+        guarded_replace(root, domain.Change { path: changes[0].path.clone(), before: changes[0].after.clone(), after: changes[0].before.clone() })?
+        assert recover_reviewed(root, changes, project.manifest().digest())? == recovery
+        assert !has_entry(dir, APPLY_MARKER)?
+        project.confirm_current(root)?
+    }
+}

@@ -1,0 +1,354 @@
+namespace localfiles
+
+pub fn ProjectFiles.validate_changes(project: ProjectFiles, changes: Vec<domain.Change>) fails { Refused } {
+    if changes.len() > domain.MAX_PROJECT_FILES { refuse("change set exceeds the project file limit")? }
+    let paths = Set.new<str>()
+    let bytes = 0u64
+    for input in project.files { bytes += input.source.len() }
+    for change in changes {
+        if !domain.is_source_path(change.path, true) && !domain.is_source_path(change.path, false) {
+            refuse("change has an unsupported path")?
+        }
+        let _ = source_parts(change.path)?
+        if !paths.insert(std.text.ascii_lower_str(change.path)) { refuse("change set contains duplicate or ambiguous paths")? }
+        let .Some(before) = project.source(change.path) else { fail Refused { message: "change target must belong to the declared project" } }
+        if change.before != before { refuse("change baseline does not match the captured project")? }
+        if change.before == change.after { refuse("change must alter the target bytes")? }
+        validate_source(change.after, domain.MAX_PROJECT_INPUT_BYTES)?
+        bytes -= before.len()
+        bytes += change.after.len()
+    }
+    if bytes > domain.MAX_PROJECT_BYTES { refuse("changed project exceeds the trial byte limit")? }
+}
+
+priv fn ProjectFiles.changed(project: ProjectFiles, changes: Vec<domain.Change>) -> ProjectFiles fails { Refused } {
+    project.validate_changes(changes)?
+    let files: Vec<ProjectFile> = []
+    for input in project.files {
+        let source = if changes.find_index(|change| change.path == input.path) is .Some(index) { changes[index].after.clone() } else { input.source.clone() }
+        files.push(ProjectFile { path: input.path.clone(), source: move source })
+    }
+    ProjectFiles { files: move files, layout: project.layout }
+}
+
+pub fn ProjectFiles.confirm_changes(project: ProjectFiles, root: str, changes: Vec<domain.Change>)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    project.validate_changes(changes)?
+    project.confirm_current(root)?
+}
+
+pub fn ProjectFiles.confirm_applied(project: ProjectFiles, root: str, changes: Vec<domain.Change>)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let expected = project.changed(changes)?
+    expected.confirm_current(root)?
+}
+
+pub fn ProjectFiles.confirm_trial(project: ProjectFiles, directory: str, changes: Vec<domain.Change>)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let expected = project.changed(changes)?
+    let dir = open_root(directory)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let actual = inventory()
+    collect_files(dir, "", mut actual, true, false)?
+    actual.files.sort_by(|left, right| std.text.cmp(left.path, right.path))
+    if actual.files != expected.files { refuse("trial paths or bytes changed in scratch")? }
+    for input in actual.files {
+        let parts = input.path.split("/")
+        let root_dir = open_root(directory)?
+        let parent = walk(move root_dir, parts, 0, parts.len() - 1)?
+        defer std.os.DirFd.close_quiet(move parent)
+        if std.sys.stat_nlink(parent.fstatat(parts[parts.len() - 1], std.os.AT_SYMLINK_NOFOLLOW)?) != 1 {
+            refuse("trial inputs must be independent files without hard links")?
+        }
+    }
+}
+
+pub fn ProjectFiles.stage_trial(project: ProjectFiles, scratch: str, changes: Vec<domain.Change>)
+    -> str needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let expected = project.changed(changes)?
+    let directory = fresh_directory(scratch)?
+    let dir = open_root(directory)?
+    defer std.os.DirFd.close_quiet(move dir)
+    for input in expected.files { write_input(dir, input.path.split("/"), 0, input.source)? }
+    project.confirm_trial(directory, changes)?
+    directory
+}
+
+@derive(std.Json)
+priv struct CopyLocations { before: str, after: str }
+
+priv const APPLY_MARKER: str = ".dyot-apply.json"
+
+@derive(Eq, std.Json)
+priv struct ApplyJournal {
+    root: str
+    root_device: u64
+    root_inode: u64
+    recovery: str
+    changes_sha256: str
+    project_sha256: str
+}
+
+priv fn read_application_file(dir: std.os.DirFd, name: str) -> str needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    read_at(dir, name, domain.MAX_PROJECT_INPUT_BYTES) catch {
+        std.Malformed => fail Refused { message: "application file is not valid UTF-8" },
+        _ => ?
+    }
+}
+
+priv fn validate_destination(stat: std.sys.CStat) fails { Refused } {
+    let mode = std.sys.stat_mode(stat).to_u32()
+    if (mode & 61440) != 32768 || std.sys.stat_nlink(stat) != 1 {
+        refuse("saving requires an existing regular file without hard links")?
+    }
+    if (mode & 3584) != 0 { refuse("saving does not support special permission bits")? }
+    let .Some(owner) = std.os.current_euid() else { fail Refused { message: "file ownership is unavailable" } }
+    if std.sys.stat_uid(stat) != owner || (mode & 128) == 0 { refuse("saving requires a writable file owned by the current user")? }
+}
+
+priv fn preflight_destinations(root: str, changes: Vec<domain.Change>)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    for change in changes {
+        let parts = source_parts(change.path)?
+        let dir = walk(move open_root(root)?, parts, 0, parts.len() - 1)?
+        defer std.os.DirFd.close_quiet(move dir)
+        validate_destination(dir.fstatat(parts[parts.len() - 1], std.os.AT_SYMLINK_NOFOLLOW)?)?
+    }
+}
+
+priv fn guarded_replace(root: str, change: domain.Change)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let path = change.path
+    let before = change.before
+    let after = change.after
+    let parts = source_parts(path)?
+    let root_dir = open_root(root)?
+    let dir = walk(move root_dir, parts, 0, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let leaf = parts[parts.len() - 1]
+    let baseline = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    validate_destination(baseline)?
+    let actual = read_project_input(dir, "", leaf)?
+    if actual != before { refuse("application target changed before replacement")? }
+    let temporary = for index in 0..64 {
+        let name = ".dyot-stage-${std.os.current_pid()}-$index"
+        let created = try {
+            create_at(dir, name, after)?
+            true
+        } catch { std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } } }
+        if created { break name }
+    } else { fail Refused { message: "no exclusive application stage available" } }
+    let staged = dir.open_at_bytes(std.bytes.of_str(temporary), std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move staged)
+    let staged_stat = staged.fstat()?
+    if std.sys.stat_nlink(staged_stat) != 1 { refuse("application stage has an unexpected hard link")? }
+    if std.sys.stat_uid(staged_stat) != std.sys.stat_uid(baseline) || std.sys.stat_gid(staged_stat) != std.sys.stat_gid(baseline) {
+        refuse("application stage cannot preserve the target owner and group")?
+    }
+    std.os.fchmod(staged.borrow().raw_fd(), std.sys.stat_mode(baseline).to_u32() & 511)?
+    std.os.sync(staged)?
+    if read_application_file(dir, temporary)? != after { refuse("application stage readback differs")? }
+    let current = dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    validate_destination(current)?
+    if std.sys.stat_meta(current) != std.sys.stat_meta(baseline) || std.sys.stat_mode(current) != std.sys.stat_mode(baseline) {
+        refuse("application target identity changed before replacement")?
+    }
+    if read_project_input(dir, "", leaf)? != before { refuse("application target bytes changed before replacement")? }
+    dir.rename_at_bytes(std.bytes.of_str(temporary), dir, std.bytes.of_str(leaf))?
+    dir.sync()?
+    if read_project_input(dir, "", leaf)? != after { refuse("saved source differs from the reviewed change")? }
+}
+
+priv fn application_journal(project: ProjectFiles, root: str, recovery: str, changes: Vec<domain.Change>)
+    -> ApplyJournal needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let stat = dir.fstatat(".", std.os.AT_SYMLINK_NOFOLLOW)?
+    ApplyJournal {
+        root: root.clone()
+        root_device: std.sys.stat_dev(stat)
+        root_inode: std.sys.stat_ino(stat)
+        recovery: recovery.clone()
+        changes_sha256: identity.sha256(std.json.encode(changes))
+        project_sha256: project.manifest().digest()
+    }
+}
+
+priv fn apply_project_changes(project: ProjectFiles, root: str, recovery: str, changes: Vec<domain.Change>, record: str)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    if !record.is_empty() {
+        let retained = open_root(recovery)?
+        defer std.os.DirFd.close_quiet(move retained)
+        create_at(retained, "review.json", record)?
+        let observed = read_at(retained, "review.json", MAX_LOCAL_TEXT_BYTES) catch {
+            std.Malformed => fail Refused { message: "retained review is not valid UTF-8" },
+            _ => ?
+        }
+        if observed != record { refuse("retained review differs from the approved record")? }
+        retained.sync()?
+    }
+    let before = project.stage_trial(recovery, [])?
+    let after = project.stage_trial(recovery, changes)?
+    let dir = open_root(recovery)?
+    defer std.os.DirFd.close_quiet(move dir)
+    create_at(dir, "copies.json", std.json.encode(CopyLocations { before, after }))?
+    dir.sync()?
+    project.confirm_changes(root, changes)?
+    for change in changes {
+        confirm_application_marker(project, root, recovery, changes)?
+        guarded_replace(root, change)?
+    }
+    project.confirm_applied(root, changes)?
+}
+
+pub fn ProjectFiles.apply_reviewed(project: ProjectFiles, root: str, scratch: str, changes: Vec<domain.Change>)
+    -> str needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    project.apply_reviewed_with_record(root, scratch, changes, "")?
+}
+
+pub fn require_idle_project(root: str) needs { std.os.Libc } fails { Refused, std.os.Errno } {
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if has_entry(dir, APPLY_MARKER)? {
+        refuse("a previous save is unresolved. Inspect $root/$APPLY_MARKER before retrying")?
+    }
+}
+
+pub fn ProjectFiles.apply_reviewed_with_record(project: ProjectFiles, root: str, scratch: str, changes: Vec<domain.Change>, record: str)
+    -> str needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    require_idle_project(root)?
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    project.confirm_changes(root, changes)?
+    if changes.is_empty() { refuse("application requires at least one reviewed change")? }
+    preflight_destinations(root, changes)?
+    if !record.is_empty() {
+        validate_source(record, MAX_LOCAL_TEXT_BYTES)?
+        let _ = std.json.Doc.parse(record) catch { std.json.Bad { .. } => { fail Refused { message: "review record must be valid JSON" } } }
+    }
+    let recovery = fresh_directory(scratch)?
+    let journal = application_journal(project, root, recovery, changes)?
+    let lock = create_application_marker(dir, std.json.encode(journal)) catch {
+        std.os.Errno { code } => {
+            fail Refused { message: "cannot acquire the save marker ($code). Inspect $root/$APPLY_MARKER before retrying" }
+        }
+    }
+    defer std.os.close_quiet(move lock)
+    try {
+        dir.sync()?
+        apply_project_changes(project, root, recovery, changes, record)?
+        if read_application_file(dir, APPLY_MARKER)? != std.json.encode(journal) { refuse("application marker changed before completion")? }
+        dir.unlink_at(APPLY_MARKER, 0)?
+        dir.sync()?
+    } catch {
+        Refused { message } => fail Refused { message: "$message. Save unresolved. Inspect $recovery before retrying" },
+        std.os.Errno { code } => fail Refused { message: "save I/O failure ($code). Save unresolved. Inspect $recovery before retrying" }
+    }
+    recovery
+}
+
+pub fn ProjectFiles.rollback_reviewed(project: ProjectFiles, root: str, changes: Vec<domain.Change>)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    project.validate_changes(changes)?
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let lock = lock_application_marker(dir)?
+    defer std.os.close_quiet(move lock)
+    let text = read_application_file(dir, APPLY_MARKER)?
+    let journal = std.json.decode<ApplyJournal>(text) catch { std.json.Bad { .. } => { fail Refused { message: "application recovery marker is invalid" } } }
+    if journal != application_journal(project, root, journal.recovery, changes)? { refuse("application recovery does not match the reviewed project")? }
+    let live = capture_declared(root)?
+    let pending: Vec<domain.Change> = []
+    for change in changes {
+        let .Some(observed) = live.source(change.path) else { fail Refused { message: "application recovery target is missing" } }
+        if observed == change.after { pending.push(change.clone()) }
+        else if observed != change.before { refuse("application recovery conflicts with a changed target")? }
+    }
+    let expected = project.changed(pending)?
+    if live != expected { refuse("application recovery conflicts with changed project inputs")? }
+    preflight_destinations(root, pending)?
+    for change in pending {
+        confirm_application_marker(project, root, journal.recovery, changes)?
+        guarded_replace(root, domain.Change { path: change.path.clone(), before: change.after.clone(), after: change.before.clone() })?
+    }
+    project.confirm_current(root)?
+    if read_application_file(dir, APPLY_MARKER)? != text { refuse("application recovery marker changed")? }
+    dir.unlink_at(APPLY_MARKER, 0)?
+    dir.sync()?
+}
+
+priv fn create_application_marker(dir: std.os.DirFd, text: str) -> std.os.Fd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(std.bytes.of_str(APPLY_MARKER), flags, 384)?
+    try {
+        std.os.flock(fd, .ExclusiveNonBlocking)?
+        std.os.write_all(fd, std.bytes.of_str(text))?
+        std.os.sync(fd)?
+    } catch { error => { std.os.close_quiet(move fd); fail error } }
+    move fd
+}
+
+priv fn lock_application_marker(dir: std.os.DirFd) -> std.os.Fd
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let fd = dir.open_at_bytes(std.bytes.of_str(APPLY_MARKER), std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
+    try {
+        let stat = fd.fstat()?
+        if (std.sys.stat_mode(stat).to_u32() & 61440) != 32768 || std.sys.stat_nlink(stat) != 1 {
+            refuse("application marker must be a regular file without hard links")?
+        }
+        std.os.flock(fd, .ExclusiveNonBlocking)?
+        if std.sys.stat_meta(fd.fstat()?) != std.sys.stat_meta(dir.fstatat(APPLY_MARKER, std.os.AT_SYMLINK_NOFOLLOW)?) {
+            refuse("application marker identity changed while acquiring the lock")?
+        }
+    } catch { error => { std.os.close_quiet(move fd); fail error } }
+    move fd
+}
+
+pub fn recover_reviewed(root: str, changes: Vec<domain.Change>, expected_project_sha256: str)
+    -> str needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let text = read_application_file(dir, APPLY_MARKER)?
+    let journal = std.json.decode<ApplyJournal>(text) catch { std.json.Bad { .. } => { fail Refused { message: "application recovery marker is invalid" } } }
+    if journal.project_sha256 != expected_project_sha256 { refuse("application recovery does not match the approved project digest")? }
+    let retained = open_root(journal.recovery)?
+    defer std.os.DirFd.close_quiet(move retained)
+    if !has_entry(retained, "copies.json")? {
+        let current = capture_declared(root)?
+        if current.manifest().digest() != expected_project_sha256 { refuse("application recovery copies are incomplete and the project differs from its baseline")? }
+        current.rollback_reviewed(root, changes)?
+        return journal.recovery
+    }
+    let copies = read_project_input(retained, "", "copies.json")?
+    let locations = std.json.decode<CopyLocations>(copies) catch { std.json.Bad { .. } => { fail Refused { message: "application recovery copies are invalid" } } }
+    let project = capture_declared(locations.before)?
+    if project.manifest().digest() != expected_project_sha256 { refuse("application recovery baseline changed")? }
+    project.confirm_trial(locations.before, [])?
+    project.confirm_trial(locations.after, changes)?
+    project.rollback_reviewed(root, changes)?
+    journal.recovery
+}
+
+priv fn confirm_application_marker(project: ProjectFiles, root: str, recovery: str, changes: Vec<domain.Change>)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    let expected = application_journal(project, root, recovery, changes)?
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    if read_application_file(dir, APPLY_MARKER)? != std.json.encode(expected) { refuse("application root or marker changed")? }
+}
