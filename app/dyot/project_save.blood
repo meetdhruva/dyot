@@ -23,7 +23,7 @@ priv struct RecoveryResult {
 }
 
 priv fn confirm_saved(paths: ProjectPaths, plan: SaveResult)
-    needs { std.os.Libc, std.sys.Process }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock }
     fails { runtime.Rejected }
 {
     let saved = capture_inputs(paths)?
@@ -45,7 +45,7 @@ priv fn confirm_saved(paths: ProjectPaths, plan: SaveResult)
 }
 
 priv fn confirm_imported(input: CapturedProject, plan: runtime.RepairPlan)
-    needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { runtime.Rejected }
 {
     let result = provide { ProjectTrials(input) } {
         runtime.judge_project(input.files.manifest(), plan.tests, plan.changes)?
@@ -56,7 +56,7 @@ priv fn confirm_imported(input: CapturedProject, plan: runtime.RepairPlan)
 }
 
 priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, move permit: domain.PublicationPermit)
-    -> SaveResult needs { std.os.Libc, std.sys.Process }
+    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock }
     fails { runtime.Rejected }
 {
     let binding = permit.binding()
@@ -91,7 +91,7 @@ priv fn write_reviewed(paths: ProjectPaths, record: str, approval: str, source: 
 }
 
 priv fn verify_saved(paths: ProjectPaths, move saved: SaveResult) -> SaveResult
-    needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { runtime.Rejected }
 {
     if runtime.publication_outcome(saved.status)? != .SavedUnverified {
         fail runtime.Rejected { message: "verification requires the saved, unverified publication record" }
@@ -106,7 +106,7 @@ priv fn verify_saved(paths: ProjectPaths, move saved: SaveResult) -> SaveResult
 }
 
 priv fn save_approved(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource)
-    -> SaveResult needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { runtime.Rejected }
 {
     save_decided(paths, record, approval, source, true)?
 }
@@ -125,7 +125,7 @@ priv fn recover_interrupted(root: str, record: str, approval: str) -> RecoveryRe
 }
 
 priv fn save_decided(paths: ProjectPaths, record: str, approval: str, source: ApprovalSource, approved: bool)
-    -> SaveResult needs { std.os.Libc, std.sys.Process } fails { runtime.Rejected }
+    -> SaveResult needs { std.os.Libc, std.sys.Process, std.sys.Clock } fails { runtime.Rejected }
 {
     let _ = runtime.read_approved(record, approval)?
     let binding = runtime.project_publication_binding(record, paths.root, "local")?

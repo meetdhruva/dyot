@@ -1,5 +1,6 @@
 Package {
     name: "bloodchecks"
-    caps: [.Process]
+    caps: [.Process, .Clock]
+    test_caps: [.Scheduler]
     deps: [Dep { name: "domain", caps: [] }]
 }

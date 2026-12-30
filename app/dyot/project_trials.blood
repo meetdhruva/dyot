@@ -55,6 +55,7 @@ priv fn suite_diagnostic(suite: str, error: bloodchecks.CheckError) -> str {
         .NoTests => "Add distinct named tests.",
         .SpawnFailed => "Cannot launch the compiler.",
         .TimedOut => "The suite exceeded its time limit.",
+        .Cancelled => "The suite was cancelled. No complete result was observed.",
         .OutputLimit => "The report exceeded its byte limit.",
         .IncompleteRun => "Every test must run to completion without cache reuse.",
         .SuiteMismatch => "The reported suite differs from the selected path.",
@@ -64,34 +65,23 @@ priv fn suite_diagnostic(suite: str, error: bloodchecks.CheckError) -> str {
 }
 
 priv fn run_suites(input: CapturedProject, suites: Vec<str>, directory: str, changes: Vec<domain.Change>)
-    -> runtime.ProjectRun needs { std.os.Libc, std.sys.Process }
+    -> runtime.ProjectRun needs { std.os.Libc, std.sys.Process, std.sys.Clock }
     fails { localfiles.Refused, std.os.Errno, runtime.Rejected }
 {
-    let results = Vec.new<domain.TestResult>()
-    let notes = ""
-    for suite in suites {
-        check_cancellation()?
-        let observed = bloodchecks.observe_trial(input.paths.compiler, directory, suite) catch {
-            std.sys.IoError { .. } => fail runtime.Rejected { message: "cannot run the Blood VM" },
-            error => return runtime.ProjectRun { results: [], diagnostic: suite_diagnostic(suite, error) }
-        }
-        input.files.confirm_trial(directory, changes)?
-        if observed.results.is_empty() {
-            return runtime.ProjectRun { results: [], diagnostic: "$suite. ${observed.diagnostic}" }
-        }
-        if !observed.diagnostic.is_empty() && notes.len() < 1024 { notes.push(" $suite. ${observed.diagnostic}.") }
-        for result in observed.results {
-            if result.name.trim().is_empty() || result.name.len() > 1024 || result.name.contains("\n") || result.name.contains("\r") {
-                fail runtime.Rejected { message: "expected bounded, single-line test names" }
-            }
-            results.push(domain.TestResult { name: "$suite > ${result.name}", passed: result.passed })
-        }
+    check_cancellation()?
+    let observed = bloodchecks.observe_suites(input.paths.compiler, directory, suites) catch {
+        std.sys.IoError { .. } => fail runtime.Rejected { message: "cannot run the Blood VM" },
+        error => return runtime.ProjectRun { results: [], diagnostic: suite_diagnostic("selected suites", error) }
     }
+    input.files.confirm_trial(directory, changes)?
+    check_cancellation()?
+    if observed.results.is_empty() { return runtime.ProjectRun { results: [], diagnostic: observed.diagnostic.clone() } }
+    let results = observed.results.clone()
     results.sort_by(|left, right| std.text.cmp(left.name, right.name))
-    runtime.ProjectRun { results: move results, notes: move notes }
+    runtime.ProjectRun { results: move results, notes: if observed.diagnostic.is_empty() { "" } else { " ${observed.diagnostic}." } }
 }
 
-layer ProjectTrials(input: CapturedProject): runtime.Trials needs { std.os.Libc, std.sys.Process } {
+layer ProjectTrials(input: CapturedProject): runtime.Trials needs { std.os.Libc, std.sys.Process, std.sys.Clock } {
     fn run(suites: Vec<str>, changes: Vec<domain.Change>) -> runtime.ProjectRun fails { runtime.Rejected } {
         try {
             check_cancellation()?

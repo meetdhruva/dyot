@@ -60,7 +60,7 @@ layer ProjectEditor(paths: ProjectPaths, session: inferencehttp.Session, selecta
 }
 
 layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
-    needs { std.os.Libc, std.sys.Process }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock }
 {
     fn apply(payload: str, move permit: domain.PublicationPermit) -> acpstdio.SavedChange fails { acpstdio.PromptError } {
         let offer = std.json.decode<runtime.ProjectOffer>(payload) catch {
@@ -75,7 +75,7 @@ layer SaveEditorChanges(paths: ProjectPaths): acpstdio.Approval
 }
 
 layer VerifyEditorChanges(paths: ProjectPaths): acpstdio.Confirmation
-    needs { std.os.Libc, std.sys.Process }
+    needs { std.os.Libc, std.sys.Process, std.sys.Clock }
 {
     fn confirm(record: str) -> str fails { acpstdio.PromptError } {
         let pending = std.json.decode<SaveResult>(record) catch {

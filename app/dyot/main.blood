@@ -36,7 +36,7 @@ priv fn print_result(text: str) needs { std.sys.Stdio } fails { std.sys.IoError 
 }
 
 priv fn review(options: dyotcli.Options, proposal: runtime.Proposal, prepared: PreparedReview) -> u8
-    needs { std.sys.Stdio, std.os.Libc, std.sys.Process, runtime.Source }
+    needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Clock, runtime.Source }
     fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused }
 {
     let approved = options.mode == .Verify || approve(options, proposal, prepared.context.project.files.len() + 2)?

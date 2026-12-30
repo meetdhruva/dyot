@@ -1,0 +1,68 @@
+namespace bloodchecks
+
+priv const TRIAL_TIMEOUT_NS: u64 = 15000000000
+priv const TRIAL_POLL_NS: u64 = 10000000
+
+priv fn trial_command(compiler: str, stage: str, suite: str) -> std.sys.Command fails { CheckError } {
+    if !compiler.starts_with("/") || !stage.starts_with("/") || compiler.contains("\u{0}") || stage.contains("\u{0}") || !valid_suite(suite) { fail .InvalidInput }
+    let command = std.sys.command(compiler)
+    command.cwd = stage.clone()
+    command.args = ["test", "--json", "--engine", "vm", "--offline", "--frozen", "--timeout", "5", suite.clone()]
+    command.env = .Some(["BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_OFFLINE=1"])
+    command.timeout_ns = TRIAL_TIMEOUT_NS
+    command
+}
+
+priv fn require_trial_time(started_ns: u64, timeout_ns: u64) needs { std.sys.Clock } fails { CheckError } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() - started_ns >= timeout_ns { fail .TimedOut }
+}
+
+priv fn read_trial_pipe(mut child: std.sys.IoChild, mut bytes: std.bytes.Bytes, stdout: bool) -> Option<u64> fails { CheckError, std.sys.IoError } {
+    let read = try {
+        .Some(if stdout { child.read_stdout_within(mut bytes, 0)? } else { child.read_stderr_within(mut bytes, 0)? })
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .TimedOut, .. } => .None,
+        error => { if std.tasks.scope_cancelled() { fail CheckError.Cancelled }; fail error }
+    }
+    if bytes.len() > MAX_REPORT_BYTES { fail CheckError.OutputLimit }
+    read
+}
+
+priv fn collect_trial(move child: std.sys.IoChild, timeout_ns: u64) -> CompilerReport
+    needs { std.sys.Process, std.sys.Clock } fails { CheckError, std.sys.IoError }
+{
+    defer std.sys.IoChild.abort(move child)
+    let started_ns = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let stdout_closed = false
+    let stderr_closed = false
+    loop {
+        require_trial_time(started_ns, timeout_ns)?
+        let ended = child.try_wait() catch { error => { if std.tasks.scope_cancelled() { fail CheckError.Cancelled }; fail error } }
+        let size = out.len() + err.len()
+        if !stdout_closed && read_trial_pipe(mut child, mut out, true)? == .Some(0) { stdout_closed = true }
+        if !stderr_closed && read_trial_pipe(mut child, mut err, false)? == .Some(0) { stderr_closed = true }
+        if ended is .Some(exit) {
+            if stdout_closed && stderr_closed {
+                require_trial_time(started_ns, timeout_ns)?
+                let status = match exit { .Code(code) => code.to_u64(), _ => fail CheckError.UnexpectedStatus }
+                let text = out.to_str() catch { std.Malformed => fail CheckError.InvalidReport }
+                return CompilerReport { text: move text, status }
+            }
+            if size == out.len() + err.len() { fail CheckError.IncompleteRun }
+        }
+        if size == out.len() + err.len() {
+            std.sys.Clock.sleep(std.time.Duration { ns: TRIAL_POLL_NS.to_i64() })
+        }
+    }
+}
+
+priv fn supervise_trial(command: std.sys.Command) -> CompilerReport
+    needs { std.sys.Process, std.sys.Clock } fails { CheckError, std.sys.IoError }
+{
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) catch { std.sys.IoError { .. } => fail CheckError.SpawnFailed }
+    collect_trial(move child, command.timeout_ns)?
+}
