@@ -1,0 +1,109 @@
+namespace dyotcli
+
+priv fn assert_change_roundtrip(before: str, after: str) {
+    let old = ""
+    let next = ""
+    let old_line = 1u64
+    let new_line = 1u64
+    for row in change_rows(before, after) {
+        assert row.kind == " " || row.kind == "-" || row.kind == "+"
+        if row.kind != "+" {
+            assert row.old_line == old_line
+            old_line += 1
+            old.push(row.text)
+        } else { assert row.old_line == 0 }
+        if row.kind != "-" {
+            assert row.new_line == new_line
+            new_line += 1
+            next.push(row.text)
+        } else { assert row.new_line == 0 }
+    }
+    assert old == before
+    assert next == after
+}
+
+test "change rows reconstruct insertions removal duplicates and literal endings" {
+    let samples = ["", "\n", "\n\n", "a", "a\n", "b\n", "a\nb\n", "b\na\n", "a\na\n", "a\nb\na", "a\r\nb\r\n", "a\rb", "\u{0}\t\\\u{1b}\u{202e}", "Δ票\n終"]
+    for before in samples { for after in samples { assert_change_roundtrip(before, after) } }
+}
+
+test "line review renders both numbers ordered changes and newline markers" {
+    let text = describe_change("src/Δ票.blood", "one\ntwo\nthree\n", "one\nsecond\nthree")
+    assert text.starts_with("File src/Δ票.blood\n")
+    assert text.contains("1 | 1 |   one\n2 |  | - two\n3 |  | - three\n | 2 | + second\n")
+    assert text.contains(" | 3 | + three\n\\ No newline at end of file (new)")
+    assert text.ends_with("All changes shown. Only marked unchanged lines are omitted.\n")
+    assert describe_change("empty", "", "").contains("No changes.\n")
+    assert describe_change("remove", "x", "").contains("\\ No newline at end of file (old)")
+    assert describe_change("add", "", "\n").contains(" | 1 | + \n")
+}
+
+test "line review marks omitted context without hiding separate changes" {
+    let before = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr\ns\nt\nu\nv\nw\nx\ny\nz\n"
+    let after = "a\nb\nc\nd\ne\nFIRST\ng\nh\ni\nj\nk\nl\nm\nn\no\np\nq\nr\ns\nt\nSECOND\nv\nw\nx\ny\nz\n"
+    let text = describe_change("file", before, after)
+    assert text.contains("... 3 unchanged lines omitted ...")
+    assert text.contains("6 |  | - f\n | 6 | + FIRST\n")
+    assert text.contains("21 |  | - u\n | 21 | + SECOND\n")
+    assert text.contains("... 10 unchanged lines omitted ...")
+    assert_change_roundtrip(before, after)
+}
+
+test "line review isolates controls paths backslashes and binary looking endings" {
+    let source = "\u{0}\u{1b}\u{202e}\t\r\\n\n"
+    let text = describe_change("odd\n\u{202e}file", "", source)
+    assert text.starts_with("File odd\\n\\u202efile\n")
+    assert text.contains("\\u0000\\u001b\\u202e\\t\\r\\\\n")
+    assert !text.contains("\u{0}") && !text.contains("\u{1b}") && !text.contains("\u{202e}")
+    assert_change_roundtrip(source, "\r\n")
+}
+
+test "bounded line review handles long repeated middles and retains last changed byte" {
+    let before = ""
+    let after = ""
+    for _ in 0..10000u64 { before.push("repeated old\n"); after.push("repeated new\n") }
+    after.push("LAST\t\u{202e}")
+    assert_change_roundtrip(before, after)
+    let text = describe_change("large", before, after)
+    assert text.contains("10000 |  | - repeated old\n")
+    assert text.contains(" | 10001 | + LAST\\t\\u202e\n")
+    assert !text.contains("unchanged lines omitted ...")
+}
+
+test "line review keeps context bounded across a large unchanged file" {
+    let before = ""
+    let after = ""
+    for _ in 0..20000u64 { before.push("shared\n"); after.push("shared\n") }
+    before.push("old\n")
+    after.push("new\n")
+    let text = describe_change("large", before, after)
+    assert text.len() < 500
+    assert text.contains("... 19998 unchanged lines omitted ...")
+    assert text.contains("20001 |  | - old\n | 20001 | + new\n")
+    assert_change_roundtrip(before, after)
+}
+
+test "line review retains edits after long Unicode lines" {
+    let long = ""
+    for _ in 0..10000u64 { long.push("中\\\t") }
+    let before = "$long\nold\n"
+    let after = "$long\nnew\n"
+    let text = describe_change("long", before, after)
+    assert text.contains("2 |  | - old\n | 2 | + new\n")
+    assert text.contains("中\\\\\\t")
+    assert_change_roundtrip(before, after)
+}
+
+test "line review preserves indentation and exposes trailing spaces and controls" {
+    let text = "  before\t\r\n\\\"\u{1b}\u{202e} after  "
+    let encoded = visible_line(text)
+    assert encoded.starts_with("  before")
+    assert encoded.ends_with(" after\\u0020\\u0020")
+    assert visible_line(" ") != visible_line("\\u0020")
+    let escaped = encoded.replace("\"", "\\\"")
+    let quoted = "\"$escaped\""
+    assert encoded.contains("\\t\\r\\n")
+    assert encoded.contains("\\u001b") && encoded.contains("\\u202e")
+    assert !encoded.contains("\u{1b}") && !encoded.contains("\u{202e}")
+    assert std.json.decode<str>(quoted)? == text
+}

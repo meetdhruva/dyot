@@ -59,6 +59,9 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
         if state.scroll > maximum { state.scroll = maximum }
     }
 
+    let review_used = header_rows + footer_rows + 1
+    let review_height = if view.rows.to_u32() > review_used { view.rows.to_u32() - review_used } else { 1u32 }
+
     view.col_keyed("dyot", width: .Fill, height: .Fill) { v =>
         v.text_untrusted("Dyot   ${state.status}   ·   ${state.route}", height: .fixed(1), bold: true, foreground: v.theme.accent.foreground)
         if show_usage { v.text_untrusted(state.usage, height: .fixed(1), foreground: v.theme.quiet.foreground) }
@@ -131,14 +134,12 @@ pub fn draw(mut state: State, mut view: tui.View<Message>) {
                 if compact { "Review | Ctrl+Y approve | n deny" } else { "Review   Ctrl+Y approve once | n decline" }
             } else if compact { "Inspect | Ctrl+Y select" } else { "Resume preview   Ctrl+Y select this task" }
             v.text(title, height: .fixed(1), bold: true)
-            v.scroll("review", width: .Fill, height: .Fill, offset_y: state.scroll, focusable: false) { v =>
-                if state.panel == .Diff {
-                    match state.review {
-                        .Some(review) => { v.text_untrusted(review.title, width: .Fill, wrap: true); v.text_untrusted(review.diff, width: .Fill, wrap: true) }
-                        .None => v.text("No current proposal. Nothing can be approved.")
-                    }
-                } else { v.text_untrusted(state.resume_preview, width: .Fill, wrap: true) }
-            }
+            if state.panel == .Diff {
+                match state.review {
+                    .Some(review) => draw_review(mut v, review.title, review.diff, state.scroll, review_height),
+                    .None => v.text("No current proposal. Nothing can be approved.")
+                }
+            } else { draw_review(mut v, "", state.resume_preview, state.scroll, review_height) }
         }
         let help = if state.panel == .Followups {
             if state.followup_editing { "Ctrl+G save | Esc cancel | Ctrl+C stop" }

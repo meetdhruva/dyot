@@ -49,7 +49,7 @@ pub fn describe_session(state: runtime.SessionState, project_state: str, next_ac
     if review is .Some(offer) { text.push("Context ${offer.context.requests} requests, ${offer.context.request_bytes} request bytes, ${offer.context.compacted_requests} compacted requests, ${offer.context.omitted_observations} omitted observations, ${offer.context.repeated_observations} repeated observations. Bytes exclude provider framing.\n") }
     if review is .Some(offer) && offer.review is .Some(plan) {
         for change in plan.changes {
-            text.push("\n${plain(change.path)}\n- ${plain(change.before)}\n+ ${plain(change.after)}\n")
+            text.push("\n${describe_change(change.path, change.before, change.after)}")
         }
         text.push("\n${plan.evidence.tests.len()} checks on the candidate. ${plan.evidence.failed_before.len()} reproduced failures.\n")
         if !plan.required_verifier_sha256.is_empty() { text.push("Verifier proof SHA-256 ${plain(plan.required_verifier_sha256)}\n") }
@@ -65,4 +65,127 @@ test "session output preserves unicode and isolates pasted controls" {
     let value = plain("Δ票\n\u{1b}[0m\u{202e}ok")
     assert value.starts_with("Δ票\\n") && !value.contains("\u{1b}") && !value.contains("\u{202e}")
     assert value != plain(value)
+}
+
+
+priv struct ChangeRow {
+    kind: str
+    old_line: u64 = 0
+    new_line: u64 = 0
+    text: str
+}
+
+priv fn change_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let parts = text.split("\n")
+    for at in 0..parts.len() {
+        if at + 1 < parts.len() { lines.push("${parts[at]}\n") }
+        else if !parts[at].is_empty() { lines.push(parts[at].clone()) }
+    }
+    lines
+}
+
+priv fn change_rows(before: str, after: str) -> Vec<ChangeRow> {
+    let old = change_lines(before)
+    let next = change_lines(after)
+    let rows: Vec<ChangeRow> = []
+    let prefix = 0u64
+    while prefix < old.len() && prefix < next.len() && old[prefix] == next[prefix] {
+        rows.push(ChangeRow { kind: " ", old_line: prefix + 1, new_line: prefix + 1, text: old[prefix].clone() })
+        prefix += 1
+    }
+    let old_end = old.len()
+    let new_end = next.len()
+    while old_end > prefix && new_end > prefix && old[old_end - 1] == next[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+    let old_count = old_end - prefix
+    let new_count = new_end - prefix
+    let bounded = old_count < 128 && new_count < 128
+        && before.len() + after.len() <= 2097152 / std.num.max(std.num.max(old_count, new_count), 1u64)
+    let costs: Vec<u64> = []
+    let stride = new_count + 1
+    if bounded {
+        for _ in 0..((old_count + 1) * stride) { costs.push(0) }
+        let i = old_count
+        while i > 0 {
+            i -= 1
+            let j = new_count
+            while j > 0 {
+                j -= 1
+                costs[i * stride + j] = if old[prefix + i] == next[prefix + j] {
+                    1 + costs[(i + 1) * stride + j + 1]
+                } else { std.num.max(costs[(i + 1) * stride + j], costs[i * stride + j + 1]) }
+            }
+        }
+    }
+    let i = prefix
+    let j = prefix
+    while i < old_end || j < new_end {
+        if bounded && i < old_end && j < new_end && old[i] == next[j] {
+            rows.push(ChangeRow { kind: " ", old_line: i + 1, new_line: j + 1, text: old[i].clone() })
+            i += 1
+            j += 1
+        } else if i < old_end && (!bounded || j == new_end || costs[(i - prefix + 1) * stride + j - prefix] >= costs[(i - prefix) * stride + j - prefix + 1]) {
+            rows.push(ChangeRow { kind: "-", old_line: i + 1, text: old[i].clone() })
+            i += 1
+        } else {
+            rows.push(ChangeRow { kind: "+", new_line: j + 1, text: next[j].clone() })
+            j += 1
+        }
+    }
+    while i < old.len() {
+        rows.push(ChangeRow { kind: " ", old_line: i + 1, new_line: j + 1, text: old[i].clone() })
+        i += 1
+        j += 1
+    }
+    rows
+}
+
+priv fn visible_line(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == 32 { end -= 1 }
+    let rendered = plain(text[0..end])
+    if end < text.len() { rendered.push("\\u0020".repeat(text.len() - end)) }
+    move rendered
+}
+
+pub fn describe_change(path: str, before: str, after: str) -> str {
+    let text = "File ${plain(path)}\nOld | New | Change (LF unless marked)\nControls, backslashes and trailing spaces are escaped.\n"
+    let rows = change_rows(before, after)
+    let has_changes = false
+    for row in rows { if row.kind != " " { has_changes = true } }
+    if !has_changes {
+        text.push("No changes.\n")
+        return text
+    }
+    let last_change: Option<u64> = .None
+    let next_change = 0u64
+    let omitted = 0u64
+    for at in 0..rows.len() {
+        if next_change < at { next_change = at }
+        if next_change == at {
+            while next_change < rows.len() && rows[next_change].kind == " " { next_change += 1 }
+        }
+        let near_next = next_change < rows.len() && next_change - at <= 2
+        let near_previous = false
+        if last_change is .Some(previous) { near_previous = previous <= at && at - previous <= 2 }
+        let row = rows[at]
+        if row.kind == " " && !near_next && !near_previous {
+            omitted += 1
+        } else {
+            if omitted > 0 { text.push("... $omitted unchanged lines omitted ...\n"); omitted = 0 }
+            let old_number = if row.old_line == 0 { "" } else { "${row.old_line}" }
+            let new_number = if row.new_line == 0 { "" } else { "${row.new_line}" }
+            let has_lf = row.text.ends_with("\n")
+            let content = if has_lf { row.text[0..row.text.len() - 1].clone() } else { row.text.clone() }
+            text.push("$old_number | $new_number | ${row.kind} ${visible_line(content)}\n")
+            if !has_lf { text.push("\\ No newline at end of file (${if row.kind == "-" { "old" } else if row.kind == "+" { "new" } else { "old and new" }})\n") }
+        }
+        if row.kind != " " { last_change = .Some(at) }
+    }
+    if omitted > 0 { text.push("... $omitted unchanged lines omitted ...\n") }
+    text.push("All changes shown. Only marked unchanged lines are omitted.\n")
+    text
 }

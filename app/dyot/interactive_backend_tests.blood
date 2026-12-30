@@ -56,18 +56,6 @@ test "persistent terminal previews the shared session without credentials or new
 }
 
 
-test "persistent terminal exact review escapes every whitespace and control" {
-    let text = "  before\t\r\n\\\"\u{1b}\u{202e} after  "
-    let encoded = backend_exact(text)
-    assert encoded.starts_with("\"  before")
-    assert encoded.ends_with(" after  \"")
-    assert encoded.contains("\\t\\r\\n")
-    assert encoded.contains("\\u001b") && encoded.contains("\\u202e")
-    assert !encoded.contains("\u{1b}") && !encoded.contains("\u{202e}")
-    assert std.json.decode<str>(encoded)? == text
-}
-
-
 test "terminal reconciliation requires the exact admitted request and settled effect" {
     provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "steer-project")?

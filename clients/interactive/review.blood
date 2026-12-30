@@ -1,0 +1,77 @@
+namespace interactive
+
+priv fn review_window(title: str, text: str, columns: u16, offset: u32, height: u32, method: ui.tokens.WidthMethod) -> str {
+    let shown = ""
+    let row = 0u64
+    let end = offset.to_u64() + std.num.max(height, 1u32).to_u64()
+    append_review_window(title, columns, offset.to_u64(), end, method, mut row, mut shown)
+    append_review_window(text, columns, offset.to_u64(), end, method, mut row, mut shown)
+    if row <= offset.to_u64() { return "End of review. Up returns to the changed lines." }
+    shown
+}
+
+priv fn append_review_window(source: str, columns: u16, offset: u64, end: u64, method: ui.tokens.WidthMethod, mut row: u64, mut shown: str) {
+    let at = 0u64
+    while at <= source.len() && row < end {
+        let width = std.num.max(columns.to_u64(), 1u64)
+        let probe_end = std.num.min(source.len(), at + width + 1)
+        let line_end = std.bytes.find_byte(source, at, probe_end, '\n')
+        let line = if line_end - at <= width && (line_end < probe_end || probe_end == source.len()) {
+            let start = at
+            let content_end = if line_end > start && line_end < source.len() && source.byte(line_end - 1) == '\r' { line_end - 1 } else { line_end }
+            at = line_end + 1
+            ui.tokens.TextLine { start, end: content_end, cols: 0 }
+        } else { ui.tokens.next_wrapped_line_with(source, width, mut at, method) }
+        if row >= offset {
+            if row > offset { shown.push("\n") }
+            shown.push(source[line.start..line.end])
+        }
+        row += 1
+    }
+}
+
+priv fn draw_review(mut view: tui.View<Message>, title: str, text: str, offset: u32, height: u32) {
+    let window = review_window(title, text, view.cols, offset, height, view.width_method)
+    view.text_untrusted(window, width: .Fill, height: .Fill)
+}
+
+test "review window retains narrow changed line tails after sixty five thousand rows" {
+    let text = "x\n".repeat(70000)
+    text.push("LAST\\t\\u202e")
+    let window = review_window("Review", text, 8u16, 70001u32, 4u32, .Unicode)
+    assert window.contains("LAST\\t")
+    assert window.contains("202e")
+    assert !window.contains("\u{202e}")
+    assert review_window("Review", text, 8u16, 90000u32, 4u32, .Unicode).starts_with("End of review.")
+}
+
+test "review window shows wrapped markers across narrow widths" {
+    for width in [1u16, 8u16, 20u16, 44u16] {
+        let text = "1 |  | - old\\t\n | 1 | + changed END"
+        let shown = ""
+        let offset = 0u32
+        while offset < 100 {
+            let window = review_window("Review", text, width, offset, 1u32, .Unicode)
+            if window.starts_with("End of review.") { break }
+            shown.push(window)
+            offset += 1
+        }
+        assert shown.contains("END")
+        assert shown.contains("old\\t")
+    }
+}
+
+test "review drawing exposes a late changed byte beyond the widget height limit" {
+    let state = State.new()
+    let text = "x\n".repeat(70000)
+    text.push(" | 1 | + LAST\\t\\u202e")
+    let _ = update(mut state, .Review(Review { id: "exact-binding", title: "Review", diff: text.clone() }))
+    let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    state.scroll = 70001
+    let app = tui.TestApp.new_mono<Message>(24u16, 24u16)
+    for _ in 0..20u64 {
+        let _ = app.draw() { v => draw(mut state, mut v) }
+        assert app.contains("LAST\\t\\u202e")
+    }
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.Approve("exact-binding"))
+}
