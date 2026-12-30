@@ -1,1 +1,10 @@
-Package { name: "cli", caps: [], deps: [Dep { name: "identity", caps: [] }, Dep { name: "runtime", caps: [] }, Dep { name: "inference", caps: [] }] }
+Package {
+    name: "cli"
+    caps: []
+    deps: [
+        Dep { name: "identity", caps: [] }
+        Dep { name: "runtime", caps: [] }
+        Dep { name: "domain", caps: [] }
+        Dep { name: "inference", caps: [] }
+    ]
+}

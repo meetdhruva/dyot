@@ -136,6 +136,7 @@ pub fn approve(review: Review) -> bool needs { std.sys.Stdio } fails { std.sys.I
     print_line("- \"${safe_text(review.find)}\"")?
     print_line("+ \"${safe_text(review.replacement)}\"")?
     print_line("\nRun both versions with the Blood VM in separate scratch directories.")?
+    print_line("Keep local copies of the selected files and declared Blood project inputs.")?
     print_line("Only run trusted code. The VM provides no process sandbox.")?
     print_line("Create the output only if a failing suite passes. Never overwrite a file.")?
     print_line("Type yes to continue. Enter declines.")?

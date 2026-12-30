@@ -1,19 +1,13 @@
 namespace dyot
 
-priv fn confirm_stage(stage: localfiles.Candidate, experiment: runtime.Experiment)
-    needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno, std.Malformed, runtime.Rejected }
+priv fn load_project(options: dyotcli.Options) -> localfiles.Snapshot
+    needs { std.os.Libc } fails { runtime.Rejected }
 {
-    let _ = localfiles.verify_candidate(stage, runtime.MAX_SOURCE_BYTES)?
-    let tests = localfiles.read_source(stage.directory, experiment.selection.tests, runtime.MAX_SOURCE_BYTES)?
-    if tests != experiment.suite { fail runtime.Rejected { message: "regression suite changed in scratch" } }
-}
-
-priv fn prepare_stage(scratch: str, experiment: runtime.Experiment, source: str) -> localfiles.Candidate
-    needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno, std.Malformed }
-{
-    let stage = localfiles.stage_source(scratch, experiment.selection.file, source, runtime.MAX_SOURCE_BYTES)?
-    let _ = localfiles.create_output(stage.directory, experiment.selection.tests, experiment.suite, runtime.MAX_SOURCE_BYTES)?
-    move stage
+    localfiles.capture_project(options.root, options.file, options.tests) catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.Malformed => fail runtime.Rejected { message: "project inputs must be valid UTF-8" },
+        std.os.Errno { .. } => fail runtime.Rejected { message: "cannot open selected source or test file, manifest or member directory" }
+    }
 }
 
 priv fn stage_path(directory: str) -> str {
@@ -60,28 +54,25 @@ priv fn explain_trial(version: runtime.TrialVersion, directory: str, error: bloo
     "Cannot verify the $subject in ${stage_path(directory)}. $reason ($error)"
 }
 
-layer Regression(compiler: str, scratch: str): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
+layer Regression(compiler: str, scratch: str, root: str, project: localfiles.Snapshot): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
     fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial fails { runtime.Rejected } {
         try {
             let source = match version {
                 .Original => experiment.baseline.clone()
                 .Candidate { .. } => experiment.candidate.clone()
             }
-            let stage = prepare_stage(scratch, experiment, source)?
-            let results = bloodchecks.run_trial(compiler, stage.directory, experiment.selection.tests) catch {
+            project.confirm_selection(experiment.baseline, experiment.suite)?
+            let directory = project.stage_trial(scratch, source)?
+            let results = bloodchecks.run_trial(compiler, directory, experiment.selection.tests) catch {
                 std.sys.IoError { .. } => fail runtime.Rejected { message: "could not run the Blood VM" },
-                error => fail runtime.Rejected { message: explain_trial(version, stage.directory, error) }
+                error => fail runtime.Rejected { message: explain_trial(version, directory, error) }
             }
-            confirm_stage(stage, experiment)?
+            project.confirm_trial(directory, source)?
             if version is .Candidate { baseline_directory } {
-                let original = localfiles.Candidate {
-                    directory: baseline_directory.clone()
-                    relative_path: experiment.selection.file.clone()
-                    source: experiment.baseline.clone()
-                }
-                confirm_stage(original, experiment)?
+                project.confirm_trial(baseline_directory, experiment.baseline)?
             }
-            runtime.Trial { directory: stage.directory.clone(), results: move results }
+            project.confirm_current(root)?
+            runtime.Trial { directory: move directory, results: move results }
         } catch {
             localfiles.Refused { message } => fail runtime.Rejected { message },
             std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "could not stage and confirm local test inputs" },

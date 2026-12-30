@@ -1,0 +1,86 @@
+namespace localfiles
+
+priv fn project_pair(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    create_at(dir, "rule.blood", "pub fn answer() -> u64 { 41 }")?
+    create_at(dir, "rule_tests.blood", "test \"correct result\" { assert answer() == 42 }")?
+}
+
+priv fn capture_pair(root: str) -> Snapshot needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed } {
+    capture_project(root, "rule.blood", "rule_tests.blood")?
+}
+
+test "a bare pair excludes other sources and refuses new project metadata" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "pair")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        project_pair(dir)?
+        create_at(dir, "unrelated.blood", "unrelated")?
+        let saved = capture_pair(root)?
+        assert saved.files.len() == 3
+        let changed = "pub fn answer() -> u64 { 42 }"
+        let copy = saved.stage_trial(root, changed)?
+        saved.confirm_trial(copy, changed)?
+        let trial = open_root(copy)?
+        defer std.os.DirFd.close_quiet(move trial)
+        assert !has_entry(trial, "unrelated.blood")?
+        create_at(trial, "extra.blood", "extra")?
+        let stale: Option<()> = try saved.confirm_trial(copy, changed)
+        assert stale.is_none()
+        create_at(dir, "package.blood", STANDALONE_PACKAGE)?
+        let different: Option<()> = try saved.confirm_current(root)
+        assert different.is_none()
+    }
+}
+
+test "a package preserves nested inputs and notices a new source" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "package")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        project_pair(dir)?
+        create_at(dir, "package.blood", "Package { name: \"rules\", caps: [] }")?
+        write_input(dir, ["src", "sibling.blood"], 0, "pub const LIMIT: u64 = 12")?
+        create_at(dir, "notes.txt", "not an input")?
+        let project = capture_pair(root)?
+        assert project.files.len() == 4
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "copies")?
+        defer std.os.remove_all(scratch)?
+        let copy = project.stage_trial(scratch, project.original())?
+        assert read_source(copy, "src/sibling.blood", 1024)? == "pub const LIMIT: u64 = 12"
+        let stage = open_root(copy)?
+        defer std.os.DirFd.close_quiet(move stage)
+        assert !has_entry(stage, "notes.txt")?
+        project.confirm_current(root)?
+        create_at(dir, "new.blood", "pub const OTHER: u64 = 7")?
+        let stale: Option<()> = try project.confirm_current(root)
+        assert stale.is_none()
+    }
+}
+
+test "an ambiguous or linked member cannot become a standalone trial" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "members")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        project_pair(dir)?
+        create_at(dir, "workspace.blood", "Workspace { members: [\"member\"] }")?
+        std.os.symlinkat(".", dir, "member")?
+        let linked: Option<Snapshot> = try capture_pair(root)
+        assert linked.is_none()
+        create_at(dir, "package.blood", STANDALONE_PACKAGE)?
+        let ambiguous: Option<Snapshot> = try capture_pair(root)
+        assert ambiguous.is_none()
+    }
+}
+
+test "duplicate normalized names and excessive file counts never enter a trial" {
+    let inputs = inventory()
+    add_input(mut inputs, "group/file.blood", "one")?
+    assert (try add_input(mut inputs, "Group/FILE.blood", "two")).is_err()
+    for n in 1..MAX_PROJECT_FILES { add_input(mut inputs, "file-$n.blood", "")? }
+    assert (try add_input(mut inputs, "extra.blood", "")).is_err()
+}

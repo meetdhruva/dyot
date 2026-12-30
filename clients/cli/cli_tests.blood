@@ -55,8 +55,8 @@ test "missing duplicate unknown and command specific flags are rejected" {
     }
 }
 
-test "sources tests and output use distinct portable filenames" {
-    for name in [".hidden.blood", "../rules.blood", "a/rules.blood", "a\\rules.blood", "package.blood", "WORKSPACE.blood", "x_tests.blood", "tests.blood", "CON.blood", "com1.extra.blood", "name .blood", "é.blood", "a..blood", "a.BLOOD", "a\n.blood"] {
+test "sources and suites use portable project paths and output stays a single filename" {
+    for name in [".hidden.blood", "../rules.blood", "a/../rules.blood", "a\\rules.blood", "package.blood", "WORKSPACE.blood", "x_tests.blood", "tests.blood", "CON.blood", "com1.extra.blood", "name .blood", "é.blood", "a..blood", "a.BLOOD", "a\n.blood"] {
         let args = run_args()
         args[4] = name.clone()
         assert (try parse(args)).is_err()
@@ -66,13 +66,19 @@ test "sources tests and output use distinct portable filenames" {
         args[6] = name.clone()
         assert (try parse(args)).is_err()
     }
-    for name in ["rules.blood", "RULES.blood", "rules_tests.blood", "package.blood", "../out.blood"] {
+    for name in ["rules.blood", "RULES.blood", "rules_tests.blood", "package.blood", "../out.blood", "dir/out.blood"] {
         let args = verify_args()
         args[12] = name.clone()
         assert (try parse(args)).is_err()
     }
-    assert is_filename("a-b_2.blood", false)
-    assert is_filename("CON_tests.blood", true)
+    let member = verify_args()
+    member[4] = "pkg/rules/a-b_2.blood"
+    member[6] = "pkg/rules/CON_tests.blood"
+    assert parse(member)?.file == "pkg/rules/a-b_2.blood"
+    for alias in ["/x.blood", "pkg//x.blood", "./x.blood", "a/CON/x.blood", ".git/x.blood", "a./x.blood", "a/package.blood", "a/-arg.blood"] {
+        member[4] = alias.clone()
+        assert (try parse(member)).is_err()
+    }
 }
 
 test "paths models prompt bounds and ports reject aliases and remote routes" {

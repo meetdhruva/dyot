@@ -1,7 +1,6 @@
 namespace runtime
 
 pub const MAX_TASK_BYTES: u64 = 4096
-pub const MAX_FILENAME_BYTES: u64 = 255
 priv const MAX_SUMMARY_BYTES: u64 = 4096
 pub const MAX_SOURCE_BYTES: u64 = 16384
 pub const MAX_PROPOSAL_BYTES: u64 = 262144
@@ -56,7 +55,7 @@ priv fn validate_text(text: str, max_bytes: u64) fails { Rejected } {
 }
 
 pub fn encode_task(task: Task) -> str fails { Rejected } {
-    validate_text(task.file, MAX_FILENAME_BYTES)?
+    validate_text(task.file, domain.MAX_PROJECT_PATH_BYTES)?
     validate_text(task.instruction, MAX_TASK_BYTES)?
     validate_text(task.source, MAX_SOURCE_BYTES)?
     if task.file.is_empty() || task.instruction.trim().is_empty() || task.source.trim().is_empty() {
@@ -112,7 +111,7 @@ pub fn apply_edit(proposal: Proposal) -> str fails { Rejected } {
 priv fn check_proposal(proposal: Proposal) fails { Rejected } {
     validate_text(proposal.summary, MAX_SUMMARY_BYTES)?
     validate_text(proposal.model, inference.MAX_MODEL_ID_BYTES)?
-    validate_text(proposal.file, MAX_FILENAME_BYTES)?
+    validate_text(proposal.file, domain.MAX_PROJECT_PATH_BYTES)?
     if proposal.summary.trim().is_empty() || proposal.model.is_empty() || proposal.file.is_empty() {
         reject("proposal requires a summary, a model and a file")?
     }

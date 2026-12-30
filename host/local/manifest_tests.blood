@@ -1,0 +1,97 @@
+namespace localfiles
+
+test "manifest reader accepts the local workspace fixture" {
+    let members = workspace_members("Workspace { members: [\"rules\", \"threshold\"] }\n")?
+    assert members.len() == 2 && members[0] == "rules" && members[1] == "threshold"
+    validate_package("Package { name: \"rules\", caps: [], test_caps: [], deps: [Dep { name: \"threshold\", caps: [] }] }\n")?
+    validate_package("Package { name: \"threshold\", caps: [] }\n")?
+    validate_lock("Lock { deps: [] }\n")?
+}
+
+test "manifest reader accepts ordering whitespace commas and line comments" {
+    let members = workspace_members("// workspace\r\nWorkspace\t{ toolchain: \"${identity.BLOOD_VERSION}\", members: [ \"pkg/rules\" // member\n \"pkg/threshold\", ], } // end")?
+    assert members.len() == 2 && members[0] == "pkg/rules" && members[1] == "pkg/threshold"
+    validate_package("Package { test_deps: [Dep { caps: [], name: \"test_helper\", },] version: \"1.2.3-beta\", entry: \"rules.main\" caps: [] toolchain: \"${identity.BLOOD_VERSION}\" name: \"rules\", deps: [Dep { name: \"threshold\" }] test_caps: [], }")?
+    validate_lock("// lock\nLock {\n deps : [\t],\n}\n// done")?
+    validate_package("Package { name: \"ui.app-2\", caps: [] }")?
+}
+
+test "manifest reader refuses unsupported workspace fields and malformed input" {
+    for text in [
+        "", "Workspace {}", "Workspace { members: [] }", "Workspace { members: [rules] }",
+        "Workspace { members: [\"rules\", \"rules\"] }",
+        "Workspace { members: [\"rules\"] members: [\"other\"] }",
+        "Workspace { members: [\"rules\"] grants: [] }",
+        "Workspace { members: [\"rules\"] default: \"rules\" }",
+        "Workspace { members: [\"rules\"] toolchain: \"v${identity.BLOOD_VERSION}\" }",
+        "Workspace { members: [\"rules\"] } Workspace {}",
+        "Workspace { members: [\"rules\",,] }",
+        "Workspace { members: [\"rules\"] };",
+        "Workspace { members: [\"rules\"] /* trailing */ }",
+        "Workspace { members: [\"$$directory\"] }",
+        "Workspace { members: [\"a\\nb\"] }",
+        "Workspace { members: [\"unfinished] }"
+    ] {
+        assert (try workspace_members(text)).is_err()
+    }
+}
+
+test "manifest reader refuses package authority and nonlocal dependencies" {
+    for field in [
+        "caps: [.Fs]", "test_caps: [.Env]", "grants: []", "ffi: Ffi {}",
+        "allow_ffi: true", "allow_callbacks: []", "batches: []", "src: \"src\"",
+        "trust: .Full", "unloaded: []", "windows: Windows {}",
+        "deps: [Dep { name: \"other\", source: .Blood }]",
+        "deps: [Dep { name: \"other\", source: .Path { path: \"../other\" } }]",
+        "deps: [Dep { name: \"other\", source: .Git { url: \"https://example.test\" } }]",
+        "deps: [Dep { name: \"other\", caps: [.Fs] }]",
+        "deps: [Dep { name: \"other\", allow_ffi: true }]",
+        "deps: [Dep { caps: [] }]",
+        "deps: [Dep { name: \"other\", name: \"again\" }]",
+        "deps: [Dep { name: \"../other\" }]",
+        "test_deps: [Dep { name: \"other\", source: .Blood }]"
+    ] {
+        assert (try validate_package("Package { name: \"rules\" caps: [] $field }")).is_err()
+    }
+    for text in [
+        "Package { name: \"rules\" }", "Package { caps: [] }", "Package {}",
+        "Package { name: \"rules\" caps: [] caps: [] }",
+        "Package { name: \"rules\" caps: [] deps: [Dep { name: \"other\" } Dep { name: \"other\" }] }",
+        "Package { name: \"rules\" caps: [] deps: [Dep { name: \"other\" }] test_deps: [Dep { name: \"other\" }] }",
+        "Package { name: \"rules\" caps: [] entry: read_entry() }",
+        "Package { name: \"rules\" caps: [] toolchain: \"0.0\" }",
+        "Package { name: \"1rules\" caps: [] }", "Package { name: \"a..b\" caps: [] }",
+        "Package { name: \"a.\" caps: [] }", "Package { name: \"\" caps: [] }",
+        "Package { name: \"rules\" caps: [] } trailing"
+    ] {
+        assert (try validate_package(text)).is_err()
+    }
+}
+
+test "manifest reader refuses nonempty or malformed locks" {
+    for text in [
+        "", "Lock {}", "Lock { deps: [Dep { name: \"remote\" }] }",
+        "Lock { deps: [] deps: [] }", "Lock { deps: [] version: \"1.0.0\" }",
+        "Lock { deps: [] } trailing", "Lock { deps: [],, }", "Lock { deps: [ }"
+    ] {
+        assert (try validate_lock(text)).is_err()
+    }
+}
+
+test "manifest reader refuses every truncated manifest prefix" {
+    let workspace = "Workspace { members: [\"rules\"] }"
+    let package = "Package { name: \"rules\" caps: [] deps: [Dep { name: \"other\" }] }"
+    let lock = "Lock { deps: [] }"
+    let workspace_bytes = std.bytes.of_str(workspace)
+    for end in 0..workspace_bytes.len() {
+        assert (try workspace_members(std.text.from_utf8_lossy(workspace_bytes[0..end]))).is_err()
+    }
+    let package_bytes = std.bytes.of_str(package)
+    for end in 0..package_bytes.len() {
+        assert (try validate_package(std.text.from_utf8_lossy(package_bytes[0..end]))).is_err()
+    }
+    let lock_bytes = std.bytes.of_str(lock)
+    for end in 0..lock_bytes.len() {
+        assert (try validate_lock(std.text.from_utf8_lossy(lock_bytes[0..end]))).is_err()
+    }
+}

@@ -35,30 +35,23 @@ test "real filesystem stage readback and exclusive output" {
         validate_root(root)?
         let root_alias: Option<()> = try validate_root(std.path.join(root, "linked_parent"))
         assert root_alias.is_none()
-        let candidate = stage_source(root, "example.blood", "namespace example\npub fn answer() -> u64 { 42 }\n", 4096)?
-        assert verify_candidate(candidate, 4096)? == candidate.source
-        let second = stage_source(root, "example.blood", candidate.source, 4096)?
-        assert second.directory != candidate.directory
-        let directory_stat = std.os.lstat(candidate.directory)?
+        let directory = fresh_directory(root)?
+        let second = fresh_directory(root)?
+        assert second != directory
+        let directory_stat = std.os.lstat(directory)?
         assert (std.sys.stat_mode(directory_stat).to_u32() & 511) == 448
-        let source_stat = std.os.lstat(std.path.join(candidate.directory, candidate.relative_path))?
+        let source = "namespace example\npub fn answer() -> u64 { 42 }\n"
+        assert create_output(directory, "example.blood", source, 4096)? == source
+        let source_stat = std.os.lstat(std.path.join(directory, "example.blood"))?
         assert (std.sys.stat_mode(source_stat).to_u32() & 511) == 384
-        assert create_output(candidate.directory, "example_tests.blood", "namespace example\ntest \"answer\" { assert answer() == 42 }\n", 4096)?.len() > 0
-        let collision: Option<str> = try create_output(candidate.directory, "example.blood", "changed", 4096)
+        let collision: Option<str> = try create_output(directory, "example.blood", "changed", 4096)
         assert collision.is_none()
-        assert verify_candidate(candidate, 4096)? == candidate.source
+        assert read_source(directory, "example.blood", 4096)? == source
         for path in ["linked.blood", "linked_parent/example.blood", "binary.blood", "invalid.blood", "directory.blood"] {
             let rejected: Option<str> = try read_source(root, path, 4096)
             assert rejected.is_none()
         }
         let oversized: Option<str> = try read_source(root, "large.blood", 2)
         assert oversized.is_none()
-        let candidate_dir = open_root(candidate.directory)?
-        defer std.os.DirFd.close_quiet(move candidate_dir)
-        let changed = candidate_dir.open_at_bytes(std.bytes.of_str(candidate.relative_path), std.os.O_WRONLY, 0)?
-        defer std.os.close_quiet(move changed)
-        std.os.write_all(changed, std.bytes.of_str("changed"))?
-        let stale: Option<str> = try verify_candidate(candidate, 4096)
-        assert stale.is_none()
     }
 }

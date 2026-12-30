@@ -1,0 +1,227 @@
+namespace localfiles
+
+priv const MAX_INPUT_BYTES: u64 = 262144
+priv const MAX_PROJECT_BYTES: u64 = 4194304
+priv const MAX_PROJECT_FILES: u64 = 512
+priv const MAX_DIRECTORY_ENTRIES: u64 = 4096
+priv const STANDALONE_PACKAGE: str = "Package {\n name: \"candidate\"\n caps: []\n test_caps: []\n}\n"
+
+@derive(Eq)
+priv struct ProjectFile { path: str, source: str }
+
+@derive(Copy, Eq)
+priv enum Layout { Pair, Package, Workspace }
+
+@derive(Eq)
+pub struct Snapshot {
+    priv source_index: u64
+    priv suite_index: u64
+    priv files: Vec<ProjectFile>
+    priv layout: Layout
+}
+
+priv struct Inventory {
+    files: Vec<ProjectFile>
+    paths: Set<str>
+    bytes: u64
+    entries: u64
+}
+
+priv fn inventory() -> Inventory {
+    Inventory { files: [], paths: Set.new<str>(), bytes: 0, entries: 0 }
+}
+
+priv fn add_input(mut inputs: Inventory, path: str, source: str) fails { Refused } {
+    if !domain.is_project_path(path) || !inputs.paths.insert(std.text.ascii_lower_str(path)) {
+        refuse("project contains an ambiguous or unsupported path")?
+    }
+    inputs.bytes += source.len()
+    if inputs.bytes > MAX_PROJECT_BYTES || inputs.files.len() >= MAX_PROJECT_FILES {
+        refuse("project exceeds the trial file or byte limit")?
+    }
+    inputs.files.push(ProjectFile { path: path.clone(), source: source.clone() })
+}
+
+priv fn has_entry(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    try {
+        let _ = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { false } else { fail std.os.Errno { code } }
+    }
+}
+
+priv fn relative_child(prefix: str, name: str) -> str {
+    if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+}
+
+priv fn collect_files(dir: std.os.DirFd, prefix: str, mut inputs: Inventory, staged: bool, member_root: bool)
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    let entries = dir.list_dir()?
+    inputs.entries += entries.len()
+    if inputs.entries > MAX_DIRECTORY_ENTRIES { refuse("project has too many directory entries")? }
+    for entry in entries {
+        let name = entry.name
+        if !staged && member_root && name == "package.blood" { continue }
+        if !staged && prefix.is_empty() && name == "package.lock" { continue }
+        let path = relative_child(prefix, name)
+        if entry.kind == .Symlink { refuse("project inputs cannot contain symbolic links")? }
+        if entry.kind == .Dir {
+            if !staged && name.starts_with(".") { continue }
+            if !domain.is_project_path(path) { refuse("project directory has an unsupported path")? }
+            let child = dir.open_dir_at_nofollow(name)?
+            defer std.os.DirFd.close_quiet(move child)
+            collect_files(child, path, mut inputs, staged, false)?
+            continue
+        }
+        if !staged {
+            let lower = std.text.ascii_lower_str(name)
+            if lower == "workspace.blood" || lower == "package.blood" || lower == "package.lock" {
+                refuse("nested package or workspace metadata is unsupported")?
+            }
+            if !lower.ends_with(".blood") { continue }
+        }
+        if entry.kind != .File || !domain.is_project_path(path) { refuse("expected a regular project input at a portable path")? }
+        add_input(mut inputs, path, read_at(dir, name, MAX_INPUT_BYTES)?)?
+    }
+}
+
+priv fn collect_package(dir: std.os.DirFd, prefix: str, mut inputs: Inventory)
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    let manifest = read_at(dir, "package.blood", MAX_INPUT_BYTES)?
+    validate_package(manifest)?
+    add_input(mut inputs, relative_child(prefix, "package.blood"), manifest)?
+    collect_files(dir, prefix, mut inputs, false, true)?
+}
+
+priv fn collect_workspace(dir: std.os.DirFd, mut inputs: Inventory)
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    let manifest = read_at(dir, "workspace.blood", MAX_INPUT_BYTES)?
+    let members = workspace_members(manifest)?
+    add_input(mut inputs, "workspace.blood", manifest)?
+    for member in members {
+        if !domain.is_project_path(member) { refuse("workspace requires explicit portable member paths")? }
+        let parts = member.split("/")
+        let first = dir.open_dir_at_nofollow(parts[0])?
+        let package_dir = walk(move first, parts, 1, parts.len())?
+        defer std.os.DirFd.close_quiet(move package_dir)
+        collect_package(package_dir, member, mut inputs)?
+    }
+}
+
+priv fn Inventory.sort_files(mut inputs: Inventory) {
+    inputs.files.sort_by(|left, right| std.text.cmp(left.path, right.path))
+}
+
+pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    if !domain.is_source_path(file, false) || !domain.is_source_path(tests, true) {
+        refuse("choose source and regression files under the project root")?
+    }
+    let dir = open_root(root)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let workspace = has_entry(dir, "workspace.blood")?
+    let package = has_entry(dir, "package.blood")?
+    let lock = has_entry(dir, "package.lock")?
+    let inputs = inventory()
+    if workspace && package { refuse("choose a root with a single project manifest")? }
+    if lock {
+        let text = read_at(dir, "package.lock", MAX_INPUT_BYTES)?
+        validate_lock(text)?
+        add_input(mut inputs, "package.lock", text)?
+    }
+    if workspace {
+        collect_workspace(dir, mut inputs)?
+    } else if package {
+        collect_package(dir, "", mut inputs)?
+    } else {
+        if lock || file.contains("/") || tests.contains("/") { refuse("select the Blood project root with its manifest")? }
+        add_input(mut inputs, "package.blood", STANDALONE_PACKAGE)?
+        add_input(mut inputs, file, read_at(dir, file, MAX_INPUT_BYTES)?)?
+        add_input(mut inputs, tests, read_at(dir, tests, MAX_INPUT_BYTES)?)?
+    }
+    inputs.sort_files()
+    let .Some(source_index) = inputs.files.find_index(|input| input.path == file) else {
+        fail Refused { message: "source must belong to the declared project" }
+    }
+    let .Some(suite_index) = inputs.files.find_index(|input| input.path == tests) else {
+        fail Refused { message: "regression suite must belong to the declared project" }
+    }
+    let layout: Layout = if workspace { .Workspace } else if package { .Package } else { .Pair }
+    Snapshot { source_index, suite_index, files: move inputs.files, layout }
+}
+
+pub fn Snapshot.original(project: Snapshot) -> str { project.files[project.source_index].source.clone() }
+
+pub fn Snapshot.suite(project: Snapshot) -> str { project.files[project.suite_index].source.clone() }
+
+pub fn Snapshot.confirm_selection(project: Snapshot, original: str, suite: str) fails { Refused } {
+    if project.original() != original { refuse("source changed during verification")? }
+    if project.suite() != suite { refuse("regression suite changed during verification")? }
+}
+
+pub fn Snapshot.confirm_current(project: Snapshot, root: str)
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    let live = capture_project(root, project.files[project.source_index].path, project.files[project.suite_index].path)?
+    if live != project {
+        live.confirm_selection(project.original(), project.suite())?
+        refuse("project inputs changed during verification")?
+    }
+}
+
+pub fn Snapshot.confirm_trial(project: Snapshot, directory: str, source: str)
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    let dir = open_root(directory)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let actual = inventory()
+    collect_files(dir, "", mut actual, true, false)?
+    actual.sort_files()
+    if actual.files.len() != project.files.len() { refuse("trial inputs changed in scratch")? }
+    for index in 0..actual.files.len() {
+        let input = project.files[index]
+        let observed = actual.files[index]
+        if observed.path != input.path { refuse("trial paths changed in scratch")? }
+        if index == project.source_index {
+            if observed.source != source { refuse("trial source changed after staging")? }
+        } else if observed.source != input.source { refuse("trial inputs changed in scratch")? }
+    }
+}
+
+priv fn write_input(dir: std.os.DirFd, parts: Vec<str>, at: u64, source: str)
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let name = parts[at]
+    if at + 1 == parts.len() {
+        create_at(dir, name, source)?
+        return
+    }
+    dir.mkdir_at_bytes(std.bytes.of_str(name), 448) catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { fail std.os.Errno { code } }
+    }
+    let child = dir.open_dir_at_nofollow(name)?
+    defer std.os.DirFd.close_quiet(move child)
+    write_input(child, parts, at + 1, source)?
+}
+
+pub fn Snapshot.stage_trial(project: Snapshot, scratch: str, source: str)
+    -> str needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
+    validate_source(source, MAX_INPUT_BYTES)?
+    let directory = fresh_directory(scratch)?
+    let dir = open_root(directory)?
+    defer std.os.DirFd.close_quiet(move dir)
+    for index in 0..project.files.len() {
+        let input = project.files[index]
+        let parts = input.path.split("/")
+        if index == project.source_index { write_input(dir, parts, 0, source)? }
+        else { write_input(dir, parts, 0, input.source)? }
+    }
+    project.confirm_trial(directory, source)?
+    directory
+}

@@ -5,12 +5,6 @@ pub struct Refused {
     message: str
 }
 
-pub struct Candidate {
-    directory: str
-    relative_path: str
-    source: str
-}
-
 priv fn refuse(message: str) fails { Refused } {
     fail Refused { message: message.clone() }
 }
@@ -90,13 +84,13 @@ priv fn read_at(dir: std.os.DirFd, leaf: str, max_bytes: u64) -> str
     if (std.sys.stat_mode(stat).to_u32() & 61440) != 32768 { refuse("target is not a regular file")? }
     let size = std.sys.stat_size(stat)
     if size < 0 || size.to_u64() > max_bytes { refuse("source exceeds the bounded byte limit")? }
-    let bytes = Vec.filled<u8>(max_bytes + 1, 0)
+    let bytes = Vec.filled<u8>(size.to_u64() + 1, 0)
     let used = 0u64
     loop {
-        let count = fd.read(mut bytes.items.slice_mut(used, max_bytes + 1))?
+        let count = fd.read(mut bytes.items.slice_mut(used, bytes.len()))?
         if count == 0 { break }
         used += count
-        if used > max_bytes { refuse("source exceeds the bounded byte limit")? }
+        if used > size.to_u64() { refuse("source grew during the bounded read")? }
     }
     let after = fd.fstat()?
     if std.sys.stat_meta(stat) != std.sys.stat_meta(after) || used != size.to_u64() {
@@ -142,20 +136,9 @@ pub fn create_output(root: str, relative_path: str, expected_source: str, max_by
     observed
 }
 
-pub fn verify_candidate(candidate: Candidate, max_bytes: u64) -> str
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+priv fn fresh_directory(private_parent: str) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
-    let observed = read_source(candidate.directory, candidate.relative_path, max_bytes)?
-    if observed != candidate.source { refuse("candidate changed after staging")? }
-    observed
-}
-
-pub fn stage_source(private_parent: str, relative_path: str, source: str, max_bytes: u64) -> Candidate
-    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
-{
-    validate_source(source, max_bytes)?
-    let parts = source_parts(relative_path)?
-    if parts.len() != 1 { refuse("staged source must have a single filename")? }
     let parent = open_root(private_parent)?
     defer std.os.DirFd.close_quiet(move parent)
     let pid = std.os.current_pid()
@@ -169,15 +152,5 @@ pub fn stage_source(private_parent: str, relative_path: str, source: str, max_by
         }
         if fresh { break name }
     } else { fail Refused { message: "no fresh candidate directory available" } }
-    let dir = parent.open_dir_at_nofollow(leaf)?
-    defer std.os.DirFd.close_quiet(move dir)
-    create_at(dir, "package.blood", "Package {\n name: \"candidate\"\n caps: []\n test_caps: []\n}\n")?
-    create_at(dir, relative_path, source)?
-    let observed = read_at(dir, relative_path, max_bytes)?
-    if observed != source { refuse("staged source does not match the expected bytes")? }
-    Candidate {
-        directory: std.path.join(private_parent, leaf)
-        relative_path: relative_path.clone()
-        source: source.clone()
-    }
+    std.path.join(private_parent, leaf)
 }

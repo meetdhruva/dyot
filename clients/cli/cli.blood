@@ -39,23 +39,6 @@ priv fn is_absolute(value: str) -> bool {
     true
 }
 
-priv fn is_filename(value: str, regression: bool) -> bool {
-    if value.len() > runtime.MAX_FILENAME_BYTES || !value.ends_with(".blood") || value.len() <= 6 { return false }
-    if !std.text.is_ascii_alnum(value.byte(0)) { return false }
-    for byte in std.bytes.of_str(value) {
-        if !std.text.is_ascii_alnum(byte) && byte != 95 && byte != 45 && byte != 46 { return false }
-    }
-    let lower = std.text.ascii_lower_str(value)
-    if lower == "package.blood" || lower == "workspace.blood" { return false }
-    let stem = lower[0..lower.len() - 6].clone()
-    if stem.ends_with(".") { return false }
-    let parts = stem.split(".")
-    let first = parts[0]
-    if first == "con" || first == "prn" || first == "aux" || first == "nul" { return false }
-    if first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && first.byte(3) >= 49 && first.byte(3) <= 57 { return false }
-    if regression { lower.ends_with("_tests.blood") } else { !lower.ends_with("_tests.blood") && lower != "tests.blood" }
-}
-
 priv fn is_model(value: str) -> bool {
     if value.is_empty() || value.len() > 255 || !std.text.is_ascii_alnum(value.byte(0)) { return false }
     let lower = std.text.ascii_lower_str(value)
@@ -161,7 +144,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }
     }
     if !is_absolute(options.root) { fail Invalid { message: "--root must be an absolute physical directory without aliases or control characters." } }
-    if !is_filename(options.file, false) { fail Invalid { message: "--file must be a portable source filename ending in .blood, excluding hidden, reserved and test filenames." } }
+    if !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
     if options.mode is .Run | .Edit | .Acp {
         let hosted = seen.contains("--provider") || seen.contains("--key-fd")
         if hosted {
@@ -176,8 +159,8 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     if options.prompt.len() > runtime.MAX_TASK_BYTES { fail Invalid { message: "--prompt must contain at most ${runtime.MAX_TASK_BYTES} bytes." } }
     if options.mode is .Verify | .Edit {
         if !is_absolute(options.compiler) || options.compiler == "/" || !is_absolute(options.scratch) { fail Invalid { message: "--compiler and --scratch must be absolute physical paths without aliases or control characters." } }
-        if !is_filename(options.tests, true) { fail Invalid { message: "--tests must be a portable regression filename ending in _tests.blood." } }
-        if !is_filename(options.output, false) { fail Invalid { message: "--output must be a portable source filename ending in .blood, excluding hidden, reserved and test filenames." } }
+        if !domain.is_source_path(options.tests, true) { fail Invalid { message: "--tests must be a portable project path ending in _tests.blood." } }
+        if options.output.contains("/") || !domain.is_source_path(options.output, false) { fail Invalid { message: "--output must be a portable source filename ending in .blood, excluding hidden, reserved and test filenames." } }
         if std.text.eq_ignore_ascii_case(options.file, options.tests) || std.text.eq_ignore_ascii_case(options.file, options.output) || std.text.eq_ignore_ascii_case(options.tests, options.output) { fail Invalid { message: "--file, --tests and --output must name distinct files." } }
     }
     move options
