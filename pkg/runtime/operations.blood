@@ -92,8 +92,9 @@ pub fn prepare_agent_operation(action: AgentAction) -> AgentOperation fails { Re
         if !domain.is_source_path(action.path, false) && !domain.is_source_path(action.path, true) { reject("patch requires a Blood source path")? }
         validate_text(action.before, MAX_SOURCE_BYTES)?
         validate_text(action.after, MAX_SOURCE_BYTES)?
-        if action.before == action.after || (action.before.is_empty() && !domain.is_source_path(action.path, true)) {
-            reject("source patches require a unique nonempty snippet")?
+        if action.before == action.after { reject("patch before and after are identical. Use a different replacement or skip this edit")? }
+        if action.before.is_empty() && !domain.is_source_path(action.path, true) {
+            reject("source patches need an exact nonempty before snippet. Only a named test appended to *_tests.blood may use empty before")?
         }
         return AgentOperation.Patch { patch: PatchOperation { path: action.path.clone(), before: action.before.clone(), after: action.after.clone() } }
     }

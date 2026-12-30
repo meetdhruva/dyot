@@ -109,3 +109,42 @@ test "selected suite must reproduce the issue even if another suite fails" {
         assert tests_only.evidence.is_empty()
     }
 }
+
+test "project feedback names baseline regression outcomes and candidate execution" {
+    let ready = project_outcome("correct")?
+    assert ready.summary.contains("Appended tests failing on original [rules_tests.blood > today]")
+    assert ready.summary.contains("Appended tests passing on original []")
+    provide { ProjectScenarios("correct") } {
+        let selected = judge_project(original_inputs(), "helpers/clock_tests.blood", proposed_inputs())?
+        assert selected.summary.contains("Candidate was not run")
+        let tests_only = judge_project(original_inputs(), "rules_tests.blood", test_extensions(proposed_inputs())?)?
+        assert tests_only.summary.contains("Candidate was not run")
+    }
+    assert project_outcome("still failing")?.summary.contains("Candidate failures remaining from original")
+}
+
+layer ProjectCoverageScenarios(positive_only: bool): Trials {
+    fn run(suites: Vec<str>, changes: Vec<domain.Change>) -> ProjectRun {
+        let candidate = changes.len() == 2
+        let extended = !changes.is_empty()
+        let results: Vec<domain.TestResult> = [domain.TestResult { name: "rules_tests.blood > existing", passed: candidate || !positive_only }]
+        if extended {
+            results.push(domain.TestResult { name: "rules_tests.blood > positive", passed: true })
+            if !positive_only { results.push(domain.TestResult { name: "rules_tests.blood > regression", passed: candidate }) }
+        }
+        ProjectRun { results }
+    }
+}
+
+test "project feedback distinguishes positive coverage without imposing failing additions" {
+    for positive_only in [true, false] {
+        provide { ProjectCoverageScenarios(positive_only) } {
+            let result = judge_project(original_inputs(), "rules_tests.blood", proposed_inputs())?
+            assert result.verdict == "ready_for_review" && !result.evidence.is_empty()
+            let failed = if positive_only { "" } else { "rules_tests.blood > regression" }
+            assert result.summary.contains("Appended tests failing on original [$failed]")
+            assert result.summary.contains("Appended tests passing on original [rules_tests.blood > positive]")
+            assert result.summary.contains("No new test reproduces the defect") == positive_only
+        }
+    }
+}

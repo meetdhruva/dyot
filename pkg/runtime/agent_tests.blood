@@ -136,7 +136,7 @@ test "agent stops repeated operation despite changing model summary" {
     let result = agent_run([agent_read("rules.blood"), repeated])?
     assert result.status == "blocked"
     assert result.summary.contains("Repeated action")
-    assert result.model_calls == 2
+    assert result.model_calls == 3
 }
 
 test "agent patch after proof invalidates ready status and opaque proof" {
@@ -515,5 +515,132 @@ test "agent retains both read ranges when distinct requests return identical sou
         let result = investigate("Boundary issue", agent_project())?
         assert result.status == "explanation" && result.model_calls == 3
         assert result.context.repeated_observations == 1 && result.context.omitted_observations == 0
+    }
+}
+
+layer AgentFeedbackRecovery: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let step = calls.fetch_add(1, .Relaxed)
+        if step == 2 {
+            assert request.contains("Repeated action was not executed")
+            assert request.contains("One recovery opportunity")
+        }
+        if step == 5 {
+            assert request.contains("Patch rejected for")
+            assert request.contains("staged_changes")
+            assert request.contains("unique exact snippet")
+        }
+        if step == 7 {
+            assert request.contains("Patch admitted")
+            assert request.contains("Current host proof supports ready_for_review")
+        }
+        let actions = [
+            agent_read("rules.blood"), agent_read("rules.blood"), agent_read("rules_tests.blood"),
+            agent_edit("rules.blood", "v <= 1", "v == 1"), agent_edit("rules.blood", "v", "x"),
+            agent_edit("rules.blood", "v == 1", "v < 1"), agent_check(), agent_action("finish")
+        ]
+        Completion { model: "offline", content: std.json.encode(actions[step]), prompt_tokens: 7, output_tokens: 3 }
+    }
+}
+
+test "agent recovers once from duplicate inspection and ambiguous staged edit without false approval" {
+    provide { AgentFixtureSource, AgentFeedbackRecovery, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "ready_for_review" && result.model_calls == 8
+        assert result.changes.len() == 1 && result.changes[0].after.contains("v < 1")
+    }
+}
+
+layer AgentReadDispatchCount: AgentEvents {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn before(action: str) {
+        if action == "read" { reads.fetch_add(1, .Relaxed) }
+        if action == "check" { assert reads.load(.Relaxed) == 2 }
+    }
+}
+
+test "agent duplicate recovery never dispatches the duplicate host read" {
+    provide { AgentFixtureSource, AgentFeedbackRecovery, AgentReadDispatchCount, AgentFixtureChecks } {
+        assert investigate("Boundary issue", agent_project())?.status == "ready_for_review"
+    }
+}
+
+test "agent stops the second duplicate even when distinct actions occurred between duplicates" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules.blood"),
+        agent_read("rules_tests.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1")
+    ])?
+    assert result.status == "blocked" && result.model_calls == 4
+    assert result.changes.is_empty() && result.evidence.is_empty()
+    assert result.summary.contains("Duplicate recovery unavailable")
+}
+
+layer AgentInvalidRecovery: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let step = calls.fetch_add(1, .Relaxed)
+        if step == 5 {
+            assert request.contains("Valid read shape")
+            assert request.contains("module.blood")
+            assert request.contains("\"all_suites_passed\":false")
+            assert request.contains("\"current\":false")
+        }
+        let actions = [agent_read("rules.blood"), agent_read("rules_tests.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(), agent_action("finish"), agent_check(), agent_action("finish")]
+        Completion { model: "offline", content: if step == 4 { "{}" } else { std.json.encode(actions[step]) }, prompt_tokens: 7, output_tokens: 3 }
+    }
+}
+
+layer AgentFreshProof: Checks {
+    let proofs: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult {
+        let generation = proofs.fetch_add(1, .Relaxed) + 1
+        assert tests == "rules_tests.blood" && changes.len() == 1 && changes[0].after == changes[0].before.replace("v <= 1", "v < 1")
+        CheckResult { verdict: "ready_for_review", summary: "Passed", evidence: "proof-$generation" }
+    }
+}
+
+test "agent can recheck an invalidated pass once without manufacturing a new edit" {
+    provide { AgentFixtureSource, AgentInvalidRecovery, AgentProgress, AgentFreshProof } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "ready_for_review" && result.model_calls == 7
+        assert result.evidence == "proof-2"
+    }
+}
+
+test "agent cannot cycle a rejected patch into repeated checks" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        agent_edit("rules.blood", "v == 1", "x"), agent_check(),
+        agent_edit("rules.blood", "v == 2", "x"), agent_check(), agent_action("finish")
+    ])?
+    assert result.status == "blocked" && result.model_calls == 8
+    assert result.evidence.is_empty() && result.summary.contains("Repeated action")
+}
+
+layer AgentPatchReceipts: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion fails { Rejected } {
+        let step = calls.fetch_add(1, .Relaxed)
+        if step == 4 {
+            let doc = std.json.Doc.parse(request) catch { std.json.Bad { .. } => fail Rejected { message: "invalid request JSON" } }
+            let history = field(doc.root(), "observations")?
+            assert history.contains("Patch admitted for \"rules.blood\"")
+            assert history.contains("Patch admitted for \"rules_tests.blood\"")
+            assert request.contains("boundary")
+            assert request.contains("\"all_suites_passed\":false")
+        }
+        let actions = [agent_read("rules.blood"), agent_read("rules_tests.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"), agent_edit("rules_tests.blood", "", "test \"boundary\" { assert !allowed(1) }\n"), agent_action("finish")]
+        Completion { model: "offline", content: std.json.encode(actions[step]), prompt_tokens: 7, output_tokens: 3 }
+    }
+}
+
+test "agent retains distinct admitted patch receipts for source and appended tests" {
+    provide { AgentFixtureSource, AgentPatchReceipts, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "blocked" && result.changes.len() == 2
+        assert result.context.repeated_observations == 0
     }
 }

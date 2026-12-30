@@ -26,36 +26,49 @@ priv fn incomplete(summary: str) -> CheckResult {
     CheckResult { verdict: "blocked", summary: summary.clone(), evidence: "" }
 }
 
-priv fn describe_failures(names: Vec<str>) -> str {
+priv const MAX_TEST_LIST_BYTES: u64 = 2048
+
+priv fn describe_test_names(names: Vec<str>) -> str {
     let summary = ""
     for name in names {
-        if summary.len() + name.len() > 2048 { summary.push(" (more failures omitted)"); break }
+        if summary.len() + name.len() > MAX_TEST_LIST_BYTES { summary.push(" (more test names omitted)"); break }
         if !summary.is_empty() { summary.push(", ") }
         summary.push(name)
     }
     move summary
 }
 
-priv fn preserves_tests(original: ProjectRun, baseline: ProjectRun, extensions: Vec<domain.Change>) -> bool {
+priv struct AppendedTests {
+    failing: Vec<str> = []
+    passing: Vec<str> = []
+}
+
+priv fn classify_appended_tests(original: ProjectRun, baseline: ProjectRun, extensions: Vec<domain.Change>) -> Option<AppendedTests> {
     let expected = Map.new<str, bool>()
     for result in original.results {
-        if expected.contains(result.name) { return false }
+        if expected.contains(result.name) { return .None }
         expected.insert(result.name.clone(), result.passed)
     }
+    let suites: Set<str> = Set.new()
+    for extension in extensions { suites.insert(extension.path.clone()) }
     let additions: Set<str> = Set.new()
+    let appended = AppendedTests {}
     let matched = 0u64
     for result in baseline.results {
         let previous: Option<bool> = try expected.get(result.name)
         if previous is .Some(passed) {
-            if passed != result.passed { return false }
+            if passed != result.passed { return .None }
             matched += 1
         } else {
-            for extension in extensions {
-                if result.name.starts_with("${extension.path} > ") { additions.insert(extension.path.clone()) }
-            }
+            let suite = result.name.split(" > ")[0]
+            if !suites.contains(suite) { continue }
+            additions.insert(suite.clone())
+            if result.passed { appended.passing.push(result.name.clone()) }
+            else { appended.failing.push(result.name.clone()) }
         }
     }
-    matched == original.results.len() && additions.len() == extensions.len()
+    if matched != original.results.len() || additions.len() != extensions.len() { return .None }
+    .Some(move appended)
 }
 
 pub fn judge_project(project: identity.ProjectInputs, tests: str, changes: Vec<domain.Change>) -> CheckResult
@@ -67,11 +80,11 @@ pub fn judge_project(project: identity.ProjectInputs, tests: str, changes: Vec<d
     let baseline_inputs = changed_manifest(project, extensions)?
     let candidate_inputs = changed_manifest(project, changes)?
     let baseline = Trials.run(suites, extensions)?
-    if !baseline.diagnostic.is_empty() { return incomplete("Original with proposed tests. ${baseline.diagnostic}") }
+    if !baseline.diagnostic.is_empty() { return incomplete("Original source with proposed tests. ${baseline.diagnostic} Candidate was not run. Correct the proposed tests or source diagnostics, then check again.") }
     let failing = match domain.assess_original(baseline.results) {
         .Ok(value) => value,
-        .Err(.AlreadyPassing) => { return incomplete("All ${baseline.results.len()} original tests pass. Reproduce the issue with a new regression test or explain why no change is needed.") },
-        .Err(_) => { return incomplete("The original needs distinct named tests.") }
+        .Err(.AlreadyPassing) => { return incomplete("All ${baseline.results.len()} tests pass on original source with proposed tests. Candidate was not run. Reproduce the issue with a new regression test or explain why no change is needed.") },
+        .Err(_) => { return incomplete("Original source with proposed tests needs distinct named tests. Candidate was not run.") }
     }
     let failures: Vec<str> = []
     let reproduced = false
@@ -81,26 +94,33 @@ pub fn judge_project(project: identity.ProjectInputs, tests: str, changes: Vec<d
             if result.name.starts_with("$tests > ") { reproduced = true }
         }
     }
-    let description = describe_failures(failures)
+    let description = describe_test_names(failures)
     if !reproduced {
         let suite = failures[0].split(" > ")[0]
-        return incomplete("$tests already passes. Original failures include $description. Read $suite, then use that failing suite for check. Each check covers all suites.")
+        return incomplete("$tests passes on original source with proposed tests. Original failures include $description. Candidate was not run. Read $suite, then use that failing suite for check. Each check covers all suites.")
     }
     if extensions.len() == changes.len() {
-        return CheckResult { verdict: "failed", summary: "Original failures include $description.${baseline.notes} Stage a source fix.", evidence: "" }
+        return CheckResult { verdict: "failed", summary: "Original source with proposed tests failed [$description].${baseline.notes} Candidate was not run because no source edit is staged. Stage a source fix.", evidence: "" }
     }
+    let appended_feedback = ""
     if !extensions.is_empty() {
         let changed_suites: Vec<str> = []
         for extension in extensions { changed_suites.push(extension.path.clone()) }
         let original = Trials.run(changed_suites, [])?
-        if !original.diagnostic.is_empty() { return incomplete("Unmodified project. ${original.diagnostic}") }
-        if !preserves_tests(original, baseline, extensions) { return incomplete("Preserve original test outcomes and add a distinct named test in each modified suite.") }
+        if !original.diagnostic.is_empty() { return incomplete("Unmodified project. ${original.diagnostic} Candidate was not run.") }
+        let .Some(appended) = classify_appended_tests(original, baseline, extensions) else {
+            return incomplete("Preserve original test outcomes and add a distinct named test in each modified suite. Candidate was not run.")
+        }
+        appended_feedback = " Appended tests failing on original [${describe_test_names(appended.failing)}]. Appended tests passing on original [${describe_test_names(appended.passing)}]."
+        if appended.failing.is_empty() {
+            appended_feedback.push(" No new test reproduces the defect. If regression coverage is requested, append a direct failing example and check again before finish.")
+        }
     }
     let candidate = Trials.run(suites, changes)?
-    if !candidate.diagnostic.is_empty() { return incomplete("Candidate. ${candidate.diagnostic}") }
+    if !candidate.diagnostic.is_empty() { return incomplete("Candidate with all staged edits. ${candidate.diagnostic}$appended_feedback") }
     match failing.assess_candidate(candidate.results) {
         .Repaired { tests: names, .. } => {
-            let summary = "Repaired ${failures.len()} failures. All ${names.len()} tests passed across ${suites.len()} suites."
+            let summary = "Repaired ${failures.len()} failures. All ${names.len()} candidate tests passed across ${suites.len()} suites.$appended_feedback"
             if extensions.is_empty() {
                 summary.push(" No new test yet. If the task requests coverage, append a named test using empty before and check again before finishing.")
             }
@@ -115,7 +135,7 @@ pub fn judge_project(project: identity.ProjectInputs, tests: str, changes: Vec<d
         },
         .Failed { new_failures, still_failing } => CheckResult {
             verdict: "failed"
-            summary: "Remaining failures [${describe_failures(still_failing)}]. New failures [${describe_failures(new_failures)}].${candidate.notes}"
+            summary: "Candidate failures remaining from original [${describe_test_names(still_failing)}]. New candidate failures [${describe_test_names(new_failures)}].${candidate.notes}$appended_feedback"
             evidence: ""
         },
         _ => incomplete("The candidate must run the exact same named tests as the baseline.")
