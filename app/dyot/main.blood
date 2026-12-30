@@ -1,15 +1,18 @@
 namespace dyot
 
-priv fn read_reviewed() -> runtime.Proposal needs { std.sys.Stdio } fails { std.sys.IoError, runtime.Rejected } {
+priv fn read_document(kind: str, limit: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, runtime.Rejected } {
     let bytes = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in_max(mut bytes, 4096)? > 0 {
-        if bytes.len() > runtime.MAX_PROPOSAL_BYTES { fail runtime.Rejected { message: "proposal exceeds its byte limit" } }
+        if bytes.len() > limit { fail runtime.Rejected { message: "$kind exceeds its byte limit" } }
     }
-    let input = bytes.to_str() catch { std.Malformed => fail runtime.Rejected { message: "expected a UTF-8 proposal on stdin" } }
-    runtime.read_proposal(input)?
+    bytes.to_str() catch { std.Malformed => fail runtime.Rejected { message: "expected a UTF-8 $kind on stdin" } }
 }
 
-priv fn approve(options: dyotcli.Options, proposal: runtime.Proposal) -> bool
+priv fn read_reviewed() -> runtime.Proposal needs { std.sys.Stdio } fails { std.sys.IoError, runtime.Rejected } {
+    runtime.read_proposal(read_document("proposal", runtime.MAX_PROPOSAL_BYTES)?)?
+}
+
+priv fn approve(options: dyotcli.Options, proposal: runtime.Proposal, project_files: u64) -> bool
     needs { std.sys.Stdio } fails { std.sys.IoError, terminal.Refused }
 {
     terminal.approve(terminal.Review {
@@ -18,6 +21,7 @@ priv fn approve(options: dyotcli.Options, proposal: runtime.Proposal) -> bool
         tests: std.path.join(options.root, options.tests)
         compiler: options.compiler.clone()
         scratch: options.scratch.clone()
+        project_files
         summary: proposal.summary.clone()
         find: proposal.find.clone()
         replacement: proposal.replacement.clone()
@@ -31,11 +35,11 @@ priv fn print_result(text: str) needs { std.sys.Stdio } fails { std.sys.IoError 
     std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$text\n"))?
 }
 
-priv fn review(options: dyotcli.Options, proposal: runtime.Proposal) -> u8
+priv fn review(options: dyotcli.Options, proposal: runtime.Proposal, prepared: PreparedReview) -> u8
     needs { std.sys.Stdio, std.os.Libc, std.sys.Process, runtime.Source }
     fails { std.sys.IoError, runtime.Rejected, terminal.Refused }
 {
-    let approved = options.mode == .Verify || approve(options, proposal)?
+    let approved = options.mode == .Verify || approve(options, proposal, prepared.context.project.files.len() + 2)?
     if !approved {
         print_result("{\"status\":\"declined\"}")?
         return 3
@@ -45,7 +49,7 @@ priv fn review(options: dyotcli.Options, proposal: runtime.Proposal) -> u8
         tests: options.tests.clone()
         output: options.output.clone()
     }
-    provide { Regression(options.compiler, options.scratch), Outputs(options.scratch) } {
+    provide { Regression(options.compiler, options.scratch, options.root, prepared), Outputs(options.scratch) } {
         let receipt = runtime.verify(selection, proposal, approved) catch {
             runtime.RegressionRefusal { assessment, baseline_directory, candidate_directory } => {
                 fail runtime.Rejected { message: explain_regression(assessment, baseline_directory, candidate_directory) }
@@ -58,7 +62,7 @@ priv fn review(options: dyotcli.Options, proposal: runtime.Proposal) -> u8
     0
 }
 
-priv fn request_proposal(options: dyotcli.Options) -> u8
+priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedReview>) -> u8
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Clock, runtime.Source, runtime.Model }
     fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot }
 {
@@ -69,12 +73,14 @@ priv fn request_proposal(options: dyotcli.Options) -> u8
         return 0
     }
     let instruction = if options.prompt.is_empty() { terminal.ask_task()? } else { options.prompt.clone() }
-    let proposal = runtime.suggest(options.file, instruction)?
-    if options.mode == .Run || proposal.status == "explanation" {
+    if prepared is .Some(inputs) {
+        let proposal = runtime.suggest_matching(options.file, instruction, .Some(inputs.project.original()))?
+        if proposal.status != "explanation" { return review(options, proposal, inputs)? }
         print_result(std.json.encode(proposal))?
-        return 0
+    } else {
+        print_result(std.json.encode(runtime.suggest(options.file, instruction)?))?
     }
-    review(options, proposal)?
+    0
 }
 
 priv fn run(options: dyotcli.Options) -> u8
@@ -99,18 +105,26 @@ priv fn run(options: dyotcli.Options) -> u8
         .Some(hosted.prepare(preferences(options), options.live_catalog)?)
     }
     validate_paths(options)?
+    if options.mode == .CheckReceipt {
+        let input = read_document("receipt", runtime.MAX_RECEIPT_BYTES)?
+        check_receipt(options, input)?
+        print_result("{\"status\":\"matches\"}")?
+        return 0
+    }
     provide { Sources(options.root) } {
         if options.mode == .Verify {
-            return review(options, read_reviewed()?)?
+            let proposal = read_reviewed()?
+            return review(options, proposal, prepare_review(options)?)?
         }
+        let prepared: Option<PreparedReview> = if options.mode == .Edit { .Some(prepare_review(options)?) } else { .None }
         let .Some(plan) = selected else {
             provide { Ollama(options.model, options.port) } {
-                return request_proposal(options)?
+                return request_proposal(options, prepared)?
             }
         }
         let session = start_session(plan, options.key_fd)?
         provide { HostedModel(session) } {
-            request_proposal(options)?
+            request_proposal(options, prepared)?
         }
     }
 }

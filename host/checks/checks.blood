@@ -32,14 +32,14 @@ priv struct Report {
 }
 
 priv fn valid_suite(suite: str) -> bool {
-    !suite.is_empty() && suite.ends_with("_tests.blood") && !suite.contains("/") && !suite.contains("\\") && !suite.starts_with("-") && !suite.contains("\u{0}")
+    domain.is_source_path(suite, true)
 }
 
 pub fn run_trial(compiler: str, stage: str, suite: str) -> Vec<domain.TestResult> needs { std.sys.Process } fails { CheckError, std.sys.IoError } {
     if !compiler.starts_with("/") || !stage.starts_with("/") || compiler.contains("\u{0}") || stage.contains("\u{0}") || !valid_suite(suite) { fail .InvalidInput }
     let command = std.sys.command(compiler)
     command.cwd = stage.clone()
-    command.args = ["test", "--json", "--engine", "vm", "--offline", "--timeout", "5", suite.clone()]
+    command.args = ["test", "--json", "--engine", "vm", "--offline", "--frozen", "--timeout", "5", suite.clone()]
     command.env = .Some(["BLOOD_NO_VERDICT_CACHE=1", "BLOOD_TOOLCHAIN=local", "BLOOD_TOOLCHAIN_AUTO=0", "BLOOD_OFFLINE=1"])
     command.timeout_ns = TRIAL_TIMEOUT_NS
     let output = std.sys.run_bytes(command, MAX_REPORT_BYTES)?

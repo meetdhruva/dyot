@@ -1,0 +1,36 @@
+namespace domain
+
+pub const MAX_PROJECT_PATH_BYTES: u64 = 1024
+pub const MAX_PROJECT_FILES: u64 = 512
+priv const MAX_COMPONENT_BYTES: u64 = 255
+priv const MAX_COMPONENTS: u64 = 24
+
+priv fn portable_component(part: str) -> bool {
+    if part.is_empty() || part.len() > MAX_COMPONENT_BYTES || part.ends_with(".") { return false }
+    if !std.text.is_ascii_alnum(part.byte(0)) { return false }
+    for byte in std.bytes.of_str(part) {
+        if !std.text.is_ascii_alnum(byte) && byte != 95 && byte != 45 && byte != 46 { return false }
+    }
+    let first = std.text.ascii_lower_str(part.split(".")[0])
+    if first == "con" || first == "prn" || first == "aux" || first == "nul" { return false }
+    if first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && first.byte(3) >= 49 && first.byte(3) <= 57 { return false }
+    true
+}
+
+pub fn is_project_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_PROJECT_PATH_BYTES { return false }
+    let parts = path.split("/")
+    if parts.len() > MAX_COMPONENTS { return false }
+    for part in parts {
+        if !portable_component(part) { return false }
+    }
+    true
+}
+
+pub fn is_source_path(path: str, regression: bool) -> bool {
+    if !is_project_path(path) || !path.ends_with(".blood") || path.ends_with("..blood") { return false }
+    let parts = path.split("/")
+    let leaf = std.text.ascii_lower_str(parts[parts.len() - 1])
+    if leaf == "package.blood" || leaf == "workspace.blood" { return false }
+    if regression { leaf.ends_with("_tests.blood") } else { !leaf.ends_with("_tests.blood") && leaf != "tests.blood" }
+}

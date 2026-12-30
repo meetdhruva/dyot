@@ -73,9 +73,14 @@ test "reject every incomplete or unrelated receipt" {
     assert rejected(receipt, 0)
 }
 
-test "suite operands cannot be options paths or missing regression suffix" {
+test "suite operands must be relative project paths with a regression suffix" {
     for suite in ["../rules_tests.blood", "/rules_tests.blood", "-x_tests.blood", "folder\\rules_tests.blood", "rules.blood", ""] {
         assert !valid_suite(suite)
     }
     assert valid_suite("rules_tests.blood")
+    assert valid_suite("pkg/rules/rules_tests.blood")
+    let nested = report(["Failed"])
+    nested.choices[0].path = "pkg/rules/rules_tests.blood"
+    assert parse_trial(std.json.encode(nested), 1, "pkg/rules/rules_tests.blood")?.len() == 1
+    assert rejected(nested, 1)
 }

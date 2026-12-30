@@ -3,4 +3,5 @@ Package {
     ffi: Ffi {}
     caps: [.Fs]
     test_caps: []
+    deps: [Dep { name: "domain", caps: [] }, Dep { name: "identity", caps: [] }]
 }

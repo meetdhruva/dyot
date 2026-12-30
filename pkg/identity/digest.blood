@@ -1,0 +1,33 @@
+namespace identity
+
+@derive(std.Json, Eq)
+pub struct FileDigest {
+    path: str
+    sha256: str
+}
+
+@derive(std.Json, Eq)
+pub struct ProjectInputs {
+    layout: str
+    files: Vec<FileDigest>
+}
+
+pub fn ProjectInputs.digest(project: ProjectInputs) -> str {
+    let manifest = "${project.layout}\n"
+    for file in project.files {
+        manifest.push("${file.sha256}  ${file.path}\n")
+    }
+    sha256(manifest)
+}
+
+pub fn sha256(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+pub fn is_sha256(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_digit(byte) && (byte < 97 || byte > 102) { return false }
+    }
+    true
+}
