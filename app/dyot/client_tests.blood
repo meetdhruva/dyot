@@ -9,6 +9,15 @@ test "only failed lookups can promise the task was never sent" {
     assert catalog_error(.HttpStatus(503)).contains("503")
 }
 
+test "provider failures distinguish authentication from account access" {
+    let unauthenticated = transport_error(.HttpStatus(401))
+    let denied = transport_error(.HttpStatus(403))
+    assert unauthenticated.contains("HTTP 401") && unauthenticated.contains("credential")
+    assert denied.contains("HTTP 403") && denied.contains("workspace permissions")
+    assert !denied.contains("credential")
+    assert catalog_error(.HttpStatus(403)).contains(denied)
+}
+
 test "a rejected test report identifies the version and scratch copy" {
     let message = explain_trial(.Candidate { baseline_directory: "/private/other" }, "/private/example/.candidate-7-1", .InvalidReport)
     assert message.contains("candidate in --scratch/.candidate-7-1")

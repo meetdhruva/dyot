@@ -57,6 +57,7 @@ pub fn help(catalog: str) -> str {
     text.push("  --provider PROVIDER --key-fd FD [--model MODEL]\n")
     text.push("  [--thinking MODE] [--max-output-tokens N]\n")
     text.push("  Add --catalog live with an explicit --model for a fresh lookup.\n")
+    text.push("A listed model may still require permission on the selected account.\n")
     text.push("\nChoose one provider per command or ACP session. Omitting --model uses\n")
     text.push("the listed default. The selected provider receives the task, the entire\n")
     text.push("selected source file, its name and the repair instructions. Requests\n")
