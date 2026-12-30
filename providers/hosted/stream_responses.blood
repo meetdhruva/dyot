@@ -1,0 +1,121 @@
+namespace hosted
+
+priv fn response_usage(root: std.json.Cursor) -> inference.TokenUsage fails { Error, std.json.Bad } {
+    let input = root.field("input_tokens")?.as_u64()?
+    let output = root.field("output_tokens")?.as_u64()?
+    if root.field("total_tokens")?.as_u64()? != usage_sum(input, output)? { fail Error.MalformedReply }
+    let cached: Option<u64> = .None
+    let reasoning: Option<u64> = .None
+    if root.get_field("input_tokens_details")? is .Some(details) { cached = optional_number(details, "cached_tokens")? }
+    if root.get_field("output_tokens_details")? is .Some(details) { reasoning = optional_number(details, "reasoning_tokens")? }
+    subset(cached, input)?
+    subset(reasoning, output)?
+    inference.TokenUsage { input_tokens: input, output_tokens: output, cached_input_tokens: cached, reasoning_tokens: reasoning }
+}
+
+priv fn check_response_identity(mut stream: StreamDecoder, response: std.json.Cursor) fails { Error, std.json.Bad } {
+    bind_request(mut stream, response.field("id")?.as_str()?)?
+    if response.field("object")?.as_str()? != "response" || response.field("model")?.as_str()? != stream.selection.model_id() { fail Error.MalformedReply }
+}
+
+priv fn stream_responses(mut stream: StreamDecoder, event: str, root: std.json.Cursor) fails { Error, std.json.Bad } {
+    let kind = root.field("type")?.as_str()?
+    if event != kind { fail Error.MalformedReply }
+    if kind == "error" { fail Error.Upstream }
+    if root.field("sequence_number")?.as_u64()? != stream.sequence { fail Error.MalformedReply }
+    stream.sequence += 1
+    if kind == "response.created" {
+        if stream.started { fail Error.MalformedReply }
+        let response = root.field("response")?
+        check_response_identity(mut stream, response)?
+        if response.field("status")?.as_str()? != "in_progress" { fail Error.MalformedReply }
+        stream.started = true
+        return
+    }
+    if !stream.started { fail Error.MalformedReply }
+    if kind == "response.completed" || kind == "response.incomplete" || kind == "response.failed" {
+        let response = root.field("response")?
+        check_response_identity(mut stream, response)?
+        if response.get_field("usage")? is .Some(value) && value.kind()? != .Null {
+            stream.usage = .Some(response_usage(value)?)
+            stream.usage_final = true
+        }
+        if kind == "response.completed" {
+            let output = response.field("output")?
+            let index = 0u64
+            let matched = false
+            loop {
+                let .Some(item) = output.next_elem()? else { break }
+                if item.field("type")?.as_str()? == "message" {
+                    if matched || item.field("id")?.as_str()? != stream.response_text_id || index != stream.response_output_index {
+                        fail Error.MalformedReply
+                    }
+                    matched = true
+                }
+                index += 1
+            }
+            if !matched { fail Error.MalformedReply }
+        }
+        stream.response_body = raw_json(response)?
+        stream.terminal = true
+        stream.stopped = true
+        stream.stop_reason = if kind == "response.completed" { "stop" } else { "incomplete" }
+        return
+    }
+    if kind == "response.in_progress" {
+        check_response_identity(mut stream, root.field("response")?)?
+        return
+    }
+    if kind == "response.refusal.delta" || kind == "response.refusal.done" {
+        if root.field("item_id")?.as_str()? != stream.response_text_id || root.field("output_index")?.as_u64()? != stream.response_output_index || root.field("content_index")?.as_u64()? != 0 { fail Error.MalformedReply }
+        let _ = root.field(if kind == "response.refusal.delta" { "delta" } else { "refusal" })?.as_str()?
+        stream.invalid_content = true
+        return
+    }
+    if kind == "response.output_text.delta" || kind == "response.output_text.done" {
+        let id = root.field("item_id")?.as_str()?
+        let output = root.field("output_index")?.as_u64()?
+        if root.field("content_index")?.as_u64()? != 0 || stream.response_text_done { fail Error.MalformedReply }
+        if stream.response_text_id.is_empty() {
+            if id.is_empty() || id.len() > 256 { fail Error.MalformedReply }
+            stream.response_text_id = id.clone()
+            stream.response_output_index = output
+        } else if stream.response_text_id != id || stream.response_output_index != output { fail Error.MalformedReply }
+        if kind == "response.output_text.delta" { append_text(mut stream, root.field("delta")?.as_str()?)? }
+        else {
+            if root.field("text")?.as_str()? != stream.text { fail Error.MalformedReply }
+            stream.response_text_done = true
+        }
+        return
+    }
+    if kind == "response.output_item.added" || kind == "response.output_item.done" {
+        let item = root.field("item")?
+        let item_kind = item.field("type")?.as_str()?
+        if item_kind != "reasoning" && item_kind != "message" { fail Error.MalformedReply }
+        if item_kind == "message" {
+            if item.field("role")?.as_str()? != "assistant" { fail Error.MalformedReply }
+            let id = item.field("id")?.as_str()?
+            let index = root.field("output_index")?.as_u64()?
+            if stream.response_text_id.is_empty() {
+                if id.is_empty() || id.len() > 256 { fail Error.MalformedReply }
+                stream.response_text_id = id.clone()
+                stream.response_output_index = index
+            } else if stream.response_text_id != id || stream.response_output_index != index { fail Error.MalformedReply }
+        }
+        return
+    }
+    if kind == "response.content_part.added" || kind == "response.content_part.done" {
+        let part = root.field("part")?
+        let part_kind = part.field("type")?.as_str()?
+        if root.field("item_id")?.as_str()? != stream.response_text_id || root.field("output_index")?.as_u64()? != stream.response_output_index || root.field("content_index")?.as_u64()? != 0 { fail Error.MalformedReply }
+        if part_kind == "refusal" {
+            let _ = part.field("refusal")?.as_str()?
+            stream.invalid_content = true
+        } else if part_kind != "output_text" { fail Error.MalformedReply }
+        return
+    }
+    if kind == "response.reasoning_summary_part.added" || kind == "response.reasoning_summary_part.done" || kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_summary_text.done" || kind == "response.reasoning_text.delta" || kind == "response.reasoning_text.done" {
+        return
+    }
+    fail Error.MalformedReply
+}

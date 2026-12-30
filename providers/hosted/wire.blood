@@ -46,25 +46,32 @@ fn validate_json(body: str) fails { Error, std.json.Bad } {
 }
 
 pub fn encode_request(selection: Selection, system_prompt: str, request: str, schema: str) -> str fails { Error } {
+    encode_selected(selection, system_prompt, request, schema, false)?
+}
+
+priv fn encode_selected(selection: Selection, system_prompt: str, request: str, schema: str, streaming: bool) -> str fails { Error } {
     if system_prompt.len() > inference.MAX_REQUEST_BYTES || request.len() > inference.MAX_REQUEST_BYTES || schema.len() > inference.MAX_REQUEST_BYTES { fail .Limit }
     if system_prompt.len() + request.len() + schema.len() > inference.MAX_REQUEST_BYTES { fail .Limit }
     try {
         validate_json(schema)?
         if std.json.Cursor.new(std.bytes.of_str(schema)).kind()? != .Object { fail Error.InvalidRequest }
     } catch { std.json.Bad { .. } | Error.MalformedReply => fail Error.InvalidRequest, _ => ? }
+    let stream_value = std.json.encode(streaming)
+    let usage_option = if streaming { ",\"stream_options\":{\"include_usage\":true}" } else { "" }
+    let stream_option = if streaming { ",\"stream\":true" } else { "" }
     let selected_model = std.json.encode(selection.model)
     let max_tokens = selection.max_output_tokens
     let system = std.json.encode(system_prompt)
     let user = std.json.encode(request)
     let wire = match selection.protocol {
-        .Responses => encode_responses(selection, system_prompt, request, schema)?
+        .Responses => encode_responses(selection, system_prompt, request, schema, streaming)?
         .ChatCompletions => {
             let thinking = if selection.thinking is .Default | .Off {
                 "\"thinking\":{\"type\":\"disabled\"}"
             } else {
                 "\"thinking\":{\"type\":\"enabled\"},\"reasoning_effort\":${std.json.encode(inference.effort_name(selection.thinking))}"
             }
-            "{\"model\":$selected_model,\"max_tokens\":$max_tokens,\"messages\":[{\"role\":\"system\",\"content\":$system},{\"role\":\"user\",\"content\":$user}],\"stream\":false,$thinking,\"response_format\":{\"type\":\"json_object\"}}"
+            "{\"model\":$selected_model,\"max_tokens\":$max_tokens,\"messages\":[{\"role\":\"system\",\"content\":$system},{\"role\":\"user\",\"content\":$user}],\"stream\":$stream_value$usage_option,$thinking,\"response_format\":{\"type\":\"json_object\"}}"
         }
         .Messages => {
             let thinking = match selection.thinking {
@@ -75,7 +82,7 @@ pub fn encode_request(selection: Selection, system_prompt: str, request: str, sc
             let effort = if selection.thinking is .Default | .Off { "" } else {
                 "\"effort\":${std.json.encode(inference.effort_name(selection.thinking))},"
             }
-            "{\"model\":$selected_model,\"max_tokens\":$max_tokens,\"system\":$system,\"messages\":[{\"role\":\"user\",\"content\":$user}]$thinking,\"output_config\":{$effort\"format\":{\"type\":\"json_schema\",\"schema\":$schema}}}"
+            "{\"model\":$selected_model,\"max_tokens\":$max_tokens,\"system\":$system,\"messages\":[{\"role\":\"user\",\"content\":$user}]$thinking$stream_option,\"output_config\":{$effort\"format\":{\"type\":\"json_schema\",\"schema\":$schema}}}"
         }
     }
     if wire.len() > inference.MAX_REQUEST_BYTES { fail Error.Limit }

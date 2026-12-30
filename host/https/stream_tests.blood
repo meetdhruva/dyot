@@ -1,0 +1,213 @@
+namespace inferencehttp
+
+priv struct StreamProbe {
+    calls: std.sync.Atomic<u64>
+    input_tokens: std.sync.Atomic<u64>
+    output_tokens: std.sync.Atomic<u64>
+    final_usage: std.sync.Atomic<bool>
+    terminal: std.sync.Atomic<bool>
+}
+
+priv fn StreamProbe.new() -> StreamProbe {
+    StreamProbe {
+        calls: std.sync.Atomic.new<u64>(0), input_tokens: std.sync.Atomic.new<u64>(0)
+        output_tokens: std.sync.Atomic.new<u64>(0), final_usage: std.sync.Atomic.new<bool>(false), terminal: std.sync.Atomic.new<bool>(false)
+    }
+}
+
+layer CaptureStream(probe: std.sync.Shared<StreamProbe>): StreamEvents {
+    fn observe(progress: hosted.StreamProgress) {
+        probe.with(|value| {
+            let _ = value.calls.fetch_add(1, .Relaxed)
+            if progress.usage is .Some(usage) {
+                value.input_tokens.store(usage.input_tokens, .Relaxed)
+                value.output_tokens.store(usage.output_tokens, .Relaxed)
+            }
+            value.final_usage.store(progress.usage_final, .Relaxed)
+            value.terminal.store(progress.terminal_seen, .Relaxed)
+        })
+    }
+}
+
+@derive(Eq, Copy)
+priv enum StreamTestError { Transport(Error), Protocol(hosted.Error) }
+
+priv fn run_test_stream(move child: std.sys.IoChild, config: str, key: str) -> hosted.Reply
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, StreamEvents } fails { StreamTestError }
+{
+    let selection = stream_selection() catch { hosted.InvalidSelection { .. } => {
+        std.sys.IoChild.abort(move child)
+        fail StreamTestError.Transport(.InvalidInput)
+    } }
+    let result = exchange_stream(move child, selection, config, key) catch {
+        hosted.Error.InvalidRequest => fail StreamTestError.Protocol(.InvalidRequest),
+        hosted.Error.MalformedReply => fail StreamTestError.Protocol(.MalformedReply),
+        hosted.Error.Limit => fail StreamTestError.Protocol(.Limit),
+        hosted.Error.Upstream => fail StreamTestError.Protocol(.Upstream),
+        hosted.Error.UsageOverflow => fail StreamTestError.Protocol(.UsageOverflow),
+        hosted.Error.OutputLimitExceeded { limit, prompt_tokens, output_tokens } => fail StreamTestError.Protocol(.OutputLimitExceeded { limit, prompt_tokens, output_tokens }),
+        reason => fail StreamTestError.Transport(reason)
+    }
+    match result.answer {
+        .Received(reply) => reply.clone(),
+        .Refused(reason) => fail StreamTestError.Protocol(reason),
+        .Withheld => fail StreamTestError.Transport(.CredentialReflection)
+    }
+}
+
+priv fn stream_selection() -> hosted.Selection fails { hosted.InvalidSelection } {
+    hosted.resolve(hosted.Preferences { provider: "opencode-go" })?
+}
+
+priv fn transport_stream(content: str = "proposal", output_tokens: u64 = 2) -> str {
+    let total = output_tokens + 7
+    let common = "\"id\":\"turn\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash\""
+    "data: {$common,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":${std.json.encode(content)}},\"finish_reason\":\"stop\"}]}\n\ndata: {$common,\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":$output_tokens,\"total_tokens\":$total}}\n\ndata: [DONE]\n\n"
+}
+
+priv fn child_stream(wire: str, suffix: str = "\n200") -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError }
+{
+    assert !wire.contains("'") && !suffix.contains("'")
+    fake_child("cat >/dev/null; printf '%s' '$wire'; printf '%s' '$suffix'")?
+}
+
+test "streaming requests use unbuffered curl and explicit SSE without changing private input" {
+    let selection = stream_selection()?
+    let body = hosted.encode_stream_request(selection, "policy", "task", "{}")?
+    let command = streaming_command(selection)?
+    assert command.args.contains("--no-buffer")
+    assert command.args.contains("https://opencode.ai/inference/go/openai/v1/chat/completions")
+    let config = streaming_config(selection, FAKE_KEY, FAKE_SESSION, body)?
+    assert config.contains("Accept: text/event-stream") && !config.contains("Accept: application/json")
+    assert config.contains("Authorization: Bearer $FAKE_KEY")
+    let literal = "{\"task\":\"Accept: application/json\"}"
+    let encoded = streaming_config(selection, FAKE_KEY, FAKE_SESSION, literal)?
+    assert encoded.contains("Accept: text/event-stream") && encoded.contains(quote_config(literal)?)
+    for arg in command.args { assert !arg.contains(FAKE_KEY) && !arg.contains("policy") && !arg.contains("task") }
+}
+
+test "native streaming transport reports progress validates HTTP and reaps its child" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let probe = std.sync.Shared.new(StreamProbe.new())
+        defer std.sync.Shared.release(move probe)
+        provide { CaptureStream(probe) } {
+            let child = child_stream(transport_stream("λ🙂"))?
+            let pid = child.pid()
+            let reply = run_test_stream(move child, "offline", FAKE_KEY)?
+            assert reply.content == "λ🙂" && reply.prompt_tokens == 7 && reply.output_tokens == 2
+            assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+        }
+        assert probe.with(|value| value.calls.load(.Relaxed)) > 0 && probe.with(|value| value.final_usage.load(.Relaxed)) && probe.with(|value| value.terminal.load(.Relaxed))
+        assert probe.with(|value| value.input_tokens.load(.Relaxed)) == 7 && probe.with(|value| value.output_tokens.load(.Relaxed)) == 2
+        provide { IgnoreStreamEvents } {
+            let child = child_stream("{\"error\":\"denied\"}", "\n401")?
+            assert (try run_test_stream(move child, "", FAKE_KEY)) is .Err(StreamTestError.Transport(.HttpStatus(401)))
+        }
+    }
+}
+
+test "output-limit refusal and premature EOF retain measured usage without a reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let probe = std.sync.Shared.new(StreamProbe.new())
+        defer std.sync.Shared.release(move probe)
+        provide { CaptureStream(probe) } {
+            let child = child_stream(transport_stream("proposal", 900))?
+            let pid = child.pid()
+            assert (try run_test_stream(move child, "", FAKE_KEY)) is .Err(StreamTestError.Protocol(.OutputLimitExceeded { limit: 768, prompt_tokens: 7, output_tokens: 900 }))
+            assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+        }
+        assert probe.with(|value| value.final_usage.load(.Relaxed)) && probe.with(|value| value.output_tokens.load(.Relaxed)) == 900
+        let partial = std.sync.Shared.new(StreamProbe.new())
+        defer std.sync.Shared.release(move partial)
+        provide { CaptureStream(partial) } {
+            let child = child_stream(transport_stream().replace("data: [DONE]\n\n", ""))?
+            assert (try run_test_stream(move child, "", FAKE_KEY)) is .Err(StreamTestError.Protocol(.MalformedReply))
+        }
+        assert partial.with(|value| value.final_usage.load(.Relaxed)) && !partial.with(|value| value.terminal.load(.Relaxed))
+        assert partial.with(|value| value.output_tokens.load(.Relaxed)) == 2
+    }
+}
+
+test "streamed text credentials are withheld even when encoded or split across output" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IgnoreStreamEvents } {
+        let escaped = transport_stream(FAKE_KEY).replace("fake-dyot", "fake\\u002ddyot")
+        let child = child_stream(escaped)?
+        assert (try run_test_stream(move child, "", FAKE_KEY)) is .Err(StreamTestError.Transport(.CredentialReflection))
+        let child = child_stream(transport_stream(FAKE_KEY))?
+        assert (try run_test_stream(move child, "", FAKE_KEY)) is .Err(StreamTestError.Transport(.CredentialReflection))
+    }
+}
+
+test "stream cancellation while reading or writing reaps the owned child promptly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IgnoreStreamEvents } {
+        for read_input in [false, true] {
+            let pids = std.sync.Channel.new<u32>(1)
+            defer std.sync.Channel.release(move pids)
+            let started_ns = std.sys.Clock.now()
+            let pid = 0u32
+            scope(max_concurrency = 1) {
+                let task = fork {
+                    let script = if read_input { "cat >/dev/null; sleep 30" } else { "sleep 30" }
+                    let child = fake_child(script) catch { std.sys.IoError { .. } => fail StreamTestError.Transport(.SpawnFailed) }
+                    assert pids.send(child.pid()).is_ok()
+                    let input = ""
+                    if !read_input { for _ in 0..131072 { input.push("x") } }
+                    run_test_stream(move child, input, FAKE_KEY)?
+                }
+                let .Ok(child_pid) = pids.recv_timeout(1000000000) else {
+                    std.tasks.Task.cancel(move task)
+                    assert false
+                    return
+                }
+                pid = child_pid
+                std.tasks.Task.cancel(move task)
+            }
+            assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+            assert std.sys.Clock.now() - started_ns < 1000000000
+        }
+    }
+}
+
+test "stream errors refuse extra bytes missing trailers and oversized wire data" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IgnoreStreamEvents } {
+        for suffix in ["", "200", "\n2xx", "\n301"] {
+            let child = child_stream(transport_stream(), suffix)?
+            assert (try run_test_stream(move child, "", FAKE_KEY)).is_err()
+        }
+        let child = child_stream("${transport_stream()}data: {}\n\n")?
+        assert (try run_test_stream(move child, "", FAKE_KEY)) is .Err(StreamTestError.Protocol(.MalformedReply))
+        let child = fake_child("cat >/dev/null; head -c 2097157 /dev/zero")?
+        let pid = child.pid()
+        assert (try run_test_stream(move child, "", FAKE_KEY)) is .Err(StreamTestError.Transport(.ResponseLimit))
+        assert (try std.sys.Process.kill(pid.to_u64(), 0)).is_err()
+    }
+}
+
+test "the streaming API rejects an invalid private account before starting a process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IgnoreStreamEvents } {
+        let session = Session { selection: stream_selection()?, key: "", session_id: FAKE_SESSION }
+        let streamed = try { let _ = session.stream("policy", "task", "{}")?; false } catch {
+            Error.InvalidInput => true,
+            _ => ?
+        }
+        assert streamed
+    }
+}
+
+test "a completely framed refusal accounts independently from permission to use its content" {
+    provide { std.sys.Host, std.tasks.PoolTasks, IgnoreStreamEvents } {
+        let selection = stream_selection()?
+        let refused = transport_stream().replace("\"finish_reason\":\"stop\"", "\"finish_reason\":\"length\"")
+        let child = child_stream(refused)?
+        let receipt = exchange_stream(move child, selection, "", FAKE_KEY)?
+        assert receipt.usage.input_tokens == 7 && receipt.usage.output_tokens == 2
+        assert receipt.answer is .Refused(_)
+        let hidden = child_stream(transport_stream(FAKE_KEY))?
+        let suppressed = exchange_stream(move hidden, selection, "", FAKE_KEY)?
+        assert suppressed.answer is .Withheld && suppressed.usage.output_tokens == 2
+        let unfinished = child_stream(transport_stream().replace("data: [DONE]\n\n", ""))?
+        let result: Option<StreamResult> = try exchange_stream(move unfinished, selection, "", FAKE_KEY)
+        assert result.is_none()
+    }
+}

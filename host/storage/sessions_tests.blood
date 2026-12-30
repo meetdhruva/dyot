@@ -23,10 +23,10 @@ priv fn validate_attempt(store: Store, writer: Writer) -> runtime.SessionState
     assert denied.is_none()
     let hold = record(store, admission.state, .Reserve(8000))?
     assert hold.model_calls == 1 && hold.held_tokens == 8000 && !hold.usage_complete
-    let settled = record(store, hold, .Settle { prompt_tokens: 2000, output_tokens: 100 })?
+    let settled = record(store, hold, .Settle(inference.TokenUsage { input_tokens: 2000, output_tokens: 100 }))?
     assert settled.usage_complete && settled.held_tokens == 0 && runtime.session_charge(settled)? == 2100
     let again = record(store, settled, .Reserve(8000))?
-    let late: Option<runtime.SessionState> = try record(store, hold, .Settle { prompt_tokens: 5, output_tokens: 3 })
+    let late: Option<runtime.SessionState> = try record(store, hold, .Settle(inference.TokenUsage { input_tokens: 5, output_tokens: 3 }))
     assert late.is_none()
     let stopped = record(store, again, .Stop)?
     assert stopped.stopped && stopped.held_tokens == 8000 && !stopped.usage_complete
@@ -67,7 +67,7 @@ test "a durable admission holds uncertain usage across reopen and prevents overb
         request.expected_revision = view.revision
         let refused: Option<runtime.Admission> = try admit(reopened, writer, request)
         assert refused.is_none()
-        let known = record(reopened, view, .Settle { prompt_tokens: 40, output_tokens: 60 })?
+        let known = record(reopened, view, .Settle(inference.TokenUsage { input_tokens: 40, output_tokens: 60 }))?
         assert known.status == "stopped" && known.usage_complete && known.prompt_tokens == 2040
         let accepted = admit(reopened, writer, request)?
         assert accepted.state.revision == 2 && accepted.state.output_tokens == 160

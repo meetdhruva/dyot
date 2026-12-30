@@ -175,8 +175,10 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             let .Some(account) = session else { fail InteractiveFailure { message: "No provider session was authorized at launch. History remains available. Restart with an approved credential descriptor to investigate." } }
             let active = account.for_turn(selected) catch { inferencehttp.CredentialError { message } => fail InteractiveFailure { message } }
             validate_private_task(active, command.task) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-            provide { UseHostedSession(active), BackendProgress(progress) } {
-                investigate_session(store, project_paths(turn), command, selected.output_limit()) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            provide { BackendProgress(progress), TerminalTransfers(progress) } {
+                provide { UseHostedSession(active) } {
+                    investigate_session(store, project_paths(turn), command, selected.output_limit()) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+                }
             }
         }
         backend_snapshot(store, admission.state, request.context.route_id, true)?

@@ -1,0 +1,134 @@
+namespace inferencehttp
+
+pub shareable service StreamEvents {
+    fn observe(progress: hosted.StreamProgress)
+}
+
+layer IgnoreStreamEvents: StreamEvents {
+    fn observe(progress: hosted.StreamProgress) {}
+}
+
+priv fn streaming_command(selection: hosted.Selection) -> std.sys.Command fails { Error } {
+    let path = selection.completion_path() catch { hosted.InvalidSelection { .. } => fail Error.InvalidInput }
+    let command = request_command(.Completion(path))
+    command.args.push("--no-buffer")
+    move command
+}
+
+priv fn streaming_config(selection: hosted.Selection, key: str, session_id: str, body: str) -> str fails { Error } {
+    encode_config(selection.route(), key, session_id, body, .Events)?
+}
+
+priv fn send_stream_input(mut child: std.sys.IoChild, config: str, started_ns: u64)
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { Error }
+{
+    let input = std.bytes.of_str(config)
+    let sent = 0u64
+    while sent < input.len() {
+        check_budget(started_ns)?
+        let count = child.write_some(input[sent..input.len()]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0,
+            std.sys.IoError { .. } => { if std.tasks.scope_cancelled() { fail Error.Cancelled }; fail Error.IoFailed }
+        }
+        sent += count
+        if count == 0 {
+            std.tasks.sleep(std.time.Duration { ns: WRITE_BACKOFF_NS.to_i64() }) catch { std.tasks.Cancelled { .. } => fail Error.Cancelled }
+        }
+    }
+    child.close_stdin()
+}
+
+priv fn wait_stream(mut child: std.sys.IoChild, started_ns: u64)
+    needs { std.sys.Clock } fails { Error }
+{
+    loop {
+        check_budget(started_ns)?
+        let status = child.wait_within(READ_SLICE_NS) catch { std.sys.IoError { .. } => fail Error.IoFailed }
+        if status is .Some(exit) {
+            match exit {
+                .Code(0) => return,
+                .Code(28) => fail Error.Timeout,
+                .Code(63) => fail Error.ResponseLimit,
+                _ => fail Error.IoFailed
+            }
+        }
+    }
+}
+
+priv fn stream_status(tail: Vec<u8>) fails { Error } {
+    if tail.len() != STATUS_SUFFIX_BYTES || tail[0] != 10 { fail Error.MalformedResponse }
+    let status = 0u64
+    for i in 1..STATUS_SUFFIX_BYTES {
+        if !std.text.is_ascii_digit(tail[i]) { fail Error.MalformedResponse }
+        status = status * 10 + (tail[i] - 48).to_u64()
+    }
+    if status != HTTP_SUCCESS_STATUS { fail Error.HttpStatus(status) }
+}
+
+pub enum StreamAnswer { Received(hosted.Reply), Refused(hosted.Error), Withheld }
+
+pub struct StreamResult {
+    usage: inference.TokenUsage
+    answer: StreamAnswer
+}
+
+priv fn exchange_stream(move child: std.sys.IoChild, selection: hosted.Selection, config: str, key: str) -> StreamResult
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, StreamEvents } fails { Error, hosted.Error }
+{
+    defer std.sys.IoChild.abort(move child)
+    let started_ns = std.sys.Clock.now()
+    let decoder = hosted.StreamDecoder.new(selection)
+    let received = std.bytes.Bytes.new()
+    let tail: Vec<u8> = []
+    let failure: Option<hosted.Error> = .None
+    let wire_bytes = 0u64
+    send_stream_input(mut child, config, started_ns)?
+    loop {
+        check_budget(started_ns)?
+        received.clear()
+        let count = child.read_stdout_within(mut received, READ_SLICE_NS) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } | std.sys.IoError { kind: .TimedOut, .. } => { continue },
+            std.sys.IoError { .. } => { if std.tasks.scope_cancelled() { fail Error.Cancelled }; fail Error.IoFailed }
+        }
+        if count == 0 { break }
+        if count > inference.MAX_RESPONSE_BYTES + STATUS_SUFFIX_BYTES - wire_bytes { fail Error.ResponseLimit }
+        wire_bytes += count
+        let chunk: Vec<u8> = []
+        for byte in tail { chunk.push(byte) }
+        for byte in received.view_of() { chunk.push(byte) }
+        if chunk.len() > STATUS_SUFFIX_BYTES {
+            let used = chunk.len() - STATUS_SUFFIX_BYTES
+            if failure.is_none() {
+                decoder.feed(chunk.view_of()[0..used]) catch { reason => { failure = .Some(reason) } }
+            }
+            tail.clear()
+            for i in used..chunk.len() { tail.push(chunk[i]) }
+            StreamEvents.observe(decoder.progress())
+        } else { tail = move chunk }
+    }
+    wait_stream(mut child, started_ns)?
+    stream_status(tail)?
+    StreamEvents.observe(decoder.progress())
+    if failure is .Some(reason) { fail reason }
+    let usage = decoder.final_usage()?
+    let reply = decoder.finish() catch {
+        reason => { return StreamResult { usage, answer: .Refused(reason) } }
+    }
+    check_content(reply.content, key) catch {
+        Error.CredentialReflection => { return StreamResult { usage, answer: .Withheld } },
+        _ => ?
+    }
+    StreamResult { usage, answer: .Received(move reply) }
+}
+
+pub fn Session.stream(session: Session, system_prompt: str, request: str, schema: str) -> StreamResult
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, StreamEvents } fails { hosted.Error, Error }
+{
+    if std.tasks.scope_cancelled() { fail Error.Cancelled }
+    let body = hosted.encode_stream_request(session.selection, system_prompt, request, schema)?
+    let config = streaming_config(session.selection, session.key, session.session_id, body)?
+    let command = streaming_command(session.selection)?
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(command, options) catch { std.sys.IoError { .. } => fail Error.SpawnFailed }
+    exchange_stream(move child, session.selection, config, session.key)?
+}

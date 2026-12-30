@@ -40,8 +40,12 @@ priv fn quote_config(value: str) -> str fails { Error } {
     "\"$escaped\""
 }
 
-priv fn request_headers(route: hosted.Route, key: str) -> str fails { Error } {
-    let config = "header = \"Accept: application/json\"\nheader = \"User-Agent: Dyot/${identity.VERSION}\"\n"
+@derive(Copy, Eq)
+priv enum ReplyFormat { Document, Events }
+
+priv fn request_headers(route: hosted.Route, key: str, format: ReplyFormat = .Document) -> str fails { Error } {
+    let media = match format { .Document => "application/json", .Events => "text/event-stream" }
+    let config = "header = \"Accept: $media\"\nheader = \"User-Agent: Dyot/${identity.VERSION}\"\n"
     if route == .OpenAI {
         if !valid_key(key) { fail Error.InvalidInput }
         config.push("header = ${quote_config("Authorization: Bearer $key")?}\n")
@@ -54,14 +58,14 @@ priv fn request_headers(route: hosted.Route, key: str) -> str fails { Error } {
     config
 }
 
-priv fn encode_config(route: hosted.Route, key: str, session_id: str, body: str) -> str fails { Error } {
+priv fn encode_config(route: hosted.Route, key: str, session_id: str, body: str, format: ReplyFormat = .Document) -> str fails { Error } {
     if !valid_key(key) || !valid_session(session_id) || body.is_empty() || body.len() > inference.MAX_REQUEST_BYTES { fail Error.InvalidInput }
     if body.contains(key) { fail Error.CredentialReflection }
     let document = std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: hosted.MAX_JSON_DEPTH, surrogates: .Reject }) catch { std.json.Bad { .. } => fail Error.InvalidInput }
     if !document.root().is_object() { fail Error.InvalidInput }
     if contains_key(document.encode(), key) { fail Error.CredentialReflection }
     let config = "header = \"Content-Type: application/json\"\n"
-    config.push(request_headers(route, key)?)
+    config.push(request_headers(route, key, format)?)
     if route == .OpenCodeGo {
         config.push("header = ${quote_config("Authorization: Bearer $key")?}\n")
         config.push("header = ${quote_config("x-opencode-session: $session_id")?}\n")

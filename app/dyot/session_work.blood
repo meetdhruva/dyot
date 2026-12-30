@@ -168,11 +168,13 @@ priv fn run_persistent(move options: dyotcli.Options) -> u8
     validate_private_task(session, request.task)?
     let selection = session.selection()
     request.route = selection_label(selection)
-    let result = provide { UseHostedSession(session) } {
-        if options.json {
-            provide { StreamProgress } { investigate_session(store, paths, request, selection.output_limit())? }
-        } else {
-            provide { QuietProgress } { investigate_session(store, paths, request, selection.output_limit())? }
+    let result = if options.json {
+        provide { StreamProgress, PrintTransfers } {
+            provide { UseHostedSession(session) } { investigate_session(store, paths, request, selection.output_limit())? }
+        }
+    } else {
+        provide { QuietProgress, QuietTransfers } {
+            provide { UseHostedSession(session) } { investigate_session(store, paths, request, selection.output_limit())? }
         }
     }
     session_result(store, result, options.json, start_ns)?

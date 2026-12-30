@@ -82,6 +82,24 @@ priv fn transport_error(reason: inferencehttp.Error) -> str {
 @derive(Copy)
 priv enum TaskMode { SingleFile, Investigation }
 
+priv fn model_completion(selection: hosted.Selection, reply: hosted.Reply) -> runtime.Completion {
+    runtime.Completion {
+        model: reply.model.clone()
+        content: reply.content.clone()
+        prompt_tokens: reply.prompt_tokens
+        output_tokens: reply.output_tokens
+        route: .Some(runtime.Attribution {
+            connection: selection.connection().name.clone()
+            provider: selection.provider_id()
+            protocol: selection.protocol_id()
+            requested_model: selection.model_id()
+            thinking: inference.effort_name(selection.thinking_mode())
+            max_output_tokens: selection.output_limit()
+            catalog: selection.catalog_source()
+        })
+    }
+}
+
 layer HostedModel(session: inferencehttp.Session, mode: TaskMode): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
         let prompt = match mode { .SingleFile => runtime.system_prompt(), .Investigation => runtime.agent_system_prompt() }
@@ -97,22 +115,7 @@ layer HostedModel(session: inferencehttp.Session, mode: TaskMode): runtime.Model
             },
             reason => fail runtime.Rejected { message: transport_error(reason) }
         }
-        let selection = session.selection()
-        runtime.Completion {
-            model: reply.model.clone()
-            content: reply.content.clone()
-            prompt_tokens: reply.prompt_tokens
-            output_tokens: reply.output_tokens
-            route: .Some(runtime.Attribution {
-                connection: selection.connection().name.clone()
-                provider: selection.provider_id()
-                protocol: selection.protocol_id()
-                requested_model: selection.model_id()
-                thinking: inference.effort_name(selection.thinking_mode())
-                max_output_tokens: selection.output_limit()
-                catalog: selection.catalog_source()
-            })
-        }
+        model_completion(session.selection(), reply)
     }
 }
 

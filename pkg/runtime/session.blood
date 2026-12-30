@@ -62,6 +62,7 @@ pub struct SessionState {
     prompt_tokens: u64 = 0
     output_tokens: u64 = 0
     usage_complete: bool = true
+    observed_usage: Option<inference.TokenUsage> = .None
     stopped: bool = false
 }
 
@@ -83,6 +84,7 @@ pub struct SessionEntry {
     held_tokens: u64
     review_sha256: str
     save_sha256: str
+    observed_usage: Option<inference.TokenUsage>
 }
 
 pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
@@ -93,6 +95,7 @@ pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
         route: state.route.clone(), activity: state.activity.clone(), status: state.status.clone()
         summary: if state.status == "running" { "" } else { state.summary.clone() }
         pending: state.pending.clone(), prompt_tokens: state.prompt_tokens, output_tokens: state.output_tokens
+        observed_usage: state.observed_usage
         held_tokens: state.held_tokens, review_sha256: state.review_sha256.clone(), save_sha256: state.save_sha256.clone()
     }
 }
@@ -104,7 +107,7 @@ pub struct Admission { state: SessionState, replay: bool }
 pub enum SessionEvent {
     Activity(str)
     Reserve(u64)
-    Settle { prompt_tokens: u64, output_tokens: u64 }
+    Settle(inference.TokenUsage)
     Offer { review: ProjectOffer, digest: str }
     SaveStarted(str)
     Saved { receipt: str, verified: bool }
@@ -220,6 +223,7 @@ priv fn record_observation(mut state: SessionState, offer: ProjectOffer, digest:
 
 pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionState fails { Rejected } {
     let state = previous.clone()
+    state.observed_usage = .None
     state.sequence = previous.sequence.checked_add(1) catch { std.Overflow { .. } => fail Rejected { message: "session event index exhausted" } }
     if event is .Stop {
         state.stopped = true
@@ -237,7 +241,14 @@ pub fn advance_session(previous: SessionState, event: SessionEvent) -> SessionSt
         state.activity = if state.pending.is_empty() { "failed" } else { "reconcile" }
         return move state
     }
-    if event is .Settle { prompt_tokens, output_tokens } {
+    if event is .Settle(usage) {
+        let prompt_tokens = usage.input_tokens
+        let output_tokens = usage.output_tokens
+        let read = if usage.cached_input_tokens is .Some(tokens) { tokens } else { 0 }
+        let written = if usage.cache_creation_input_tokens is .Some(tokens) { tokens } else { 0 }
+        if read > prompt_tokens || written > prompt_tokens - read { reject("cache subtotals exceed input usage")? }
+        if usage.reasoning_tokens is .Some(tokens) && tokens > output_tokens { reject("reasoning exceeds output usage")? }
+        state.observed_usage = .Some(usage)
         if state.pending != "model" { reject("there is no request awaiting usage")? }
         state.prompt_tokens = state.prompt_tokens.checked_add(prompt_tokens) catch { std.Overflow { .. } => fail Rejected { message: "input token count overflow" } }
         state.output_tokens = state.output_tokens.checked_add(output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "output token count overflow" } }

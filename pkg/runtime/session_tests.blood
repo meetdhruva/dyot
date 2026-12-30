@@ -67,9 +67,26 @@ test "read-only work cannot turn into a save or inherit a new grant on continuat
 test "a settled model response can close a stopped action but cannot start another one" {
     let request = advance_session(session_fixture(), .Reserve(100))?
     let stopped = advance_session(request, .Stop)?
-    let confirmed = advance_session(stopped, .Settle { prompt_tokens: 36, output_tokens: 12 })?
+    let confirmed = advance_session(stopped, .Settle(inference.TokenUsage { input_tokens: 36, output_tokens: 12 }))?
     assert confirmed.usage_complete && confirmed.status == "stopped" && session_charge(confirmed)? == 48
     assert (try advance_session(confirmed, .Reserve(1))).is_err()
-    assert (try advance_session(confirmed, .Settle { prompt_tokens: 36, output_tokens: 12 })).is_err()
+    assert (try advance_session(confirmed, .Settle(inference.TokenUsage { input_tokens: 36, output_tokens: 12 }))).is_err()
     assert (try advance_session(confirmed, .Activity("read"))).is_err()
+}
+
+test "cache and reasoning are subsets with one observation per charge" {
+    let held = advance_session(session_fixture(), .Reserve(200))?
+    let usage = inference.TokenUsage {
+        input_tokens: 100, cached_input_tokens: .Some(55), cache_creation_input_tokens: .Some(12)
+        output_tokens: 20, reasoning_tokens: .Some(18)
+    }
+    let settled = advance_session(held, .Settle(usage))?
+    assert session_charge(settled)? == 120 && settled.held_tokens == 0
+    assert session_entry(settled, false).observed_usage == .Some(usage)
+    let observed = advance_session(settled, .Activity("read"))?
+    assert session_entry(observed, false).observed_usage.is_none() && session_charge(observed)? == 120
+    let invalid = inference.TokenUsage { input_tokens: 5, output_tokens: 1, cached_input_tokens: .Some(5), cache_creation_input_tokens: .Some(2) }
+    assert (try advance_session(held, .Settle(invalid))).is_err()
+    let excess = inference.TokenUsage { input_tokens: 5, output_tokens: 1, reasoning_tokens: .Some(2) }
+    assert (try advance_session(held, .Settle(excess))).is_err()
 }
