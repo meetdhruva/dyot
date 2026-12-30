@@ -20,7 +20,7 @@ test "each offered model has one spelling and each provider has one explicit def
             }
             let modes = Set.new<str>()
             for level in model.modes {
-                let value = effort_name(level)
+                let value = inference.effort_name(level)
                 assert modes.insert(value.clone())
                 let selected = resolve(Preferences { provider: provider.id.clone(), model: model.id.clone(), thinking: value.clone() })?
                 assert selected.route() == provider.route

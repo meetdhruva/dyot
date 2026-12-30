@@ -3,7 +3,7 @@ namespace hosted
 fn encode_responses(selection: Selection, system_prompt: str, request: str, schema: str) -> str fails { Error } {
     let thinking = selection.thinking_mode()
     if thinking is .Default | .Off { fail Error.InvalidRequest }
-    let effort = effort_name(thinking)
+    let effort = inference.effort_name(thinking)
     let model = std.json.encode(selection.model_id())
     let system = std.json.encode(system_prompt)
     let user = std.json.encode(request)

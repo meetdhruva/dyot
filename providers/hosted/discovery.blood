@@ -3,7 +3,7 @@ namespace hosted
 pub struct LiveQuery {
     priv connection: Connection
     priv model: str
-    priv thinking: Option<Thinking>
+    priv thinking: Option<inference.Thinking>
     priv max_output_tokens: u64
 }
 
@@ -34,7 +34,7 @@ pub fn catalog_route(provider: str, has_credential: bool) -> Route fails { Inval
     route
 }
 
-priv fn live_protocol(provider: Provider, id: str) -> Protocol fails { InvalidSelection } {
+priv fn live_protocol(provider: Provider, id: str) -> inference.Protocol fails { InvalidSelection } {
     if valid_model_id(id) {
         for model in provider.models {
             if model.id == id { return model.protocol }
@@ -58,7 +58,7 @@ pub fn prepare(preferences: Preferences, live: bool) -> Plan fails { InvalidSele
     let provider = provider_for(preferences.provider)?
     let id = preferences.model
     let protocol = live_protocol(provider, id)?
-    let thinking: Option<Thinking> = if preferences.thinking.is_empty() { .None } else { .Some(select_thinking(protocol, preferences.thinking)?) }
+    let thinking: Option<inference.Thinking> = if preferences.thinking.is_empty() { .None } else { .Some(select_thinking(protocol, preferences.thinking)?) }
     let limit = select_output_limit(preferences.max_output_tokens)?
     if protocol == .Responses {
         for model in provider.models {
@@ -95,7 +95,7 @@ pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { Invali
 pub fn describe_live(route: Route, body: str) -> str fails { CatalogError } {
     let text = "Compatible models from this lookup. Select an exact ID with --model.\n"
     for model in read_catalog(route, body)? {
-        let required = if model.protocol == .ChatCompletions && !model.modes.contains(Thinking.Off) { " (required)" } else { "" }
+        let required = if model.protocol == .ChatCompletions && !model.modes.contains(inference.Thinking.Off) { " (required)" } else { "" }
         text.push("  ${model.id}   --thinking ${choices(model)}$required   --max-output-tokens ${model.protocol.minimum_output_tokens()}..${model.max_output_tokens}   (${model.protocol.id()}, ${default_thinking_label(model)})\n")
     }
     text.push("The default output limit is $DEFAULT_OUTPUT_TOKENS, including thinking. Account access may vary.\n")

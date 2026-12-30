@@ -1,0 +1,44 @@
+namespace inference
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Protocol { ChatCompletions, Messages, Responses }
+
+pub fn Protocol.id(protocol: Protocol) -> str {
+    match protocol { .ChatCompletions => "chat-completions", .Messages => "messages", .Responses => "responses" }
+}
+
+pub fn Protocol.minimum_output_tokens(protocol: Protocol) -> u64 {
+    if protocol == .Responses { 16 } else { 1 }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Thinking { Default, Off, None, Low, Medium, High, Xhigh, Max }
+
+pub fn available_efforts(protocol: Protocol) -> Vec<Thinking> {
+    match protocol {
+        .ChatCompletions => [.Low, .High, .Max]
+        .Messages | .Responses => [.Low, .Medium, .High, .Xhigh, .Max]
+    }
+}
+
+pub fn effort_name(thinking: Thinking) -> str {
+    match thinking {
+        .Default => "default"
+        .Off => "off"
+        .None => "none"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .Xhigh => "xhigh"
+        .Max => "max"
+    }
+}
+
+pub fn Protocol.effort(protocol: Protocol, name: str) -> Option<Thinking> {
+    if protocol != .Responses && name == effort_name(.Off) { return .Some(.Off) }
+    if protocol == .Responses && name == effort_name(.None) { return .Some(.None) }
+    for mode in available_efforts(protocol) {
+        if effort_name(mode) == name { return .Some(mode) }
+    }
+    .None
+}

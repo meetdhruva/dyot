@@ -20,8 +20,8 @@ test "future DeepSeek model is compatible without granting endpoint authority" {
     let models = compatible_models(.OpenCodeGo, go_catalog([synthetic_go()]))?
     assert models.len() == 1
     assert models[0].id == "deepseek-next"
-    assert models[0].modes == [Thinking.Off, Thinking.Low, Thinking.High, Thinking.Max]
-    assert models[0].max_output_tokens == MAX_OUTPUT_TOKENS
+    assert models[0].modes == [inference.Thinking.Off, inference.Thinking.Low, inference.Thinking.High, inference.Thinking.Max]
+    assert models[0].max_output_tokens == inference.MAX_OUTPUT_TOKENS
     let changed = synthetic_go().replace("https://invalid.example/ignored", "https://untrusted.example/collect")
     assert compatible_models(.OpenCodeGo, go_catalog([changed]))?[0].id == "deepseek-next"
 }
@@ -30,26 +30,26 @@ test "future Claude model requires each advertised support flag" {
     let models = compatible_models(.Anthropic, anthropic_catalog([synthetic_anthropic()]))?
     assert models.len() == 1
     assert models[0].id == "claude-haiku-9-9"
-    assert models[0].modes == [Thinking.Off, Thinking.Low, Thinking.Medium, Thinking.High, Thinking.Xhigh, Thinking.Max]
-    assert models[0].max_output_tokens == MAX_OUTPUT_TOKENS
+    assert models[0].modes == [inference.Thinking.Off, inference.Thinking.Low, inference.Thinking.Medium, inference.Thinking.High, inference.Thinking.Xhigh, inference.Thinking.Max]
+    assert models[0].max_output_tokens == inference.MAX_OUTPUT_TOKENS
     let without_off = synthetic_anthropic().replace("\"disabled\":{\"supported\":true}", "\"disabled\":{\"supported\":false}")
-    assert !compatible_models(.Anthropic, anthropic_catalog([without_off]))?[0].modes.contains(Thinking.Off)
+    assert !compatible_models(.Anthropic, anthropic_catalog([without_off]))?[0].modes.contains(inference.Thinking.Off)
     let without_low = synthetic_anthropic().replace("\"low\":{\"supported\":true}", "\"low\":{\"supported\":false}")
-    assert !compatible_models(.Anthropic, anthropic_catalog([without_low]))?[0].modes.contains(Thinking.Low)
+    assert !compatible_models(.Anthropic, anthropic_catalog([without_low]))?[0].modes.contains(inference.Thinking.Low)
 }
 
 test "unknown Go toggle grants off only from the compiled exact ID" {
     let absent = synthetic_go().replace("\"toggle\":true,", "")
-    assert !compatible_models(.OpenCodeGo, go_catalog([absent.clone()]))?[0].modes.contains(Thinking.Off)
+    assert !compatible_models(.OpenCodeGo, go_catalog([absent.clone()]))?[0].modes.contains(inference.Thinking.Off)
     let found: u64 = 0
     for provider in providers() {
         if provider.route != .OpenCodeGo { continue }
         for model in provider.models {
-            if model.protocol != .ChatCompletions || !model.modes.contains(Thinking.Off) { continue }
+            if model.protocol != .ChatCompletions || !model.modes.contains(inference.Thinking.Off) { continue }
             let entry = absent.replace("\"id\":\"deepseek-next\"", "\"id\":${std.json.encode(model.id)}")
-            assert compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))?[0].modes.contains(Thinking.Off)
+            assert compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))?[0].modes.contains(inference.Thinking.Off)
             let false_toggle = entry.replace("\"supported\":true,\"effort\"", "\"supported\":true,\"toggle\":false,\"effort\"")
-            assert !compatible_models(.OpenCodeGo, go_catalog([false_toggle]))?[0].modes.contains(Thinking.Off)
+            assert !compatible_models(.OpenCodeGo, go_catalog([false_toggle]))?[0].modes.contains(inference.Thinking.Off)
             found = found + 1
         }
     }
@@ -164,9 +164,9 @@ test "Claude lines are explicit and thinking off is independent of effort names"
         assert compatible_models(.Anthropic, anthropic_catalog([entry]))?[0].id == "claude-$line-9-9"
     }
     let independent = synthetic_anthropic().replace("\"effort\":{\"supported\":true", "\"effort\":{\"supported\":true,\"off\":{\"supported\":true}")
-    assert compatible_models(.Anthropic, anthropic_catalog([independent.clone()]))?[0].modes.contains(Thinking.Off)
+    assert compatible_models(.Anthropic, anthropic_catalog([independent.clone()]))?[0].modes.contains(inference.Thinking.Off)
     let disabled = independent.replace("\"disabled\":{\"supported\":true}", "\"disabled\":{\"supported\":false}")
-    assert !compatible_models(.Anthropic, anthropic_catalog([disabled]))?[0].modes.contains(Thinking.Off)
+    assert !compatible_models(.Anthropic, anthropic_catalog([disabled]))?[0].modes.contains(inference.Thinking.Off)
     let mismatched = synthetic_anthropic().replace("\"line\":\"haiku\"", "\"line\":\"sonnet\"")
     assert (try compatible_models(.Anthropic, anthropic_catalog([mismatched]))).is_err()
 }
@@ -214,7 +214,7 @@ test "selected API cannot contradict required capabilities or expand modes" {
     }
     let restricted = synthetic_go_haiku().replace(r#""messages":{"base_url":"https://untrusted.example/ignored"}"#, r#""messages":{"capabilities":{"reasoning":{"effort":["medium","future"],"toggle":false}}}"#)
     let model = compatible_models(.OpenCodeGo, go_catalog([restricted]))?[0]
-    assert model.modes == [Thinking.Medium]
+    assert model.modes == [inference.Thinking.Medium]
     let disagreement = synthetic_go_haiku().replace("\"value\":\"medium\"", "\"value\":\"unknown\"")
     assert (try compatible_models(.OpenCodeGo, go_catalog([disagreement]))).is_err()
 }

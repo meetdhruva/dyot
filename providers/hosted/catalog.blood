@@ -63,14 +63,14 @@ priv fn catalog_limit(root: std.json.Cursor, key: str) -> Option<u64> fails { st
     if value.kind()? == .Null { return .None }
     let count = value.as_u64()?
     if count == 0 { return .None }
-    .Some(std.num.min(count, MAX_OUTPUT_TOKENS))
+    .Some(std.num.min(count, inference.MAX_OUTPUT_TOKENS))
 }
 
 priv fn compiled_off(route: Route, model_id: str) -> bool {
     for provider in providers() {
         if provider.route != route { continue }
         for model in provider.models {
-            if model.id == model_id { return model.modes.contains(Thinking.Off) }
+            if model.id == model_id { return model.modes.contains(inference.Thinking.Off) }
         }
     }
     false
@@ -97,14 +97,14 @@ priv fn go_deepseek_model(item: std.json.Cursor, id: str) -> Option<Model> fails
     let .Some(reasoning) = catalog_object(capabilities, "reasoning")? else { return .None }
     if catalog_flag(reasoning, "supported")? != .Some(true) { return .None }
     let efforts = catalog_strings(reasoning, "effort")?
-    let positive: Vec<Thinking> = []
-    for mode in available_efforts(.ChatCompletions) {
-        if efforts.contains(effort_name(mode)) { positive.push(mode) }
+    let positive: Vec<inference.Thinking> = []
+    for mode in inference.available_efforts(.ChatCompletions) {
+        if efforts.contains(inference.effort_name(mode)) { positive.push(mode) }
     }
     if positive.is_empty() { return .None }
     let .Some(limit) = catalog_object(item, "limit")? else { return .None }
     let .Some(max_output_tokens) = catalog_limit(limit, "output")? else { return .None }
-    let modes: Vec<Thinking> = []
+    let modes: Vec<inference.Thinking> = []
     let toggle = catalog_flag(reasoning, "toggle")?
     if toggle == .Some(true) || (toggle.is_none() && compiled_off(.OpenCodeGo, id)) { modes.push(.Off) }
     for mode in positive { modes.push(mode) }
@@ -130,10 +130,10 @@ priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     let .Some(reasoning) = catalog_object(capabilities, "reasoning")? else { return .None }
     if catalog_flag(reasoning, "supported")? != .Some(true) { return .None }
     let efforts = catalog_strings(reasoning, "effort")?
-    let modes: Vec<Thinking> = []
+    let modes: Vec<inference.Thinking> = []
     if catalog_flag(reasoning, "toggle")? == .Some(true) { modes.push(.Off) }
-    for mode in available_efforts(.Messages) {
-        if efforts.contains(effort_name(mode)) { modes.push(mode) }
+    for mode in inference.available_efforts(.Messages) {
+        if efforts.contains(inference.effort_name(mode)) { modes.push(mode) }
     }
     if modes.is_empty() { return .None }
     let .Some(limit) = catalog_object(item, "limit")? else { return .None }
@@ -144,27 +144,27 @@ priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     .Some(Model { id: id.clone(), protocol: .Messages, default_thinking, modes, max_output_tokens })
 }
 
-priv fn catalog_default(reasoning: std.json.Cursor, fallback: Thinking) -> Thinking fails { InvalidSelection, std.json.Bad } {
+priv fn catalog_default(reasoning: std.json.Cursor, fallback: inference.Thinking) -> inference.Thinking fails { InvalidSelection, std.json.Bad } {
     let .Some(value) = catalog_object(reasoning, "default")? else { return fallback }
     if catalog_string(value, "type")? != .Some("effort") { fail invalid_catalog() }
     let .Some(name) = catalog_string(value, "value")? else { fail invalid_catalog() }
-    for mode in available_efforts(.Messages) {
-        if effort_name(mode) == name { return mode }
+    for mode in inference.available_efforts(.Messages) {
+        if inference.effort_name(mode) == name { return mode }
     }
     fail invalid_catalog()
 }
 
-priv fn adapter_modes(adapter: std.json.Cursor, modes: Vec<Thinking>) -> Vec<Thinking> fails { InvalidSelection, std.json.Bad } {
+priv fn adapter_modes(adapter: std.json.Cursor, modes: Vec<inference.Thinking>) -> Vec<inference.Thinking> fails { InvalidSelection, std.json.Bad } {
     let .Some(capabilities) = catalog_object(adapter, "capabilities")? else { return modes.clone() }
     let .Some(reasoning) = catalog_object(capabilities, "reasoning")? else { return modes.clone() }
     let efforts = catalog_strings(reasoning, "effort")?
     let has_efforts = reasoning.get_field("effort")?.is_some()
     let toggle = catalog_flag(reasoning, "toggle")?
-    let narrowed: Vec<Thinking> = []
+    let narrowed: Vec<inference.Thinking> = []
     for mode in modes {
         if mode == .Off {
             if toggle != .Some(false) { narrowed.push(mode) }
-        } else if !has_efforts || efforts.contains(effort_name(mode)) { narrowed.push(mode) }
+        } else if !has_efforts || efforts.contains(inference.effort_name(mode)) { narrowed.push(mode) }
     }
     narrowed
 }
@@ -197,12 +197,12 @@ priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     if !catalog_support(types, "adaptive")? { return .None }
     let .Some(effort) = catalog_object(capabilities, "effort")? else { return .None }
     if catalog_flag(effort, "supported")? != .Some(true) { return .None }
-    let positive: Vec<Thinking> = []
-    for mode in available_efforts(.Messages) {
-        if catalog_support(effort, effort_name(mode))? { positive.push(mode) }
+    let positive: Vec<inference.Thinking> = []
+    for mode in inference.available_efforts(.Messages) {
+        if catalog_support(effort, inference.effort_name(mode))? { positive.push(mode) }
     }
     if positive.is_empty() { return .None }
-    let modes: Vec<Thinking> = []
+    let modes: Vec<inference.Thinking> = []
     if catalog_support(types, "disabled")? { modes.push(.Off) }
     for mode in positive { modes.push(mode) }
     let .Some(max_output_tokens) = catalog_limit(item, "max_tokens")? else { return .None }

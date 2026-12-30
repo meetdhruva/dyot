@@ -165,11 +165,11 @@ test "request and response byte limits are enforced" {
     assert (try decode_reply(default_selection(.Anthropic)?, large)).is_err()
 }
 
-fn selected(route: Route, model_id: str, thinking: Thinking, limit: u64) -> Selection fails { InvalidSelection } {
+fn selected(route: Route, model_id: str, thinking: inference.Thinking, limit: u64) -> Selection fails { InvalidSelection } {
     resolve(Preferences {
         provider: if route == .OpenCodeGo { "opencode-go" } else { "anthropic" }
         model: model_id.clone()
-        thinking: if thinking == .Default { "" } else { effort_name(thinking) }
+        thinking: if thinking == .Default { "" } else { inference.effort_name(thinking) }
         max_output_tokens: "$limit"
     })?
 }
@@ -221,32 +221,32 @@ test "explicit off differs from default where the protocol requires it" {
 }
 
 test "supported Go efforts explicitly enable reasoning without sampling fields" {
-    for thinking in [Thinking.Low, Thinking.High, Thinking.Max] {
+    for thinking in [inference.Thinking.Low, inference.Thinking.High, inference.Thinking.Max] {
         let selection = selected(.OpenCodeGo, "deepseek-v4.1-flash", thinking, 4096)?
         let text = encode_request(selection, "", "", "{}")?
         let root = std.json.Cursor.new(std.bytes.of_str(text))
         assert root.field("thinking")?.field("type")?.as_str()? == "enabled"
-        assert root.field("reasoning_effort")?.as_str()? == effort_name(thinking)
+        assert root.field("reasoning_effort")?.as_str()? == inference.effort_name(thinking)
         assert !root.field("stream")?.as_bool()?
         assert root.get_field("temperature")?.is_none()
         assert root.get_field("top_p")?.is_none()
     }
-    for thinking in [Thinking.High, Thinking.Max] {
+    for thinking in [inference.Thinking.High, inference.Thinking.Max] {
         let selection = selected(.OpenCodeGo, "deepseek-v4-pro", thinking, 4096)?
         let text = encode_request(selection, "", "", "{}")?
-        assert std.json.Cursor.new(std.bytes.of_str(text)).field("reasoning_effort")?.as_str()? == effort_name(thinking)
+        assert std.json.Cursor.new(std.bytes.of_str(text)).field("reasoning_effort")?.as_str()? == inference.effort_name(thinking)
     }
 }
 
 test "all Haiku efforts merge adaptive hidden display with structured format" {
-    for thinking in [Thinking.Low, Thinking.Medium, Thinking.High, Thinking.Xhigh, Thinking.Max] {
+    for thinking in [inference.Thinking.Low, inference.Thinking.Medium, inference.Thinking.High, inference.Thinking.Xhigh, inference.Thinking.Max] {
         let selection = selected(.Anthropic, "claude-haiku-5-5", thinking, 8192)?
         let text = encode_request(selection, "", "", r#"{"type":"object"}"#)?
         let root = std.json.Cursor.new(std.bytes.of_str(text))
         assert root.field("thinking")?.field("type")?.as_str()? == "adaptive"
         assert root.field("thinking")?.field("display")?.as_str()? == "omitted"
         let config = root.field("output_config")?
-        assert config.field("effort")?.as_str()? == effort_name(thinking)
+        assert config.field("effort")?.as_str()? == inference.effort_name(thinking)
         assert config.field("format")?.field("type")?.as_str()? == "json_schema"
         assert config.field("format")?.field("schema")?.field("type")?.as_str()? == "object"
         assert root.get_field("temperature")?.is_none()
