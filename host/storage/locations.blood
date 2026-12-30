@@ -1,0 +1,50 @@
+namespace sessionstore
+
+pub struct Store {
+    priv directory: str
+    priv database: str
+    scope: runtime.SessionScope
+}
+
+priv const DATABASE: str = "sessions.sqlite"
+priv const OWNER: str = "owner.lock"
+priv const MAX_STORE_BYTES: u64 = 268435456
+
+priv fn error(message: str) fails { runtime.Rejected } { fail runtime.Rejected { message: message.clone() } }
+
+priv fn root_id(path: str, private_dir: bool) -> str needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected } {
+    if path == "/" || !path.starts_with("/") || path != std.os.physical_path(path)? { error("choose a physical absolute directory")? }
+    let info = std.os.lstat(path)?
+    let .Some(owner) = std.os.current_euid() else { fail runtime.Rejected { message: "cannot establish the current user" } }
+    let mode = std.sys.stat_mode(info).to_u32()
+    if (mode & 61440) != 16384 || (private_dir && ((mode & 511) != 448 || std.sys.stat_uid(info) != owner)) {
+        error("use an owned private directory with mode 0700 for sessions")?
+    }
+    let .Some(id) = std.sys.stat_meta(info).file_id() else { fail runtime.Rejected { message: "directory identity is unavailable" } }
+    identity.sha256("$path\n${id.dev}:${id.low}:${id.high}")
+}
+
+priv fn check_file(info: std.sys.CStat) fails { runtime.Rejected } {
+    let .Some(owner) = std.os.current_euid() else { fail runtime.Rejected { message: "cannot establish file ownership" } }
+    let mode = std.sys.stat_mode(info).to_u32()
+    if (mode & 61440) != 32768 || (mode & 63) != 0 || std.sys.stat_uid(info) != owner || std.sys.stat_nlink(info) != 1 || std.sys.stat_size(info) < 0 || std.sys.stat_size(info).to_u64() > MAX_STORE_BYTES {
+        error("session files must be bounded private regular files with a single link")?
+    }
+}
+
+priv fn validate_storage(directory: str, database: str) -> str needs { std.os.Libc } fails { std.os.Errno, runtime.Rejected } {
+    let id = root_id(directory, true)?
+    check_file(std.os.lstat(database)?)?
+    check_file(std.os.lstat(std.path.join(directory, OWNER))?)?
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let info = std.os.lstat("$database$suffix") catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                fail std.os.Errno { code }
+            }
+        }
+        check_file(info)?
+        if suffix != "-journal" { error("incompatible session database journal")? }
+    }
+    id
+}

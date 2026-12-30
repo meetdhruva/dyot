@@ -1,7 +1,7 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Recover }
+pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Recover, Init, Sessions, Show, Resume, Fork, Stop, Doctor, Tui }
 
 pub struct Invalid { message: str }
 
@@ -28,7 +28,16 @@ pub struct Options {
     tests: str,
     compiler: str,
     scratch: str,
-    output: str
+    output: str,
+    session_dir: str = "",
+    request_id: str = "",
+    scope: str = "",
+    objective: str = "",
+    revision: u64 = 0,
+    offset: u64 = 0,
+    json: bool = false,
+    stdin_prompt: bool = false,
+    read_only: bool = false
 }
 
 priv fn has_controls(value: str) -> bool {
@@ -64,18 +73,19 @@ priv fn is_model(value: str) -> bool {
 }
 
 priv fn allows(mode: Mode, flag: str) -> bool {
+    if session_flag(mode, flag) { return true }
     match flag {
-        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Recover,
+        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Recover | .Init | .Tui,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--pick" => mode is .Edit | .Solve,
         "--allow-model-switch" | "--agent" => mode == .Acp,
         "--review" => mode == .Solve,
         "--approval" => mode is .Apply | .Recover,
-        "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models | .Solve,
-        "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp | .Solve,
+        "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models | .Solve | .Tui,
+        "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp | .Solve | .Tui,
         "--prompt" => mode is .Run | .Edit | .Solve,
         "--tests" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
-        "--compiler" | "--scratch" => mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply | .Acp,
+        "--compiler" | "--scratch" => mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply | .Acp | .Tui,
         _ => false
     }
 }
@@ -96,24 +106,49 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "solve" => .Solve,
         "apply" => .Apply,
         "recover" => .Recover,
+        "init" => .Init,
+        "sessions" => .Sessions,
+        "show" => .Show,
+        "resume" => .Resume,
+        "fork" => .Fork,
+        "stop" => .Stop,
+        "doctor" => .Doctor,
+        "tui" => .Tui,
         _ => { fail Invalid { message: "Unknown command. Use --help." } }
     }
     if options.mode is .Help | .Version {
         if args.len() != 1 { fail Invalid { message: "--help and --version accept no arguments." } }
         return move options
     }
+    let persistent = has_session_directory(args)
+    if options.mode == .Run && persistent { options.mode = .Solve }
     let seen = Vec.new<str>()
     let binding_values = Vec.new<str>()
     let index: u64 = 1
     while index < args.len() {
         let flag = args[index]
+        if !flag.starts_with("--") {
+            if (options.mode is .Show | .Resume | .Fork | .Stop) && options.objective.is_empty() && is_session_uuid(flag) {
+                options.objective = flag.clone()
+                index += 1
+                continue
+            }
+            if options.mode == .Solve && persistent && flag == "-" && !options.stdin_prompt {
+                options.stdin_prompt = true
+                index += 1
+                continue
+            }
+            fail Invalid { message: "Unexpected operand. Use --help." }
+        }
         if !allows(options.mode, flag) { fail Invalid { message: "Unexpected flag. Use --help." } }
         if flag != "--bind" && seen.contains(flag) { fail Invalid { message: "Each flag may appear only once." } }
-        if flag == "--pick" || flag == "--allow-model-switch" || flag == "--agent" || flag == "--review" {
+        if flag == "--pick" || flag == "--allow-model-switch" || flag == "--agent" || flag == "--review" || flag == "--json" || flag == "--read-only" {
             match flag {
                 "--pick" => options.pick = true,
                 "--agent" => options.agent = true,
                 "--review" => options.review = true,
+                "--json" => options.json = true,
+                "--read-only" => options.read_only = true,
                 _ => options.allow_model_switch = true
             }
             seen.push(flag.clone())
@@ -123,7 +158,16 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         if index + 1 == args.len() { fail Invalid { message: "A flag is missing its required value." } }
         let value = args[index + 1]
         if value.is_empty() || has_controls(value) { fail Invalid { message: "Flag values must be nonempty and contain no control characters." } }
+        if value == "--" || (persistent && flag != "--prompt" && value.starts_with("--")) {
+            fail Invalid { message: "A flag is missing its required operand." }
+        }
         match flag {
+            "--session-dir" => options.session_dir = value.clone(),
+            "--request-id" => options.request_id = value.clone(),
+            "--scope" => options.scope = value.clone(),
+            "--resume" => options.objective = value.clone(),
+            "--revision" => options.revision = session_revision(value)?,
+            "--offset" => options.offset = if value == "0" { 0 } else { session_revision(value)? },
             "--root" => options.root = value.clone(),
             "--approval" => options.approval = value.clone(),
             "--file" => options.file = value.clone(),
@@ -162,6 +206,8 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         seen.push(flag.clone())
         index = index + 2
     }
+    validate_session_options(options, seen)?
+    if session_command(options.mode) { return move options }
     if options.mode == .Acp {
         if options.agent && seen.contains("--file") { fail Invalid { message: "acp --agent excludes --file." } }
         if !options.agent && (seen.contains("--compiler") || seen.contains("--scratch")) { fail Invalid { message: "ACP compiler and scratch paths require --agent." } }
@@ -201,9 +247,9 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         let required = match flag {
             "--root" => true,
             "--file" => options.mode is .Run | .Edit | .Verify | .CheckReceipt || (options.mode == .Acp && !options.agent),
-            "--prompt" => options.mode == .Run || (options.mode == .Solve && !options.review),
+            "--prompt" => options.mode == .Run || (options.mode == .Solve && !options.review && !options.stdin_prompt),
             "--tests" | "--output" => options.mode is .Verify | .CheckReceipt | .Edit,
-            "--compiler" | "--scratch" => options.mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply || options.agent,
+            "--compiler" | "--scratch" => options.mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply | .Tui || options.agent,
             "--approval" => options.mode is .Apply | .Recover,
             _ => false
         }
@@ -211,17 +257,17 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     }
     if !is_absolute(options.root) { fail Invalid { message: "--root must be an absolute physical directory without aliases or control characters." } }
     if options.mode == .Inspect { return move options }
-    if options.mode is .Solve | .Apply || options.agent {
+    if options.mode is .Solve | .Apply | .Tui || options.agent {
         if !is_absolute(options.compiler) || options.compiler == "/" || !is_absolute(options.scratch) { fail Invalid { message: "--compiler and --scratch must be absolute physical paths without aliases or control characters." } }
     }
     if options.mode is .Apply | .Recover {
         if !is_approval(options.approval) { fail Invalid { message: "--approval must be a 64-character lowercase SHA-256 digest." } }
         return move options
     }
-    if options.mode != .Solve && !options.agent && !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
-    if options.mode is .Run | .Edit | .Acp | .Solve {
+    if !(options.mode is .Solve | .Tui) && !options.agent && !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
+    if options.mode is .Run | .Edit | .Acp | .Solve | .Tui {
         let hosted = named || seen.contains("--provider") || seen.contains("--key-fd")
-        if (options.mode == .Solve || options.agent) && !hosted { fail Invalid { message: "Project solving requires an explicit hosted account." } }
+        if (options.mode is .Solve | .Tui || options.agent) && !hosted { fail Invalid { message: "Project solving requires an explicit hosted account." } }
         if options.allow_model_switch && (!hosted || options.live_catalog) {
             fail Invalid { message: "--allow-model-switch requires a hosted account and the bundled catalog." }
         }

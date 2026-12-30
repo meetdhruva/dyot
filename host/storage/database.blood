@@ -1,0 +1,170 @@
+namespace sessionstore
+
+priv const FORMAT: i64 = 1
+
+priv fn failure(cause: bsqlite.Error) -> runtime.Rejected {
+    runtime.Rejected { message: "session database unavailable ($cause). Inspect the current state before retrying" }
+}
+
+priv fn exec(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { runtime.Rejected } {
+    let _ = db.exec(sql) catch { cause => fail failure(cause) }
+}
+
+priv fn write_row(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { runtime.Rejected } {
+    let count = db.exec_params(sql, params) catch { cause => fail failure(cause) }
+    if count != 1 { error("the session changed during this command")? }
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { runtime.Rejected } {
+    db.query_params(sql, params) catch { cause => fail failure(cause) }
+}
+
+priv fn text(rows: bsqlite.RowSet, index: u64, column: u64) -> str fails { runtime.Rejected } {
+    if rows.cell(index, column) is .Some(value) && value.as_str() is .Some(content) { return content.clone() }
+    fail runtime.Rejected { message: "missing session text" }
+}
+
+priv fn number(rows: bsqlite.RowSet, column: u64) -> i64 fails { runtime.Rejected } {
+    if rows.cell(0, column) is .Some(value) && value.as_i64() is .Some(n) { return n }
+    fail runtime.Rejected { message: "missing session counter" }
+}
+
+priv fn connect(path: str, writable: bool) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { runtime.Rejected }
+{
+    let key = std.crypto.SipKey.random() catch { std.os.Errno { .. } => fail runtime.Rejected { message: "session randomness unavailable" } }
+    let db = try {
+        if writable { bsqlite.Database.open_rw_with_key(path, key)? } else { bsqlite.Database.open_with_key(path, key)? }
+    } catch { cause => fail failure(cause) }
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    move db
+}
+
+priv fn configure(mut db: bsqlite.Database) needs { std.sys.Fs } fails { runtime.Rejected } {
+    exec(mut db, "PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON")?
+    if text(query(mut db, "PRAGMA journal_mode", [])?, 0, 0)? != "delete"
+        || number(query(mut db, "PRAGMA synchronous", [])?, 0)? != 2
+        || number(query(mut db, "PRAGMA foreign_keys", [])?, 0)? != 1 {
+        error("session database could not confirm full synchronization and foreign keys")?
+    }
+}
+
+priv fn schema(mut db: bsqlite.Database, scope: runtime.SessionScope) needs { std.sys.Fs } fails { runtime.Rejected } {
+    configure(mut db)?
+    exec(mut db, "BEGIN IMMEDIATE")?
+    exec(mut db, "CREATE TABLE configuration(format INTEGER PRIMARY KEY, scope TEXT NOT NULL)")?
+    exec(mut db, "CREATE TABLE objectives(id TEXT PRIMARY KEY, sequence INTEGER NOT NULL, updated INTEGER NOT NULL, tokens INTEGER NOT NULL, state TEXT NOT NULL)")?
+    exec(mut db, "CREATE INDEX recent ON objectives(updated DESC, id)")?
+    exec(mut db, "CREATE TABLE requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, objective TEXT NOT NULL REFERENCES objectives(id))")?
+    exec(mut db, "CREATE TABLE events(id INTEGER PRIMARY KEY, objective TEXT NOT NULL REFERENCES objectives(id), request TEXT NOT NULL REFERENCES requests(id), sequence INTEGER NOT NULL, entry TEXT NOT NULL, UNIQUE(objective, sequence))")?
+    exec(mut db, "CREATE TABLE artifacts(digest TEXT PRIMARY KEY, body TEXT NOT NULL)")?
+    write_row(mut db, "INSERT INTO configuration(format, scope) VALUES(?, ?)", [.Int(FORMAT), bsqlite.OwnedVal.text(std.json.encode(scope))])?
+    exec(mut db, "COMMIT")?
+}
+
+priv fn read_scope(mut db: bsqlite.Database) -> runtime.SessionScope needs { std.sys.Fs } fails { runtime.Rejected } {
+    let rows = query(mut db, "SELECT format, scope FROM configuration LIMIT 2", [])?
+    if rows.len() != 1 || number(rows, 0)? != FORMAT { error("unsupported session format. The original data was preserved")? }
+    let body = text(rows, 0, 1)?
+    std.json.decode<runtime.SessionScope>(body) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "invalid session scope" } }
+}
+
+priv fn begin(mut db: bsqlite.Database, store: Store) needs { std.sys.Fs, std.os.Libc } fails { runtime.Rejected } {
+    configure(mut db)?
+    exec(mut db, "BEGIN IMMEDIATE")?
+    if read_scope(mut db)? != store.scope { error("session scope was replaced")? }
+    let current = root_id(store.scope.root, false) catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "the checkout is unavailable" },
+        _ => ?
+    }
+    if current != store.scope.checkout { error("the checkout was replaced. Inspect prior work separately")? }
+}
+
+priv fn open_store(store: Store, writable: bool) -> bsqlite.Database
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let current = validate_storage(store.directory, store.database) catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "session files are unavailable" },
+        _ => ?
+    }
+    if current != store.scope.directory { error("session directory was replaced")? }
+    let db = connect(store.database, writable)?
+    try {
+        if writable { begin(mut db, store)? }
+        else {
+            exec(mut db, "BEGIN")?
+            if read_scope(mut db)? != store.scope { error("session scope changed")? }
+        }
+    } catch {
+        runtime.Rejected { message } => {
+            bsqlite.Database.close(move db)
+            fail runtime.Rejected { message }
+        }
+    }
+    move db
+}
+
+pub fn random_id() -> str needs { std.sys.Random, std.os.Libc } fails { runtime.Rejected } {
+    let value = std.Uuid.v4() catch { std.os.Errno { .. } => fail runtime.Rejected { message: "cannot issue a new session identity" } }
+    value.text()
+}
+
+priv fn create(dir: std.os.DirFd, leaf: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CLOEXEC | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let file = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 384)?
+    defer std.os.close_quiet(move file)
+    std.os.sync(file)?
+}
+
+pub fn initialize(directory: str, root: str, token_limit: u64) -> Store
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    if token_limit == 0 || token_limit > runtime.MAX_EXACT_INTEGER { error("choose a positive session token limit")? }
+    if directory.lower() == root.lower() || directory.lower().starts_with("${root.lower()}/") || root.lower().starts_with("${directory.lower()}/") {
+        error("session storage and the checkout must be separate directories")?
+    }
+    let database = std.path.join(directory, DATABASE)
+    try {
+        let scope = runtime.SessionScope {
+            scope: random_id()?, root: root.clone(), checkout: root_id(root, false)?
+            directory: root_id(directory, true)?, token_limit
+        }
+        let dir = std.os.DirFd.open_dir_nofollow(directory)?
+        defer std.os.DirFd.close_quiet(move dir)
+        for name in [DATABASE, OWNER, "$DATABASE-journal", "$DATABASE-wal", "$DATABASE-shm"] {
+            let _ = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) catch {
+                std.os.Errno { code } => {
+                    if code == std.os.ENOENT { continue }
+                    fail std.os.Errno { code }
+                }
+            }
+            error("an existing session file prevents initialization")?
+        }
+        create(dir, OWNER)?
+        create(dir, DATABASE)?
+        dir.sync()?
+        let db = connect(database, true)?
+        defer bsqlite.Database.close(move db)
+        schema(mut db, scope)?
+        dir.sync()?
+        Store { directory: directory.clone(), database: database.clone(), scope: move scope }
+    } catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "choose a new, private session directory and an existing project" },
+        _ => ?
+    }
+}
+
+pub fn open(directory: str) -> Store
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let database = std.path.join(directory, DATABASE)
+    let id = validate_storage(directory, database) catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "session directory unavailable. Initialize a new private directory explicitly" },
+        _ => ?
+    }
+    let db = connect(database, false)?
+    defer bsqlite.Database.close(move db)
+    let scope = read_scope(mut db)?
+    if scope.directory != id { error("session directory identity changed")? }
+    Store { directory: directory.clone(), database: move database, scope: move scope }
+}

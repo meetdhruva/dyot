@@ -1,0 +1,179 @@
+namespace dyot
+
+@derive(std.Json)
+priv struct RequestBody {
+    operation: str
+    scope: str
+    objective_id: str
+    revision: u64
+    root: str
+    scratch: str
+    compiler: str
+    instruction: str
+    read_only: bool
+    approval: str
+    connection: str
+    provider: str
+    model: str
+    thinking: str
+    output_limit: str
+}
+
+priv fn request_digest(options: dyotcli.Options) -> str {
+    identity.sha256(std.json.encode(RequestBody {
+        operation: if options.mode == .Apply { "apply" } else { "investigate" }
+        scope: options.scope.clone(), objective_id: options.objective.clone(), revision: options.revision
+        root: options.root.clone(), scratch: options.scratch.clone(), compiler: options.compiler.clone()
+        instruction: options.prompt.clone(), read_only: options.read_only, approval: options.approval.clone()
+        connection: options.connection.clone(), provider: options.provider.clone(), model: options.model.clone()
+        thinking: options.thinking.clone(), output_limit: options.max_output_tokens.clone()
+    }))
+}
+
+priv fn current_review(store: sessionstore.Store, paths: ProjectPaths, state: runtime.SessionState, approval: str) -> str
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    if state.status != "ready_for_review" || state.stopped || state.approval_sha256 != approval || state.read_only {
+        fail runtime.Rejected { message: "the requested decision is no longer pending" }
+    }
+    let body = sessionstore.artifact(store, state.review_sha256)?
+    let plan = runtime.read_approved(body, approval)?
+    let input = capture_inputs(paths)?
+    plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
+    body
+}
+
+priv fn publish_session(attempt: RecordedAttempt, paths: ProjectPaths, body: str) -> runtime.SessionState
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { runtime.Rejected }
+{
+    let state = attempt.state
+    let plan = runtime.read_approved(body, state.approval_sha256)?
+    let input = capture_inputs(paths)?
+    plan.validate(paths.root, input.files.manifest(), input.compiler_sha256)?
+    confirm_imported(input, plan)?
+    confirm_inputs(input)?
+    let binding = runtime.project_publication_binding(body, paths.root, state.attempt_id)?
+    let .Ok(owner) = domain.Publication.new(binding, false) else { fail runtime.Rejected { message: "invalid save binding" } }
+    defer owner.finish()
+    let .Ok(_) = owner.advance(binding, .Decision(true)) else { fail runtime.Rejected { message: "this decision is stale" } }
+    check_cancellation()?
+    let dispatch = sessionstore.record(attempt.store, state, .SaveStarted(state.approval_sha256.clone()))?
+    let .Ok(permit) = owner.dispatch(binding) else { fail runtime.Rejected { message: "this save was stopped" } }
+    let saved = write_reviewed(paths, body, state.approval_sha256, .InProcess, move permit)?
+    let saved_body = std.json.encode(saved)
+    let digest = identity.sha256(saved_body)
+    let observed = sessionstore.record(attempt.store, dispatch, .Saved { receipt: digest.clone(), verified: false }, saved_body)?
+    let checked = verify_saved(paths, move saved)?
+    let result = std.json.encode(checked)
+    sessionstore.record(attempt.store, observed, .Confirmed { saved: digest, verified: identity.sha256(result) }, result)?
+}
+
+priv fn apply_session(store: sessionstore.Store, state: runtime.SessionState, paths: ProjectPaths, request: runtime.SessionRequest) -> runtime.Admission
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { runtime.Rejected }
+{
+    let writer = sessionstore.acquire(store)?
+    defer sessionstore.Writer.release(move writer)
+    let body = current_review(store, paths, state, request.approval)?
+    let admission = sessionstore.admit(store, writer, request)?
+    if admission.replay { return move admission }
+    let attempt = RecordedAttempt { store: store.clone(), state: admission.state.clone() }
+    let result = publish_session(attempt, paths, body) catch {
+        runtime.Rejected { message } => failed_attempt(attempt, message)?
+    }
+    runtime.Admission { state: move result, replay: false }
+}
+
+priv fn investigate_session(store: sessionstore.Store, paths: ProjectPaths, request: runtime.SessionRequest, max_output_tokens: u64) -> runtime.Admission
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, SessionInference, SessionProgress }
+    fails { runtime.Rejected }
+{
+    let writer = sessionstore.acquire(store)?
+    defer sessionstore.Writer.release(move writer)
+    let input = capture_inputs(paths)?
+    let command = request.clone()
+    command.project_sha256 = input.files.manifest().digest()
+    let admission = sessionstore.admit(store, writer, command)?
+    if admission.replay { return move admission }
+    let attempt = RecordedAttempt { store: store.clone(), state: admission.state.clone() }
+    let result = run_attempt(input, attempt, max_output_tokens) catch {
+        runtime.Rejected { message } => failed_attempt(attempt, message)?
+    }
+    runtime.Admission { state: move result, replay: false }
+}
+
+priv fn selection_label(selection: hosted.Selection) -> str {
+    let account = selection.connection()
+    let label = if account.name.is_empty() { selection.provider_id() } else { "${account.name}/${selection.provider_id()}" }
+    "$label/${selection.model_id()} [${inference.effort_name(selection.thinking_mode())}]"
+}
+
+priv fn validate_private_task(session: inferencehttp.Session, task: str) fails { runtime.Rejected } {
+    session.check_private_input(task) catch {
+        _ => fail runtime.Rejected { message: "the task includes private account material" }
+    }
+}
+
+priv fn result_code(view: SessionView) -> u8 {
+    let state = view.state
+    if state.stopped { return 130 }
+    if state.status == "uncertain" || state.status == "saved_unverified" || state.activity == "failed" { return 4 }
+    if state.status == "ready_for_review" && view.project_state == "baseline" { return 0 }
+    if state.status == "verified" && view.project_state == "candidate" { return 0 }
+    if (state.status == "explanation" || state.status == "already_correct") && view.project_state == "baseline" { return 0 }
+    if state.status == "failed" { return 1 }
+    3
+}
+
+priv fn session_result(store: sessionstore.Store, admission: runtime.Admission, json: bool, start_ns: u64) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    fails { runtime.Rejected, std.sys.IoError }
+{
+    let view = session_view(store, admission.state, "result", admission.replay)?
+    let code = result_code(view)
+    view.exit_code = code.to_u64()
+    view.elapsed_ms = (std.sys.Clock.now() - start_ns) / 1000000
+    print_view(view, json)?
+    code
+}
+
+priv fn run_persistent(move options: dyotcli.Options) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, runtime.Rejected, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+{
+    let start_ns = std.sys.Clock.now()
+    let store = sessionstore.open(options.session_dir)?
+    require_scope(store, options)?
+    if options.stdin_prompt { options.prompt = read_document("task", runtime.MAX_TASK_BYTES)? }
+    let digest = request_digest(options)
+    if sessionstore.by_request(store, options.request_id, digest)? is .Some(previous) {
+        return session_result(store, runtime.Admission { state: previous.clone(), replay: true }, options.json, start_ns)?
+    }
+    validate_paths(options)?
+    let paths = project_paths(options)
+    let request = runtime.SessionRequest {
+        kind: if options.mode == .Apply { .Apply } else { .Investigate }
+        scope: options.scope.clone(), request_id: options.request_id.clone()
+        objective_id: options.objective.clone(), expected_revision: options.revision
+        task: options.prompt.clone(), read_only: options.read_only, input_sha256: digest
+        approval: options.approval.clone()
+    }
+    if options.mode == .Apply {
+        let state = sessionstore.show(store, options.objective)?
+        return session_result(store, apply_session(store, state, paths, request)?, options.json, start_ns)?
+    }
+    let plan = hosted.prepare(preferences(options), false)?
+    let session = start_session(plan, options)?
+    validate_private_task(session, request.task)?
+    let selection = session.selection()
+    request.route = selection_label(selection)
+    let result = provide { UseHostedSession(session) } {
+        if options.json {
+            provide { StreamProgress } { investigate_session(store, paths, request, selection.output_limit())? }
+        } else {
+            provide { QuietProgress } { investigate_session(store, paths, request, selection.output_limit())? }
+        }
+    }
+    session_result(store, result, options.json, start_ns)?
+}

@@ -1,0 +1,63 @@
+namespace sessionstore
+
+pub linear struct Writer {
+    priv file: std.os.Fd
+    priv scope: str
+}
+
+pub fn Writer.release(move writer: Writer) needs { std.os.Libc } {
+    let Writer { file, scope } = move writer
+    std.os.close_quiet(move file)
+}
+
+priv fn open_owner(store: Store) -> std.os.Fd needs { std.os.Libc } fails { runtime.Rejected } {
+    try {
+        if root_id(store.directory, true)? != store.scope.directory { error("session directory identity changed")? }
+        let dir = std.os.DirFd.open_dir_nofollow(store.directory)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+        let file = dir.open_at_bytes(std.bytes.of_str(OWNER), flags, 0)?
+        try { check_file(file.fstat()?)? } catch { cause => { std.os.close_quiet(move file); fail cause } }
+        move file
+    } catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "session writer lock is unavailable" },
+        _ => ?
+    }
+}
+
+pub fn acquire(store: Store) -> Writer needs { std.os.Libc } fails { runtime.Rejected } {
+    let file = open_owner(store)?
+    std.os.flock(file, .ExclusiveNonBlocking) catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move file)
+            fail runtime.Rejected { message: "another writer may own this scope. Inspect before continuing" }
+        }
+    }
+    Writer { file: move file, scope: store.scope.scope.clone() }
+}
+
+pub fn occupied(store: Store) -> bool needs { std.os.Libc } fails { runtime.Rejected } {
+    let file = open_owner(store)?
+    defer std.os.close_quiet(move file)
+    std.os.flock(file, .SharedNonBlocking) catch {
+        std.os.Errno { code } => {
+            if code == std.os.EAGAIN { return true }
+            fail runtime.Rejected { message: "cannot determine writer status" }
+        }
+    }
+    false
+}
+
+priv fn check_writer(store: Store, writer: Writer) needs { std.os.Libc } fails { runtime.Rejected } {
+    if writer.scope != store.scope.scope { error("the writer belongs to another scope")? }
+    let current = open_owner(store)?
+    defer std.os.close_quiet(move current)
+    try {
+        if std.sys.stat_meta(writer.file.fstat()?).file_id() != std.sys.stat_meta(current.fstat()?).file_id() {
+            error("the session owner changed")?
+        }
+    } catch {
+        std.os.Errno { .. } => fail runtime.Rejected { message: "unable to confirm the session owner" },
+        _ => ?
+    }
+}

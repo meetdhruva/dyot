@@ -1,0 +1,107 @@
+namespace dyot
+
+priv struct RecordedAttempt {
+    store: sessionstore.Store
+    state: runtime.SessionState
+}
+
+pub shareable service SessionProgress {
+    fn update(state: runtime.SessionState) fails { runtime.Rejected }
+}
+
+layer QuietProgress: SessionProgress {
+    fn update(state: runtime.SessionState) fails { runtime.Rejected } {}
+}
+
+layer StreamProgress: SessionProgress needs { std.sys.Stdio } {
+    fn update(state: runtime.SessionState) fails { runtime.Rejected } {
+        let entry = runtime.session_entry(state, false)
+        let kind = if state.activity == "admitted" { "start" } else { "progress" }
+        print_result("{\"format_version\":1,\"kind\":\"$kind\",\"objective_id\":${std.json.encode(state.objective_id)},\"session_id\":${std.json.encode(state.session_id)},\"event\":${std.json.encode(entry)}}") catch {
+            std.sys.IoError { .. } => fail runtime.Rejected { message: "progress stream closed. Inspect this request before retrying" }
+        }
+    }
+}
+
+layer RecordedActivity(attempt: RecordedAttempt): runtime.AgentEvents
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, SessionProgress }
+{
+    fn before(action: str) fails { runtime.Rejected } {
+        check_cancellation()?
+        if action != "model" {
+            let state = sessionstore.record(attempt.store, attempt.state, .Activity(action.clone()))?
+            SessionProgress.update(state)?
+        }
+    }
+}
+
+pub shareable service SessionInference {
+    fn exchange(request: str) -> runtime.Completion fails { runtime.Rejected }
+}
+
+layer UseHostedSession(session: inferencehttp.Session): SessionInference
+    needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock }
+{
+    fn exchange(request: str) -> runtime.Completion fails { runtime.Rejected } {
+        provide { HostedModel(session, .Investigation) } {
+            runtime.Model.complete(request)?
+        }
+    }
+}
+
+layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.Model
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, SessionInference, SessionProgress }
+{
+    fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
+        check_cancellation()?
+        let bytes = runtime.agent_system_prompt().len() + request.len() + runtime.ACTION_SCHEMA.len()
+        let reserved = bytes.checked_add(max_output_tokens) catch {
+            std.Overflow { .. } => fail runtime.Rejected { message: "token reservation exceeds supported limits" }
+        }
+        let hold = sessionstore.record(attempt.store, attempt.state, .Reserve(reserved))?
+        let reply = SessionInference.exchange(request)?
+        let settled = sessionstore.record(attempt.store, hold, .Settle { prompt_tokens: reply.prompt_tokens, output_tokens: reply.output_tokens })?
+        if settled.stopped { fail runtime.Rejected { message: "received the outstanding response after stop" } }
+        SessionProgress.update(settled)?
+        move reply
+    }
+}
+
+priv fn session_instruction(state: runtime.SessionState) -> str fails { runtime.Rejected } {
+    let prompt = ""
+    if state.read_only { prompt.push("Read-only investigation. Use list, search, read and finish. Do not patch or check.\n") }
+    if state.task != state.instruction {
+        prompt.push("Original objective: ${std.json.encode(state.task)}\nCurrent instruction: ")
+    }
+    prompt.push(state.instruction)
+    if prompt.len() > runtime.MAX_TASK_BYTES { fail runtime.Rejected { message: "combined objective and new instruction exceed the task limit" } }
+    move prompt
+}
+
+priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output_tokens: u64) -> runtime.SessionState
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, SessionInference, SessionProgress }
+    fails { runtime.Rejected }
+{
+    SessionProgress.update(attempt.state)?
+    let project = input.files.manifest()
+    let result = provide { FrozenSources(input.files), ProjectTrials(input), RecordedModel(attempt, max_output_tokens), RecordedActivity(attempt) } {
+        provide { ProjectChecks(project) } {
+            runtime.investigate(session_instruction(attempt.state)?, project)?
+        }
+    }
+    confirm_inputs(input)?
+    let offer = runtime.project_offer(input.paths.root, project, input.compiler_sha256, result)?
+    let body = std.json.encode(offer)
+    let digest = identity.sha256(body)
+    sessionstore.record(attempt.store, attempt.state, .Offer { review: move offer, digest }, body)?
+}
+
+priv fn failed_attempt(attempt: RecordedAttempt, message: str) -> runtime.SessionState
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { runtime.Rejected }
+{
+    let state = sessionstore.show(attempt.store, attempt.state.objective_id)?
+    if state.attempt_id != attempt.state.attempt_id { fail runtime.Rejected { message: "the current attempt has changed" } }
+    if state.stopped && state.pending.is_empty() || state.status == "saved_unverified" { return move state }
+    if std.tasks.scope_cancelled() && state.pending.is_empty() { return sessionstore.record(attempt.store, state, .Stop)? }
+    sessionstore.record(attempt.store, state, .Failure(message.clone()))?
+}

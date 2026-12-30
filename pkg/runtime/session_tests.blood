@@ -1,0 +1,75 @@
+namespace runtime
+
+priv fn session_fixture() -> SessionState {
+    SessionState {
+        session_id: "session", objective_id: "objective", attempt_id: "first", request_id: "start"
+        task: "Check overdue work", instruction: "Investigate", route: "work", read_only: false
+        baseline_sha256: original_inputs().digest()
+    }
+}
+
+priv fn scope_fixture() -> SessionScope {
+    SessionScope { scope: "scope", root: "/work", checkout: "id", directory: "private", token_limit: MAX_SESSION_TOKENS }
+}
+
+priv fn approval_request(offer: ProjectOffer) -> SessionRequest {
+    SessionRequest {
+        kind: .Apply, request_id: "decision", scope: "scope", objective_id: "objective"
+        input_sha256: identity.sha256("decision"), expected_revision: 1, approval: offer.approval_sha256.clone()
+    }
+}
+
+test "a decision commits the exact pending review and a stop cannot erase a dispatched save" {
+    let proposal = sample_offer()?
+    let digest = identity.sha256(std.json.encode(proposal))
+    let ready = advance_session(session_fixture(), .Offer { review: proposal.clone(), digest: digest.clone() })?
+    let fresh = SessionIdentity { session_id: "new-session", objective_id: "new-objective", attempt_id: "next" }
+    let request = approval_request(proposal)
+    let approved = admit_request(scope_fixture(), request, .Some(ready.clone()), fresh)?
+    assert approved.revision == 2 && approved.status == "approved" && approved.review_sha256 == digest
+    let dispatched = advance_session(approved, .SaveStarted(proposal.approval_sha256.clone()))?
+    let stopped = advance_session(dispatched, .Stop)?
+    assert stopped.pending == "save"
+    assert (try advance_session(stopped, .SaveStarted(proposal.approval_sha256.clone()))).is_err()
+    let receipt = identity.sha256("receipt")
+    let observed = advance_session(stopped, .Saved { receipt: receipt.clone(), verified: false })?
+    assert observed.stopped && observed.pending.is_empty() && observed.status == "saved_unverified"
+    assert (try advance_session(observed, .Confirmed { saved: digest.clone(), verified: digest.clone() })).is_err()
+    let confirmed = advance_session(observed, .Confirmed { saved: receipt.clone(), verified: identity.sha256("confirmed") })?
+    assert confirmed.stopped && confirmed.status == "verified"
+    let declined = advance_session(ready, .Decline(proposal.approval_sha256.clone()))?
+    assert (try admit_request(scope_fixture(), request, .Some(declined.clone()), fresh)).is_err()
+    request.approval = identity.sha256("other")
+    assert (try admit_request(scope_fixture(), request, .Some(ready.clone()), fresh)).is_err()
+}
+
+test "read-only work cannot turn into a save or inherit a new grant on continuation" {
+    let original = session_fixture()
+    original.read_only = true
+    assert (try advance_session(original, .Activity("patch"))).is_err()
+    assert (try advance_session(original, .Activity("check"))).is_err()
+    let offer = sample_offer()?
+    let digest = identity.sha256(std.json.encode(offer))
+    assert (try advance_session(original, .Offer { review: offer.clone(), digest })).is_err()
+    let fresh = SessionIdentity { session_id: "new", objective_id: "other", attempt_id: "next" }
+    let request = SessionRequest {
+        kind: .Investigate, scope: "scope", objective_id: "objective", expected_revision: 1
+        input_sha256: identity.sha256("second"), request_id: "second", task: "Continue"
+        route: "other", project_sha256: original.baseline_sha256.clone()
+    }
+    assert (try admit_request(scope_fixture(), request, .Some(original.clone()), fresh)).is_err()
+    request.read_only = true
+    let next = admit_request(scope_fixture(), request, .Some(original.clone()), fresh)?
+    assert next.read_only && next.review_sha256.is_empty() && next.route == "other"
+    assert next.attempt_id == "next" && next.revision == 2
+}
+
+test "a settled model response can close a stopped action but cannot start another one" {
+    let request = advance_session(session_fixture(), .Reserve(100))?
+    let stopped = advance_session(request, .Stop)?
+    let confirmed = advance_session(stopped, .Settle { prompt_tokens: 36, output_tokens: 12 })?
+    assert confirmed.usage_complete && confirmed.status == "stopped" && session_charge(confirmed)? == 48
+    assert (try advance_session(confirmed, .Reserve(1))).is_err()
+    assert (try advance_session(confirmed, .Settle { prompt_tokens: 36, output_tokens: 12 })).is_err()
+    assert (try advance_session(confirmed, .Activity("read"))).is_err()
+}

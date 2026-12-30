@@ -84,7 +84,7 @@ priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedRevi
 }
 
 priv fn run(move launch: dyotcli.Options) -> u8
-    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
     if launch.mode == .Help {
@@ -104,6 +104,15 @@ priv fn run(move launch: dyotcli.Options) -> u8
         let queries = runtime.read_queries(read_document("inspection request", runtime.MAX_QUERY_BYTES)?)?
         print_result(inspect_project(launch.root, queries)?)?
         return 0
+    }
+    if launch.mode is .Init | .Sessions | .Show | .Resume | .Fork | .Stop | .Doctor {
+        return session_command(launch)?
+    }
+    if !launch.session_dir.is_empty() {
+        if launch.mode is .Solve | .Apply {
+            return run_persistent(move launch)?
+        }
+        fail runtime.Rejected { message: "this client does not support a session directory" }
     }
     validate_paths(launch)?
     if launch.mode is .Apply | .Recover {

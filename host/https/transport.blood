@@ -191,6 +191,10 @@ priv fn check_content(content: str, key: str) fails { Error } {
     if contains_key(document.encode(), key) { fail Error.CredentialReflection }
 }
 
+pub fn Session.check_private_input(session: Session, text: str) fails { Error } {
+    check_content(text, session.key)?
+}
+
 pub fn Session.complete(session: Session, system_prompt: str, request: str, schema: str) -> hosted.Reply
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } fails { hosted.Error, Error }
 {

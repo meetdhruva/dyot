@@ -1,0 +1,180 @@
+namespace dyotcli
+
+priv const SESSION_SCOPE: str = "3194a57b-9342-44fc-b6a6-df4088433586"
+priv const SESSION_OBJECTIVE: str = "d6ca3c4c-befa-4774-9ae6-7f171f09fa32"
+
+priv fn session_solve_args() -> Vec<str> {
+    ["solve", "--session-dir", "/private/sessions", "--scope", SESSION_SCOPE, "--request-id", "build-42", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--prompt", "Fix overdue tasks", "--provider", "openai", "--key-fd", "3"]
+}
+
+priv fn omit_session_flag(args: Vec<str>, flag: str) -> Vec<str> {
+    let output: Vec<str> = []
+    let index = 0u64
+    while index < args.len() {
+        if args[index] == flag { index += 2 }
+        else { output.push(args[index].clone()); index += 1 }
+    }
+    move output
+}
+
+priv fn set_session_flag(args: Vec<str>, flag: str, value: str) -> Vec<str> {
+    let output = args.clone()
+    for index in 0..output.len() {
+        if output[index] == flag { output[index + 1] = value.clone(); return move output }
+    }
+    output.push(flag.clone())
+    output.push(value.clone())
+    move output
+}
+
+test "session inspection needs no provider compiler root or permission" {
+    let sessions = parse(["sessions", "--session-dir", "/private/sessions", "--json"])?
+    assert sessions.mode == .Sessions && sessions.json && sessions.key_fd == -1
+    assert sessions.provider.is_empty() && sessions.root.is_empty()
+    let show = parse(["show", SESSION_OBJECTIVE, "--session-dir", "/private/sessions"])?
+    assert show.mode == .Show && show.objective == SESSION_OBJECTIVE && show.scope.is_empty()
+    let by_key = parse(["show", "--request-id", "build-42", "--session-dir", "/private/sessions", "--json"])?
+    assert by_key.objective.is_empty() && by_key.request_id == "build-42"
+    let resume = parse(["resume", "--session-dir", "/private/sessions", SESSION_OBJECTIVE])?
+    assert resume.mode == .Resume && resume.objective == SESSION_OBJECTIVE
+    assert parse(["doctor"])?.mode == .Doctor
+    assert parse(["doctor", "--json"])?.json
+    assert parse(["doctor", "--session-dir", "/private/sessions"])?.mode == .Doctor
+    for command in ["sessions", "show", "resume", "doctor", "init"] {
+        for flag in ["--provider", "--key-fd", "--compiler", "--prompt", "--bind"] {
+            assert (try parse([command.clone(), "--session-dir", "/private/sessions", flag.clone(), "secret-marker"])).is_err()
+        }
+    }
+}
+
+test "session commands reject missing roots identities and conflicting selectors" {
+    assert parse(["init", "--session-dir", "/private/sessions", "--root", "/work/demo"])?.mode == .Init
+    let cases: Vec<Vec<str>> = [
+        ["sessions"], ["init", "--session-dir", "/private/sessions"],
+        ["init", "--session-dir", "/private/sessions", "--root", "/"],
+        ["show", "--session-dir", "/private/sessions"],
+        ["resume", "--session-dir", "/private/sessions"],
+        ["show", SESSION_OBJECTIVE, "--session-dir", "/private/sessions", "--request-id", "build-42"],
+        ["show", SESSION_OBJECTIVE, SESSION_OBJECTIVE, "--session-dir", "/private/sessions"],
+        ["sessions", "--session-dir", "/private/sessions", "--json", "--json"],
+        ["sessions", "--session-dir", "--json"],
+        ["sessions", "--session-dir", "/private/sessions", "--"],
+        ["show", "--request-id", "--json", "--session-dir", "/private/sessions"]
+    ]
+    for args in cases { assert (try parse(args)).is_err() }
+    for path in ["/", "relative", "/a/../b", "/a//b", "/a/", "/a\nb", "/a\\b"] {
+        assert (try parse(["sessions", "--session-dir", path.clone()])).is_err()
+    }
+}
+
+test "persistent run maps to project solve and supports bounded stdin selection" {
+    let args = session_solve_args()
+    args[0] = "run"
+    let selected = parse(args)?
+    assert selected.mode == .Solve && selected.session_dir == "/private/sessions"
+    assert selected.scope == SESSION_SCOPE && selected.request_id == "build-42"
+    assert selected.objective.is_empty() && selected.revision == 0 && !selected.stdin_prompt
+    let stdin = omit_session_flag(args, "--prompt")
+    stdin.push("-")
+    stdin.push("--json")
+    stdin.push("--read-only")
+    let automated = parse(stdin)?
+    assert automated.stdin_prompt && automated.prompt.is_empty() && automated.json && automated.read_only
+    let both = args.clone()
+    both.push("-")
+    assert (try parse(both)).is_err()
+    stdin.push("-")
+    assert (try parse(stdin)).is_err()
+    for flag in ["--request-id", "--scope", "--prompt", "--provider", "--key-fd", "--root", "--compiler", "--scratch"] {
+        assert (try parse(omit_session_flag(session_solve_args(), flag))).is_err()
+    }
+    for flag in ["--pick", "--review"] {
+        let invalid = session_solve_args()
+        invalid.push(flag.clone())
+        assert (try parse(invalid)).is_err()
+    }
+    assert (try parse(set_session_flag(session_solve_args(), "--catalog", "live"))).is_err()
+}
+
+test "session identities reject aliases versions overflow and unsafe request keys" {
+    for value in ["3194a57b-9342-44fc-b6a6-df4088433586x", "3194a57b-9342-54fc-b6a6-df4088433586", "3194a57b-9342-44fc-c6a6-df4088433586", "3194A57b-9342-44fc-b6a6-df4088433586", "not-a-uuid"] {
+        assert (try parse(set_session_flag(session_solve_args(), "--scope", value))).is_err()
+        assert (try parse(["show", value.clone(), "--session-dir", "/private/sessions"])).is_err()
+    }
+    for value in ["spaces are rejected", "../key", "a/b", "a:b", "é", "key\nvalue"] {
+        assert (try parse(set_session_flag(session_solve_args(), "--request-id", value))).is_err()
+    }
+    let largest = ""
+    for index in 0..runtime.MAX_REQUEST_ID_BYTES { largest.push("a") }
+    assert parse(set_session_flag(session_solve_args(), "--request-id", largest))?.request_id.len() == runtime.MAX_REQUEST_ID_BYTES
+    largest.push("a")
+    assert (try parse(set_session_flag(session_solve_args(), "--request-id", largest))).is_err()
+    let continued = set_session_flag(session_solve_args(), "--resume", SESSION_OBJECTIVE)
+    assert (try parse(continued)).is_err()
+    assert (try parse(set_session_flag(session_solve_args(), "--revision", "1"))).is_err()
+    for value in ["0", "01", "-1", "+1", "1.0", "9007199254740992", "18446744073709551616"] {
+        assert (try parse(set_session_flag(continued, "--revision", value))).is_err()
+    }
+    for value in ["1", "9007199254740991"] {
+        assert parse(set_session_flag(continued, "--revision", value))?.objective == SESSION_OBJECTIVE
+    }
+}
+
+test "persistent apply stop and fork require explicit revision scope and identity" {
+    let apply: Vec<str> = ["apply", "--session-dir", "/private/sessions", "--scope", SESSION_SCOPE, "--request-id", "apply-42", "--resume", SESSION_OBJECTIVE, "--revision", "2", "--approval", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/work/scratch"]
+    assert parse(apply)?.mode == .Apply
+    for flag in ["--scope", "--request-id", "--resume", "--revision", "--approval", "--root", "--compiler", "--scratch"] {
+        assert (try parse(omit_session_flag(apply, flag))).is_err()
+    }
+    let stop: Vec<str> = ["stop", SESSION_OBJECTIVE, "--session-dir", "/private/sessions", "--scope", SESSION_SCOPE, "--revision", "2"]
+    assert parse(stop)?.mode == .Stop
+    let fork = stop.clone()
+    fork[0] = "fork"
+    assert (try parse(fork)).is_err()
+    fork.push("--request-id")
+    fork.push("fork-42")
+    assert parse(fork)?.mode == .Fork
+    for flag in ["--scope", "--revision"] {
+        assert (try parse(omit_session_flag(stop, flag))).is_err()
+        assert (try parse(omit_session_flag(fork, flag))).is_err()
+    }
+}
+
+test "terminal and persistent editor launches validate their own controls" {
+    let tui = omit_session_flag(omit_session_flag(session_solve_args(), "--request-id"), "--prompt")
+    tui[0] = "tui"
+    assert parse(tui)?.mode == .Tui
+    assert (try parse(omit_session_flag(tui, "--scope"))).is_err()
+    assert parse(set_session_flag(tui, "--resume", SESSION_OBJECTIVE))?.objective == SESSION_OBJECTIVE
+    for flag in ["--json", "--pick", "--review"] {
+        let mixed = tui.clone()
+        mixed.push(flag.clone())
+        assert (try parse(mixed)).is_err()
+    }
+    let acp = omit_session_flag(omit_session_flag(session_solve_args(), "--request-id"), "--prompt")
+    acp[0] = "acp"
+    acp.push("--agent")
+    assert parse(acp)?.mode == .Acp
+    assert (try parse(omit_session_flag(acp, "--scope"))).is_err()
+    let legacy = omit_session_flag(session_solve_args(), "--session-dir")
+    assert (try parse(legacy)).is_err()
+    let help_text = help("catalog")
+    for text in ["dyot init", "dyot sessions", "dyot show", "dyot resume", "dyot stop", "dyot fork", "dyot tui", "dyot doctor", "stdin", "--request-id", "--revision"] { assert help_text.contains(text) }
+}
+
+
+test "session detection examines flags without interpreting their operands" {
+    let selected: Vec<str> = ["run", "--root", "/work/demo", "--file", "rules.blood", "--model", "local", "--prompt", "--session-dir"]
+    assert parse(selected)?.mode == .Run
+    let persistent = set_session_flag(session_solve_args(), "--prompt", "--session-dir")
+    assert parse(persistent)?.mode == .Solve
+    let mixed = session_solve_args()
+    mixed.push("--json")
+    mixed.push("--session-dir")
+    mixed.push("/private/other")
+    assert (try parse(mixed)).is_err()
+    let missing = omit_session_flag(session_solve_args(), "--prompt")
+    missing.push("--prompt")
+    missing.push("--")
+    assert (try parse(missing)).is_err()
+}

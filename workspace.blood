@@ -10,6 +10,7 @@ Workspace {
         "host/https"
         "host/local"
         "host/checks"
+        "host/storage"
         "pkg/runtime"
         "clients/stdio"
         "clients/tui"
