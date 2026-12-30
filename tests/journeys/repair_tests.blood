@@ -48,16 +48,26 @@ priv fn due_today(passed: bool) -> domain.TestResult {
     domain.TestResult { name: "due today", passed }
 }
 
+priv fn trial_context() -> runtime.TrialContext {
+    runtime.TrialContext {
+        compiler_sha256: identity.sha256("compiler")
+        project: identity.ProjectInputs {
+            layout: "pair"
+            files: [identity.FileDigest { path: "package.blood", sha256: identity.sha256("manifest") }]
+        }
+    }
+}
+
 layer Matched: runtime.Verifier {
     fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
         assert experiment.baseline == ORIGINAL
         assert experiment.candidate == CORRECTED
         assert experiment.suite == SUITE
         match version {
-            .Original => runtime.Trial { directory: "/before", results: [due_today(false)] },
+            .Original => runtime.Trial { context: trial_context(), directory: "/before", results: [due_today(false)] },
             .Candidate { baseline_directory } => {
                 assert baseline_directory == "/before"
-                runtime.Trial { directory: "/after", results: [due_today(true)] }
+                runtime.Trial { context: trial_context(), directory: "/after", results: [due_today(true)] }
             }
         }
     }
@@ -92,14 +102,14 @@ layer Mismatched: runtime.Output {
 layer NoFailure: runtime.Verifier {
     fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
         assert version is .Original
-        runtime.Trial { directory: "/before", results: [due_today(true)] }
+        runtime.Trial { context: trial_context(), directory: "/before", results: [due_today(true)] }
     }
 }
 
 priv fn candidate_trial(version: runtime.TrialVersion, result: domain.TestResult, directory: str) -> runtime.Trial {
     match version {
-        .Original => runtime.Trial { directory: "/before", results: [due_today(false)] }
-        .Candidate { .. } => runtime.Trial { directory: directory.clone(), results: [result.clone()] }
+        .Original => runtime.Trial { context: trial_context(), directory: "/before", results: [due_today(false)] }
+        .Candidate { .. } => runtime.Trial { context: trial_context(), directory: directory.clone(), results: [result.clone()] }
     }
 }
 
@@ -118,6 +128,17 @@ layer Renamed: runtime.Verifier {
 layer SameDirectory: runtime.Verifier {
     fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
         candidate_trial(version, due_today(true), "/before")
+    }
+}
+
+layer ChangedContext(compiler: bool): runtime.Verifier {
+    fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial {
+        let trial = candidate_trial(version, due_today(true), "/after")
+        if version is .Candidate { .. } {
+            if compiler { trial.context.compiler_sha256 = identity.sha256("updated compiler") }
+            else { trial.context.project.files[0].sha256 = identity.sha256("updated manifest") }
+        }
+        move trial
     }
 }
 
@@ -140,7 +161,9 @@ test "a proposal crosses the review boundary and yields a verified separate file
         let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
         let reviewed = runtime.read_proposal(std.json.encode(proposal))?
         let receipt = runtime.verify(selection(), reviewed, true)?
+        assert receipt.format == runtime.RECEIPT_FORMAT
         assert receipt.status == "ready_for_review"
+        assert receipt.evidence.inputs == runtime.measure_inputs(ORIGINAL, CORRECTED, SUITE, trial_context())?
         assert receipt.output == "fixed.blood"
         assert receipt.evidence.failed_before == 1
         assert receipt.evidence.passed_after == 1
@@ -216,6 +239,15 @@ test "the two trials cannot share a directory" {
     provide { Fixed, Boundary, SameDirectory, NeverCreate } {
         let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
         assert rejection_message(proposal, true)?.contains("separate trial directories")
+    }
+}
+
+test "different compilers or project inputs cannot establish a repair" {
+    for compiler in [false, true] {
+        provide { Fixed, Boundary, ChangedContext(compiler), NeverCreate } {
+            let proposal = runtime.suggest("rules.blood", "Correct the boundary")?
+            assert rejection_message(proposal, true)?.contains("changed between trials")
+        }
     }
 }
 

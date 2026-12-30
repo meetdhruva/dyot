@@ -1,12 +1,61 @@
 namespace dyot
 
-priv fn load_project(options: dyotcli.Options) -> localfiles.Snapshot
+priv struct PreparedReview {
+    project: localfiles.Snapshot
+    context: runtime.TrialContext
+}
+
+priv fn prepare_review(options: dyotcli.Options) -> PreparedReview
     needs { std.os.Libc } fails { runtime.Rejected }
 {
-    localfiles.capture_project(options.root, options.file, options.tests) catch {
+    try {
+        let project = localfiles.capture_project(options.root, options.file, options.tests)?
+        if project.original().len() > runtime.MAX_SOURCE_BYTES || project.suite().len() > runtime.MAX_SOURCE_BYTES {
+            fail runtime.Rejected { message: "selected source or suite exceeds its byte limit" }
+        }
+        let context = runtime.TrialContext {
+            compiler_sha256: localfiles.compiler_sha256(options.compiler)?
+            project: project.project_inputs()
+        }
+        PreparedReview { project: move project, context: move context }
+    } catch {
         localfiles.Refused { message } => fail runtime.Rejected { message },
         std.Malformed => fail runtime.Rejected { message: "project inputs must be valid UTF-8" },
-        std.os.Errno { .. } => fail runtime.Rejected { message: "cannot open selected source or test file, manifest or member directory" }
+        std.os.Errno { .. } => fail runtime.Rejected { message: "cannot open selected source or test file, manifest, member directory or compiler" },
+        _ => ?
+    }
+}
+
+priv fn PreparedReview.confirm_compiler(review: PreparedReview, compiler: str)
+    needs { std.os.Libc } fails { localfiles.Refused, std.os.Errno, runtime.Rejected }
+{
+    if localfiles.compiler_sha256(compiler)? != review.context.compiler_sha256 {
+        fail runtime.Rejected { message: "compiler changed during verification" }
+    }
+}
+
+priv fn check_receipt(options: dyotcli.Options, input: str) needs { std.os.Libc } fails { runtime.Rejected } {
+    let selection = runtime.Selection {
+        file: options.file.clone()
+        tests: options.tests.clone()
+        output: std.path.join(options.scratch, options.output)
+    }
+    let receipt = runtime.read_receipt(input, selection)?
+    let prepared = prepare_review(options)?
+    try {
+        let output = localfiles.read_source(options.scratch, options.output, runtime.MAX_SOURCE_BYTES)?
+        let current = runtime.measure_inputs(prepared.project.original(), output, prepared.project.suite(), prepared.context)?
+        runtime.compare_project(receipt.evidence.project, prepared.context.project)?
+        runtime.compare_inputs(receipt.evidence.inputs, current)?
+        prepared.confirm_compiler(options.compiler)?
+        prepared.project.confirm_current(options.root)?
+        if localfiles.read_source(options.scratch, options.output, runtime.MAX_SOURCE_BYTES)? != output {
+            fail runtime.Rejected { message: "output changed during comparison" }
+        }
+    } catch {
+        localfiles.Refused { message } => fail runtime.Rejected { message },
+        std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "cannot read the selected receipt inputs" },
+        _ => ?
     }
 }
 
@@ -54,25 +103,32 @@ priv fn explain_trial(version: runtime.TrialVersion, directory: str, error: bloo
     "Cannot verify the $subject in ${stage_path(directory)}. $reason ($error)"
 }
 
-layer Regression(compiler: str, scratch: str, root: str, project: localfiles.Snapshot): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
+layer Regression(compiler: str, scratch: str, root: str, prepared: PreparedReview): runtime.Verifier needs { std.os.Libc, std.sys.Process } {
     fn run_trial(experiment: runtime.Experiment, version: runtime.TrialVersion) -> runtime.Trial fails { runtime.Rejected } {
         try {
             let source = match version {
                 .Original => experiment.baseline.clone()
                 .Candidate { .. } => experiment.candidate.clone()
             }
-            project.confirm_selection(experiment.baseline, experiment.suite)?
-            let directory = project.stage_trial(scratch, source)?
+            prepared.project.confirm_selection(experiment.baseline, experiment.suite)?
+            prepared.project.confirm_current(root)?
+            prepared.confirm_compiler(compiler)?
+            let directory = prepared.project.stage_trial(scratch, source)?
             let results = bloodchecks.run_trial(compiler, directory, experiment.selection.tests) catch {
                 std.sys.IoError { .. } => fail runtime.Rejected { message: "could not run the Blood VM" },
                 error => fail runtime.Rejected { message: explain_trial(version, directory, error) }
             }
-            project.confirm_trial(directory, source)?
+            prepared.confirm_compiler(compiler)?
+            prepared.project.confirm_trial(directory, source)?
             if version is .Candidate { baseline_directory } {
-                project.confirm_trial(baseline_directory, experiment.baseline)?
+                prepared.project.confirm_trial(baseline_directory, experiment.baseline)?
             }
-            project.confirm_current(root)?
-            runtime.Trial { directory: move directory, results: move results }
+            prepared.project.confirm_current(root)?
+            runtime.Trial {
+                directory: move directory
+                results: move results
+                context: prepared.context.clone()
+            }
         } catch {
             localfiles.Refused { message } => fail runtime.Rejected { message },
             std.Malformed | std.os.Errno { .. } => fail runtime.Rejected { message: "could not stage and confirm local test inputs" },

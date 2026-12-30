@@ -28,11 +28,13 @@ pub struct Evidence {
     tests: Vec<str>
     failed_before: u64
     passed_after: u64
+    inputs: VerifiedInputs
+    project: identity.ProjectInputs
 }
 
 pub enum TrialVersion { Original, Candidate { baseline_directory: str } }
 
-pub struct Trial { directory: str, results: Vec<domain.TestResult> }
+pub struct Trial { directory: str, results: Vec<domain.TestResult>, context: TrialContext }
 
 pub struct RegressionRefusal {
     assessment: domain.Regression
@@ -50,6 +52,7 @@ pub service Output {
 
 @derive(std.Json)
 pub struct Receipt {
+    format: str
     status: str
     file: str
     output: str
@@ -80,11 +83,14 @@ pub fn suggest_matching(file: str, instruction: str, expected: Option<str>) -> P
 priv fn verify_tests(experiment: Experiment) -> Evidence needs { Verifier } fails { Rejected, RegressionRefusal } {
     let before = Verifier.run_trial(experiment, .Original)?
     if before.directory.is_empty() { reject("original trial directory required")? }
+    validate_project(before.context.project, experiment.selection)?
+    let inputs = measure_inputs(experiment.baseline, experiment.candidate, experiment.suite, before.context)?
     let candidate_directory: Option<str> = .None
     let assessment = match domain.assess_original(before.results) {
         .Err(outcome) => move outcome,
         .Ok(original) => {
             let after = Verifier.run_trial(experiment, .Candidate { baseline_directory: before.directory.clone() })?
+            if after.context != before.context { reject("compiler or project inputs changed between trials")? }
             if after.directory.is_empty() || after.directory == before.directory { reject("separate trial directories required")? }
             candidate_directory = .Some(after.directory.clone())
             original.assess_candidate(after.results)
@@ -106,6 +112,8 @@ priv fn verify_tests(experiment: Experiment) -> Evidence needs { Verifier } fail
         failed_before
         passed_after: tests.len()
         tests: move tests
+        inputs: move inputs
+        project: before.context.project.clone()
     }
 }
 
@@ -154,6 +162,7 @@ pub fn verify(selection: Selection, proposal: Proposal, approved: bool) -> Recei
     }
     create_verified(move dispatch)?
     Receipt {
+        format: RECEIPT_FORMAT
         status: "ready_for_review"
         file: selection.file.clone()
         output: selection.output.clone()

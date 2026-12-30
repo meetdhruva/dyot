@@ -1,0 +1,123 @@
+namespace runtime
+
+priv fn receipt_selection() -> Selection {
+    Selection { file: "rules/item.blood", tests: "rules/item_tests.blood", output: "/scratch/fixed.blood" }
+}
+
+priv fn sample_receipt() -> Receipt fails { Rejected } {
+    let selection = receipt_selection()
+    let context = TrialContext {
+        compiler_sha256: identity.sha256("compiler")
+        project: identity.ProjectInputs {
+            layout: "package"
+            files: [
+                identity.FileDigest { path: "dep.blood", sha256: identity.sha256("dep") },
+                identity.FileDigest { path: "package.blood", sha256: identity.sha256("manifest") }
+            ]
+        }
+    }
+    Receipt {
+        format: RECEIPT_FORMAT
+        status: "ready_for_review"
+        file: selection.file.clone()
+        output: selection.output.clone()
+        suite: selection.tests.clone()
+        evidence: Evidence {
+            baseline_directory: "/scratch/original"
+            candidate_directory: "/scratch/candidate"
+            tests: ["first", "second"]
+            failed_before: 1
+            passed_after: 2
+            inputs: measure_inputs("before", "after", "suite", context)?
+            project: context.project.clone()
+        }
+    }
+}
+
+test "a receipt compares the precise bytes of all five inputs" {
+    let saved = sample_receipt()?
+    let receipt = read_receipt(std.json.encode(saved), receipt_selection())?
+    let inputs = receipt.evidence.inputs
+    assert identity.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    compare_inputs(saved.evidence.inputs, inputs)?
+    let current = inputs.clone()
+    current.original_sha256 = identity.sha256("before\n")
+    assert (try compare_inputs(inputs, current)).is_err()
+    current = inputs.clone()
+    current.candidate_sha256 = identity.sha256("after\n")
+    assert (try compare_inputs(inputs, current)).is_err()
+    current = inputs.clone()
+    current.suite_sha256 = identity.sha256("suite\n")
+    assert (try compare_inputs(inputs, current)).is_err()
+    current = inputs.clone()
+    current.compiler_sha256 = identity.sha256("compiler\n")
+    assert (try compare_inputs(inputs, current)).is_err()
+    current = inputs.clone()
+    current.context_sha256 = identity.sha256("manifest\n")
+    assert (try compare_inputs(inputs, current)).is_err()
+}
+
+test "a receipt cannot redirect a live selection or omit its version" {
+    let receipt = sample_receipt()?
+    let text = std.json.encode(receipt)
+    let file = receipt_selection()
+    file.file = "other.blood"
+    assert (try read_receipt(text, file)).is_err()
+    let suite = receipt_selection()
+    suite.tests = "other_tests.blood"
+    assert (try read_receipt(text, suite)).is_err()
+    let output = receipt_selection()
+    output.output = "/scratch/other.blood"
+    assert (try read_receipt(text, output)).is_err()
+    let digest = receipt.evidence.inputs.compiler_sha256
+    for invalid in [
+        "null", "[]", "{}", "invalid", "$text{}", "{\"evidence\":false}",
+        text.replace(RECEIPT_FORMAT, "other-format"),
+        text.replace("ready_for_review", "declined"),
+        text.replace("\"format\":", "\"unknown\":"),
+        text.replace("\"suite\":", "\"su\\u0069te\":\"ignored\",\"suite\":"),
+        text.replace("\"inputs\":", "\"unexpected\":null,\"inputs\":"),
+        text.replace("\"project\":", "\"ignored\":"),
+        text.replace("\"files\":", "\"unexpected\":null,\"files\":"),
+        text.replace("\"path\":", "\"unexpected\":null,\"path\":"),
+        text.replace("dep.blood", "other.blood"),
+        text.replace("\"compiler_sha256\":", "\"missing\":"),
+        text.replace(digest, "short"),
+        text.replace(digest, digest.upper()),
+        text.replace(digest, "\\uD800")
+    ] {
+        assert (try read_receipt(invalid, receipt_selection())).is_err()
+    }
+}
+
+test "a recomputed project digest cannot excuse invalid paths or conflicting inputs" {
+    let saved = sample_receipt()?
+    for path in ["../outside.blood", "r.blood", "package.blood", "PACKAGE.blood", "rules/item.blood", "rules/item_tests.blood", "dep.json"] {
+        let invalid = saved.clone()
+        invalid.evidence.project.files[0].path = path.clone()
+        invalid.evidence.inputs.context_sha256 = invalid.evidence.project.digest()
+        assert (try read_receipt(std.json.encode(invalid), receipt_selection())).is_err()
+    }
+    let project = saved.evidence.project.clone()
+    for layout in ["unknown", "workspace", "pair"] {
+        project.layout = layout.clone()
+        assert (try validate_project(project, receipt_selection())).is_err()
+    }
+}
+
+test "inconsistent counts names stages or identical sources cannot identify a repair" {
+    let saved = sample_receipt()?
+    let text = std.json.encode(saved)
+    let inputs = saved.evidence.inputs
+    for invalid in [
+        text.replace("\"failed_before\":1", "\"failed_before\":0"),
+        text.replace("\"failed_before\":1", "\"failed_before\":3"),
+        text.replace("\"passed_after\":2", "\"passed_after\":1"),
+        text.replace("\"second\"", "\"first\""),
+        text.replace("\"first\"", "\"\""),
+        text.replace("/scratch/candidate", "/scratch/original"),
+        text.replace(inputs.original_sha256, inputs.candidate_sha256)
+    ] {
+        assert (try read_receipt(invalid, receipt_selection())).is_err()
+    }
+}

@@ -2,7 +2,6 @@ namespace localfiles
 
 priv const MAX_INPUT_BYTES: u64 = 262144
 priv const MAX_PROJECT_BYTES: u64 = 4194304
-priv const MAX_PROJECT_FILES: u64 = 512
 priv const MAX_DIRECTORY_ENTRIES: u64 = 4096
 priv const STANDALONE_PACKAGE: str = "Package {\n name: \"candidate\"\n caps: []\n test_caps: []\n}\n"
 
@@ -36,7 +35,7 @@ priv fn add_input(mut inputs: Inventory, path: str, source: str) fails { Refused
         refuse("project contains an ambiguous or unsupported path")?
     }
     inputs.bytes += source.len()
-    if inputs.bytes > MAX_PROJECT_BYTES || inputs.files.len() >= MAX_PROJECT_FILES {
+    if inputs.bytes > MAX_PROJECT_BYTES || inputs.files.len() >= domain.MAX_PROJECT_FILES {
         refuse("project exceeds the trial file or byte limit")?
     }
     inputs.files.push(ProjectFile { path: path.clone(), source: source.clone() })
@@ -158,6 +157,21 @@ pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
 pub fn Snapshot.original(project: Snapshot) -> str { project.files[project.source_index].source.clone() }
 
 pub fn Snapshot.suite(project: Snapshot) -> str { project.files[project.suite_index].source.clone() }
+
+pub fn Snapshot.project_inputs(project: Snapshot) -> identity.ProjectInputs {
+    let layout = match project.layout {
+        .Pair => "pair"
+        .Package => "package"
+        .Workspace => "workspace"
+    }
+    let files: Vec<identity.FileDigest> = []
+    for index in 0..project.files.len() {
+        if index == project.source_index || index == project.suite_index { continue }
+        let input = project.files[index]
+        files.push(identity.FileDigest { path: input.path.clone(), sha256: identity.sha256(input.source) })
+    }
+    identity.ProjectInputs { layout: move layout, files: move files }
+}
 
 pub fn Snapshot.confirm_selection(project: Snapshot, original: str, suite: str) fails { Refused } {
     if project.original() != original { refuse("source changed during verification")? }

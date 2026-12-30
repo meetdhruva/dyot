@@ -1,7 +1,7 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, Edit, Acp, Models }
+pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models }
 
 pub struct Invalid { message: str }
 
@@ -57,11 +57,11 @@ priv fn is_model(value: str) -> bool {
 
 priv fn allows(mode: Mode, flag: str) -> bool {
     match flag {
-        "--root" | "--file" => mode is .Run | .Edit | .Acp | .Verify,
+        "--root" | "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models,
         "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp,
         "--prompt" => mode is .Run | .Edit,
-        "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .Edit,
+        "--tests" | "--compiler" | "--scratch" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
         _ => false
     }
 }
@@ -74,6 +74,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "--version" => .Version,
         "run" => .Run,
         "verify" => .Verify,
+        "check-receipt" => .CheckReceipt,
         "edit" => .Edit,
         "acp" => .Acp,
         "models" => .Models,
@@ -157,7 +158,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         }
     }
     if options.prompt.len() > runtime.MAX_TASK_BYTES { fail Invalid { message: "--prompt must contain at most ${runtime.MAX_TASK_BYTES} bytes." } }
-    if options.mode is .Verify | .Edit {
+    if options.mode is .Verify | .CheckReceipt | .Edit {
         if !is_absolute(options.compiler) || options.compiler == "/" || !is_absolute(options.scratch) { fail Invalid { message: "--compiler and --scratch must be absolute physical paths without aliases or control characters." } }
         if !domain.is_source_path(options.tests, true) { fail Invalid { message: "--tests must be a portable project path ending in _tests.blood." } }
         if options.output.contains("/") || !domain.is_source_path(options.output, false) { fail Invalid { message: "--output must be a portable source filename ending in .blood, excluding hidden, reserved and test filenames." } }

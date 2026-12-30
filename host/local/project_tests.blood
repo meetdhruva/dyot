@@ -81,6 +81,6 @@ test "duplicate normalized names and excessive file counts never enter a trial" 
     let inputs = inventory()
     add_input(mut inputs, "group/file.blood", "one")?
     assert (try add_input(mut inputs, "Group/FILE.blood", "two")).is_err()
-    for n in 1..MAX_PROJECT_FILES { add_input(mut inputs, "file-$n.blood", "")? }
+    for n in 1..domain.MAX_PROJECT_FILES { add_input(mut inputs, "file-$n.blood", "")? }
     assert (try add_input(mut inputs, "extra.blood", "")).is_err()
 }

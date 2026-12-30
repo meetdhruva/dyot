@@ -1,0 +1,41 @@
+namespace localfiles
+
+priv const MAX_COMPILER_BYTES: u64 = 268435456
+priv const COMPILER_CHUNK_BYTES: u64 = 65536
+
+pub fn compiler_sha256(path: str) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    if std.os.windows() { refuse("this adapter requires POSIX directory descriptors")? }
+    let parts = validate_parts(path, true)?
+    let root = std.os.DirFd.open_dir_nofollow("/")?
+    let dir = walk(move root, parts, 0, parts.len() - 1)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(std.bytes.of_str(parts[parts.len() - 1]), flags, 0)?
+    defer std.os.close_quiet(move fd)
+    let before = fd.fstat()?
+    let mode = std.sys.stat_mode(before).to_u32()
+    if (mode & 61440) != 32768 || (mode & 73) == 0 {
+        refuse("compiler must be a regular executable file")?
+    }
+    let size = std.sys.stat_size(before)
+    if size <= 0 || size.to_u64() > MAX_COMPILER_BYTES {
+        refuse("compiler exceeds the bounded byte limit or is empty")?
+    }
+    let bytes = Vec.filled<u8>(COMPILER_CHUNK_BYTES, 0)
+    let hash = std.crypto.Sha256.new()
+    let used = 0u64
+    loop {
+        let count = fd.read(mut bytes.items.slice_mut(0, bytes.len()))?
+        if count == 0 { break }
+        used += count
+        if used > size.to_u64() { refuse("compiler grew during the bounded read")? }
+        hash.update(bytes.slice(0, count))
+    }
+    let after = fd.fstat()?
+    if std.sys.stat_meta(before) != std.sys.stat_meta(after) || used != size.to_u64() {
+        refuse("compiler changed during the bounded read")?
+    }
+    std.enc.hex_32(hash.finish())
+}

@@ -36,6 +36,26 @@ test "verify and edit require verification inputs and edit can ask for its task"
     assert parse(args)?.prompt == "Fix threshold"
 }
 
+test "checking a receipt requires every explicit selection and accepts no inference flags" {
+    let args = verify_args()
+    args[0] = "check-receipt"
+    let selected = parse(args)?
+    assert selected.mode == .CheckReceipt && selected.output == "reviewed.blood"
+    for index in 0..6 {
+        let missing = Vec.new<str>()
+        for i in 0..args.len() {
+            if i != 1 + index * 2 && i != 2 + index * 2 { missing.push(args[i].clone()) }
+        }
+        assert (try parse(missing)).is_err()
+    }
+    for flag in ["--model", "--provider", "--catalog", "--key-fd", "--port", "--prompt", "--thinking", "--max-output-tokens"] {
+        let extra = args.clone()
+        extra.push(flag.clone())
+        extra.push("4")
+        assert (try parse(extra)).is_err()
+    }
+}
+
 test "missing duplicate unknown and command specific flags are rejected" {
     let cases: Vec<Vec<str>> = [["--help", "extra"], ["unknown"], ["run"], ["acp", "--prompt", "task"], ["verify", "--model", "local"], ["run", "--unknown", "value"], ["run", "--root"], ["run", "--root", "--file", "rules.blood"]]
     for args in cases {

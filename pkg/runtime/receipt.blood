@@ -1,0 +1,137 @@
+namespace runtime
+
+pub const RECEIPT_FORMAT: str = "dyot.repair.v1"
+pub const MAX_RECEIPT_BYTES: u64 = 2097152
+
+@derive(Eq)
+pub struct TrialContext {
+    compiler_sha256: str
+    project: identity.ProjectInputs
+}
+
+@derive(std.Json, Eq)
+pub struct VerifiedInputs {
+    original_sha256: str
+    candidate_sha256: str
+    suite_sha256: str
+    compiler_sha256: str
+    context_sha256: str
+}
+
+pub fn measure_inputs(original: str, candidate: str, suite: str, context: TrialContext) -> VerifiedInputs fails { Rejected } {
+    if !identity.is_sha256(context.compiler_sha256) {
+        reject("expected a measured compiler")?
+    }
+    if original.len() > MAX_SOURCE_BYTES || candidate.len() > MAX_SOURCE_BYTES || suite.len() > MAX_SOURCE_BYTES {
+        reject("selected source, output or suite exceeds its byte limit")?
+    }
+    VerifiedInputs {
+        original_sha256: identity.sha256(original)
+        candidate_sha256: identity.sha256(candidate)
+        suite_sha256: identity.sha256(suite)
+        compiler_sha256: context.compiler_sha256.clone()
+        context_sha256: context.project.digest()
+    }
+}
+
+priv fn validate_project(project: identity.ProjectInputs, selected: Selection) fails { Rejected } {
+    if project.files.is_empty() || project.files.len() + 2 > domain.MAX_PROJECT_FILES {
+        reject("invalid number of project inputs")?
+    }
+    let paths = Set.new<str>()
+    let _ = paths.insert(std.text.ascii_lower_str(selected.file))
+    let _ = paths.insert(std.text.ascii_lower_str(selected.tests))
+    let previous = ""
+    let package = false
+    let workspace = false
+    let member = false
+    for input in project.files {
+        let lower = std.text.ascii_lower_str(input.path)
+        if !domain.is_project_path(input.path) || (!lower.ends_with(".blood") && input.path != "package.lock") ||
+           !identity.is_sha256(input.sha256) || !paths.insert(move lower) || !(std.text.cmp(previous, input.path) is .Less) {
+            reject("expected distinct project inputs in ascending path order")?
+        }
+        if input.path == "package.blood" { package = true }
+        if input.path == "workspace.blood" { workspace = true }
+        if input.path.ends_with("/package.blood") { member = true }
+        previous = input.path.clone()
+    }
+    let consistent = match project.layout {
+        "pair" => package && project.files.len() == 1 && !selected.file.contains("/") && !selected.tests.contains("/"),
+        "package" => package && !workspace && !member,
+        "workspace" => workspace && member && !package,
+        _ => false
+    }
+    if !consistent { reject("inconsistent project layout and manifests")? }
+}
+
+priv fn validate_evidence(evidence: Evidence, selected: Selection) fails { Rejected } {
+    if evidence.baseline_directory.is_empty() || evidence.candidate_directory.is_empty() || evidence.baseline_directory == evidence.candidate_directory {
+        reject("expected two distinct trial directories")?
+    }
+    if evidence.failed_before == 0 || evidence.failed_before > evidence.passed_after || evidence.passed_after != evidence.tests.len() {
+        reject("inconsistent repair test counts")?
+    }
+    let names = Set.new<str>()
+    for name in evidence.tests {
+        if name.is_empty() || !names.insert(name.clone()) { reject("expected distinct named tests in the receipt")? }
+    }
+    let inputs = evidence.inputs
+    if !identity.is_sha256(inputs.original_sha256) || !identity.is_sha256(inputs.candidate_sha256) ||
+       !identity.is_sha256(inputs.suite_sha256) || !identity.is_sha256(inputs.compiler_sha256) ||
+       !identity.is_sha256(inputs.context_sha256) || inputs.original_sha256 == inputs.candidate_sha256 {
+        reject("invalid repair input digests")?
+    }
+    validate_project(evidence.project, selected)?
+    if inputs.context_sha256 != evidence.project.digest() { reject("project inputs do not match their digest")? }
+}
+
+pub fn read_receipt(text: str, selected: Selection) -> Receipt fails { Rejected } {
+    if text.len() > MAX_RECEIPT_BYTES { reject("receipt exceeds its byte limit")? }
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 6, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail Rejected { message: "expected one JSON receipt" }
+    }
+    let root = doc.root()
+    let invalid = Rejected { message: "expected a $RECEIPT_FORMAT receipt with all required fields" }
+    let .Some(evidence) = root.get("evidence") else { fail invalid }
+    let .Some(inputs) = evidence.get("inputs") else { fail invalid }
+    let .Some(project) = evidence.get("project") else { fail invalid }
+    let .Some(files) = project.get("files") else { fail invalid }
+    if root.len() != 6 || evidence.len() != 7 || inputs.len() != 5 || project.len() != 2 || files.len() + 2 > domain.MAX_PROJECT_FILES { fail invalid }
+    for index in 0..files.len() {
+        let .Some(entry) = files.at(index) else { fail invalid }
+        if entry.len() != 2 { fail invalid }
+    }
+    let receipt = doc.decode<Receipt>() catch { std.json.Bad { .. } => fail invalid }
+    if receipt.format != RECEIPT_FORMAT || receipt.status != "ready_for_review" { fail invalid }
+    if receipt.file != selected.file || receipt.suite != selected.tests || receipt.output != selected.output {
+        reject("receipt does not match the selected source, suite and output paths")?
+    }
+    validate_evidence(receipt.evidence, selected)?
+    move receipt
+}
+
+pub fn compare_project(saved: identity.ProjectInputs, current: identity.ProjectInputs) fails { Rejected } {
+    if saved.layout != current.layout { reject("project layout changed")? }
+    for index in 0..saved.files.len() {
+        let previous = saved.files[index]
+        if index == current.files.len() { reject("project input ${previous.path} removed")? }
+        let live = current.files[index]
+        match std.text.cmp(previous.path, live.path) {
+            .Less => reject("project input ${previous.path} removed")?,
+            .Greater => reject("project input ${live.path} added")?,
+            .Equal => if previous.sha256 != live.sha256 { reject("project input ${live.path} changed")? }
+        }
+    }
+    if current.files.len() > saved.files.len() {
+        reject("project input ${current.files[saved.files.len()].path} added")?
+    }
+}
+
+pub fn compare_inputs(saved: VerifiedInputs, current: VerifiedInputs) fails { Rejected } {
+    if saved.original_sha256 != current.original_sha256 { reject("original source no longer matches the receipt")? }
+    if saved.candidate_sha256 != current.candidate_sha256 { reject("output no longer matches the receipt")? }
+    if saved.suite_sha256 != current.suite_sha256 { reject("test suite no longer matches the receipt")? }
+    if saved.compiler_sha256 != current.compiler_sha256 { reject("compiler no longer matches the receipt")? }
+    if saved.context_sha256 != current.context_sha256 { reject("project inputs no longer match the receipt")? }
+}
