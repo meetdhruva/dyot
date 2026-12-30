@@ -29,6 +29,8 @@ pub struct AgentResult {
     @std.Json(omit_empty)
     route: Option<Attribution> = .None
     context: ContextAccounting = ContextAccounting {}
+    @std.Json(omit_empty)
+    diagnosis: Option<Diagnosis> = .None
 }
 
 pub fn agent_system_prompt() -> str {
@@ -84,17 +86,31 @@ priv fn agent_observe(query: ReadOperation, project: identity.ProjectInputs, mut
     observation
 }
 
-pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentResult needs { Source, Model, Checks, AgentEvents } fails { Rejected } {
+pub fn investigate(instruction: str, project: identity.ProjectInputs, report: Option<DiagnosisReport> = .None) -> AgentResult needs { Source, Model, Checks, AgentEvents } fails { Rejected } {
+    provide { NoCandidateObservations } { investigate_with_observation(instruction, project, false, report)? }
+}
+
+pub fn investigate_with_observation(instruction: str, project: identity.ProjectInputs, observation_allowed: bool, report: Option<DiagnosisReport> = .None)
+    -> AgentResult needs { Source, Model, Checks, AgentEvents, CandidateObservations } fails { Rejected }
+{
+    if report is .Some(confirmed) { return investigate_report(instruction, project, confirmed, observation_allowed)? }
+    investigate_context(instruction, project, .None, observation_allowed)?
+}
+
+priv fn investigate_context(instruction: str, project: identity.ProjectInputs, report: Option<DiagnosisReport>, observation_allowed: bool)
+    -> AgentResult needs { Source, Model, Checks, AgentEvents, CandidateObservations } fails { Rejected }
+{
     validate_text(instruction, MAX_TASK_BYTES)?
     if instruction.trim().is_empty() { reject("provide a nonempty issue")? }
     inspection_project(project)?
     let result = AgentResult { status: "blocked", summary: "Model call limit reached", changes: [], tests: "", evidence: "", model: "", model_calls: 0, prompt_tokens: 0, output_tokens: 0 }
     let read_paths: Vec<str> = []
     let seen: Set<str> = Set.new()
-    let context = AgentContext {}
+    let context = AgentContext { confirmed_report: report.clone() }
+    let observed: Set<str> = Set.new()
     let map = ""
     for file in project.files { map.push("${file.path}\n") }
-    let fixed_bytes = agent_system_prompt().len() + ACTION_SCHEMA.len()
+    let fixed_bytes = observation_system_prompt(observation_allowed).len() + observation_action_schema(observation_allowed).len()
     while result.model_calls < MAX_AGENT_CALLS {
         let request = build_context_request(mut context, instruction, map, read_paths, result, fixed_bytes, MAX_AGENT_CONTEXT_BYTES)
         if !request.fits {
@@ -146,6 +162,19 @@ pub fn investigate(instruction: str, project: identity.ProjectInputs) -> AgentRe
         if !seen.insert(fingerprint.clone()) && !(operation is .Inspect { .. } && context_omitted_operation(context, fingerprint)) {
             result.summary = "Repeated action without progress (${agent_operation_name(operation)})"
             break
+        }
+        if operation is .Observe {
+            if !observation_allowed { reject("candidate observation was not authorized for this turn")? }
+            if observed.len() >= MAX_CANDIDATE_OBSERVATIONS { reject("candidate observation allowance exhausted")? }
+            let candidate = changed_manifest(project, result.changes)?.digest()
+            if !observed.insert(candidate.clone()) { reject("the current candidate was already observed")? }
+            AgentEvents.before(OBSERVE_OPERATION)?
+            let facts = CandidateObservations.observe(result.changes)?
+            check_candidate_facts(facts, candidate)?
+            let value = std.json.encode(facts)
+            let entry = "Untrusted candidate observation. No approval or test proof. $value"
+            append_context(mut context, ContextInput { operation: OBSERVE_OPERATION, body: entry, observation: value, fingerprint })
+            continue
         }
         AgentEvents.before(agent_operation_name(operation))?
         if operation is .Finish {

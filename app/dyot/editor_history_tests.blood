@@ -6,12 +6,13 @@ layer NoEditorAttachments: acpstdio.Attachments {
 
 layer OfflineEditorRoute: EditorRoute needs { SessionInference } {
     fn disclosure(choice: Option<acp.ModelChoice>) -> Option<runtime.DisclosureRoute> { assert choice.is_none(); .None }
+    fn attribution(choice: Option<acp.ModelChoice>) -> Option<runtime.Attribution> { .None }
     fn describe(choice: Option<acp.ModelChoice>) -> str { assert choice.is_none(); "fixture/selected" }
     fn output_limit(choice: Option<acp.ModelChoice>) -> u64 { assert choice.is_none(); 4096 }
     fn validate(task: str) fails { acpstdio.PromptError } {
         if task.contains("fixture-forbidden-key") { fail acpstdio.PromptError { message: "Private account material is prohibited." } }
     }
-    fn exchange(choice: Option<acp.ModelChoice>, request: str) -> SessionReply fails { runtime.Rejected } {
+    fn exchange(choice: Option<acp.ModelChoice>, request: str, observation_allowed: bool) -> SessionReply fails { runtime.Rejected } {
         assert choice.is_none()
         SessionInference.exchange(request)?
     }
@@ -32,11 +33,11 @@ test "a durable editor turn reopens with exact visible input and the same shared
         fixture_project(root)?
         let paths = fixture_editor_paths(root, scratch)?
         let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
-        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths) } {
+        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths, false) } {
             let empty = acpstdio.History.create(root)?
             assert empty.objective_id.is_empty() && acpstdio.History.restore(empty.session_id, root)?.updates.is_empty()
             let blocks: Vec<acp.Block> = [.Text("Explain the boundary")]
-            let context = acpstdio.History.admit(empty, blocks, .None)?
+            let context = acpstdio.History.admit(empty, blocks, .None, .None)?
             let answer = acpstdio.HistoryPrompt.run(context, blocks, .None, .None)?
             assert answer.review.is_none() && answer.text.contains("Explanation only")
             acpstdio.History.record(context, acpstdio.HistoryItem { session_update: "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(answer.text)}}}" })?
@@ -52,7 +53,7 @@ test "a durable editor turn reopens with exact visible input and the same shared
             assert acpstdio.History.list(.Some(root.clone()), .None)?.sessions.len() == 1
             let next = {
                 provide { StoredEditorHistory(store, paths, false, runtime.VerifierBinding {}) } {
-                    acpstdio.History.admit(context, [.Text("Check the next boundary")], .None)?
+                    acpstdio.History.admit(context, [.Text("Check the next boundary")], .None, .None)?
                 }
             }
             assert sessionstore.show(store, next.objective_id)?.read_only
@@ -77,14 +78,14 @@ test "editor attachments remain saved project references and private input canno
         provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}) } {
             let context = acpstdio.History.create(root)?
             for uri in ["file:///other/secret.blood", "file://$root/../secret.blood", "file://$root/missing.blood"] {
-                let invalid: Option<acpstdio.HistoryContext> = try acpstdio.History.admit(context, [.Text("Explain"), .ResourceLink { uri: uri.clone(), name: "file", source_json: "{}" }], .None)
+                let invalid: Option<acpstdio.HistoryContext> = try acpstdio.History.admit(context, [.Text("Explain"), .ResourceLink { uri: uri.clone(), name: "file", source_json: "{}" }], .None, .None)
                 assert invalid.is_none()
             }
-            let private: Option<acpstdio.HistoryContext> = try acpstdio.History.admit(context, [.Text("fixture-forbidden-key")], .None)
+            let private: Option<acpstdio.HistoryContext> = try acpstdio.History.admit(context, [.Text("fixture-forbidden-key")], .None, .None)
             assert private.is_none() && acpstdio.History.restore(context.session_id, root)?.updates.is_empty()
             let uri = "file://$root/rules.blood"
             let resource = "{\"type\":\"resource_link\",\"uri\":${std.json.encode(uri)},\"name\":\"rules.blood\"}"
-            let admitted = acpstdio.History.admit(context, [.Text("Explain the boundary"), .ResourceLink { uri, name: "rules.blood", source_json: resource.clone() }], .None)?
+            let admitted = acpstdio.History.admit(context, [.Text("Explain the boundary"), .ResourceLink { uri, name: "rules.blood", source_json: resource.clone() }], .None, .None)?
             let replay = acpstdio.History.restore(admitted.session_id, root)?
             assert replay.complete && replay.updates.len() == 2 && replay.updates[1].session_update.contains(resource)
             assert sessionstore.show(store, admitted.objective_id)?.instruction.contains("Attached saved project file")
@@ -103,10 +104,10 @@ test "an editor loses a reply without releasing its token hold or repeating the 
         fixture_project(root)?
         let paths = fixture_editor_paths(root, scratch)?
         let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
-        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths) } {
+        provide { StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths, false) } {
             let empty = acpstdio.History.create(root)?
             let blocks: Vec<acp.Block> = [.Text("Explain the boundary")]
-            let context = acpstdio.History.admit(empty, blocks, .None)?
+            let context = acpstdio.History.admit(empty, blocks, .None, .None)?
             let failed = acpstdio.HistoryPrompt.run(context, blocks, .None, .None) catch {
                 acpstdio.PromptError { message } => acpstdio.Answer { text: message.clone() }
             }
@@ -121,7 +122,7 @@ test "an editor loses a reply without releasing its token hold or repeating the 
             }
             assert retry.text == describe_pending_model(state)
             assert sessionstore.show(store, context.objective_id)?.model_calls == 1
-            let refused = acpstdio.History.admit(context, [.Text("Try again")], .None) catch {
+            let refused = acpstdio.History.admit(context, [.Text("Try again")], .None, .None) catch {
                 acpstdio.PromptError { message } => {
                     assert message == describe_pending_model(state)
                     context.clone()
@@ -140,6 +141,7 @@ layer StopWithLostReply(store: sessionstore.Store): SessionInference
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc }
 {
     fn validate(instruction: str) {}
+    fn attribution() -> Option<runtime.Attribution> { .None }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
         let current = sessionstore.sessions(store, 0)?
         assert current.len() == 1 && current[0].pending == "model"
@@ -160,10 +162,10 @@ test "an external stop cancels the admitted editor prompt and preserves an issue
             fixture_project(root)?
             let paths = fixture_editor_paths(root, scratch)?
             let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
-            provide { StopWithLostReply(store), OfflineEditorRoute, StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths) } {
+            provide { StopWithLostReply(store), OfflineEditorRoute, StoredEditorHistory(store, paths, true, runtime.VerifierBinding {}), StoredEditorWork(store, paths, false) } {
                 let empty = acpstdio.History.create(root)?
                 let blocks: Vec<acp.Block> = [.Text("Explain the boundary")]
-                let context = acpstdio.History.admit(empty, blocks, .None)?
+                let context = acpstdio.History.admit(empty, blocks, .None, .None)?
                 if early {
                     let start = sessionstore.show(store, context.objective_id)?
                     let _ = sessionstore.record(store, start, .Stop)?
@@ -213,7 +215,7 @@ test "a restored conversation requires the same verifier binding without storing
         provide { NoEditorAttachments, StoredEditorHistory(store, paths, true, binding) } {
             assert (try acpstdio.History.restore(context.session_id, root)).is_err()
             assert (try acpstdio.History.authorize(context)).is_err()
-            assert (try acpstdio.History.admit(context, [.Text("Explain")], .None)).is_err()
+            assert (try acpstdio.History.admit(context, [.Text("Explain")], .None, .None)).is_err()
         }
         let replacement = selected.clone()
         replacement.binding.selection_sha256 = identity.sha256("replaced selection")

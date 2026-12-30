@@ -2,6 +2,7 @@ namespace dyot
 
 @derive(std.Json)
 priv struct SessionView {
+    request_manifests: Vec<runtime.RequestManifest> = []
     kind: str
     format_version: u64 = 1
     elapsed_ms: u64 = 0
@@ -13,6 +14,7 @@ priv struct SessionView {
     project_state: str
     next_action: str
     replay: bool
+    report: Option<runtime.DiagnosisReport> = .None
     review: Option<runtime.ProjectOffer>
     save: Option<SaveResult>
     events: Vec<runtime.SessionEntry>
@@ -107,6 +109,9 @@ priv fn session_view(store: sessionstore.Store, state: runtime.SessionState, kin
 {
     let occupied = sessionstore.occupied(store)?
     let project = session_project_state(store, state)
+    let report: Option<runtime.DiagnosisReport> = if state.report_sha256.is_empty() { .None } else {
+        .Some(runtime.read_diagnosis_report(sessionstore.artifact(store, state.report_sha256)?)?)
+    }
     let review: Option<runtime.ProjectOffer> = if state.review_sha256.is_empty() { .None } else {
         let raw = sessionstore.artifact(store, state.review_sha256)?
         let offer = std.json.decode<runtime.ProjectOffer>(raw) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "retained review is unavailable" } }
@@ -124,10 +129,12 @@ priv fn session_view(store: sessionstore.Store, state: runtime.SessionState, kin
         fail runtime.Rejected { message: "session changed while displaying history. Inspect it again" }
     }
     let more = !events.is_empty() && events[events.len() - 1].sequence < state.sequence
+    let manifests = sessionstore.request_manifests(store, state, events)?
     SessionView {
+        request_manifests: move manifests
         kind: kind.clone(), scope: store.scope.scope.clone(), project: store.scope.root.clone(), state: state.clone()
         writer_present: occupied, project_state: project.clone(), next_action: recommend(state, project, occupied)
-        replay, review: move review, save: move save, events: move events, more_events: more
+        report: move report, replay, review: move review, save: move save, events: move events, more_events: more
     }
 }
 

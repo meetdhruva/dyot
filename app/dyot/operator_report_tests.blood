@@ -1,0 +1,95 @@
+namespace dyot
+
+priv fn report_fixture(paths: ProjectPaths, conforms: bool) -> runtime.DiagnosisReport needs { std.os.Libc } fails { runtime.Rejected } {
+    let project = capture_inputs(ProjectPaths { root: paths.root.clone(), scratch: paths.scratch.clone(), compiler: paths.compiler.clone() })?
+    let requirement = "The upper boundary is exclusive."
+    let rule = identity.sha256(requirement)
+    let current = runtime.BuildEvidence {
+        id: "current", project_sha256: project.files.manifest().digest()
+        executable_sha256: project.compiler_sha256.clone(), context_sha256: identity.sha256("same-inputs")
+        requirement_sha256: rule.clone(), conforms: .Some(conforms), confirmed: true
+    }
+    let reported = current.clone()
+    reported.id = "reported"
+    runtime.DiagnosisReport {
+        requirement: runtime.RequirementEvidence { id: "requirement", source: requirement.clone(), sha256: rule, confirmed: true }
+        current, reported: .Some(move reported), lineage: .None, unavailable: []
+    }
+}
+
+priv fn write_report_fixture(paths: ProjectPaths, report: runtime.DiagnosisReport, mode: u32 = 384)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno }
+{
+    std.sys.Fs.write(paths.report, std.bytes.of_str(std.json.encode(report)))?
+    let dir = std.os.DirFd.open_dir_nofollow(paths.scratch)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let file = dir.open_at_bytes(std.bytes.of_str("report.json"), std.os.O_RDONLY | std.os.o_nofollow(), 0)?
+    defer std.os.close_quiet(move file)
+    std.os.fchmod(file.borrow().raw_fd(), mode)?
+}
+
+test "an explicit report classifies locally and retains its exact source with no inference" {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks, ForbiddenReportInference, QuietProgress } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "diagnosis-project")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "diagnosis-input")?
+        defer std.os.remove_all(scratch)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "diagnosis-records")?
+        defer std.os.remove_all(records)?
+        fixture_project(root)?
+        let exe = std.os.physical_path("/usr/bin/true")?
+        let paths = ProjectPaths { root: root.clone(), scratch: scratch.clone(), compiler: exe.clone(), report: "$scratch/report.json", report_current_executable: exe.clone(), report_observed_executable: exe.clone() }
+        let report = report_fixture(paths, true)?
+        write_report_fixture(paths, report)?
+        let store = sessionstore.initialize(records, root, runtime.MAX_SESSION_TOKENS)?
+        let body = read_operator_report(paths)?
+        let request = runtime.SessionRequest { kind: .Investigate, scope: store.scope.scope.clone(), request_id: "classified", input_sha256: identity.sha256(body), task: "Explain the report", route: "local/diagnosis", report_json: body.clone() }
+        let outcome = investigate_session(store, paths, request, 1)?
+        assert outcome.state.status == "already_correct" && outcome.state.model_calls == 0
+        assert outcome.state.report_sha256 == identity.sha256(body)
+        assert sessionstore.artifact(store, outcome.state.report_sha256)? == body
+        let view = session_view(store, outcome.state, "show", false)?
+        assert view.report.is_some() && view.review.is_some() && view.state.pending.is_empty()
+        assert investigate_session(store, paths, request, 1)?.replay
+        let correction = request.clone()
+        correction.request_id = "without-report"
+        correction.objective_id = outcome.state.objective_id.clone()
+        correction.expected_revision = outcome.state.revision
+        correction.report_json = ""
+        assert (try investigate_session(store, ProjectPaths { root: root.clone(), scratch: scratch.clone(), compiler: exe.clone() }, correction, 1)).is_err()
+    }
+}
+
+test "report authority cannot substitute executable bytes project inputs or file contents" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "diagnosis-project")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "diagnosis-input")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(root)?
+        let exe = std.os.physical_path("/usr/bin/true")?
+        let paths = ProjectPaths { root: root.clone(), scratch: scratch.clone(), compiler: exe.clone(), report: "$scratch/report.json", report_current_executable: exe.clone(), report_observed_executable: exe.clone() }
+        let report = report_fixture(paths, true)?
+        write_report_fixture(paths, report, 420)?
+        assert (try capture_inputs(paths)).is_err()
+        write_report_fixture(paths, report)?
+        let original = capture_inputs(paths)?
+        let invalid = paths.clone()
+        invalid.report_current_executable = ""
+        assert (try read_operator_report(invalid)).is_err()
+        report.current.executable_sha256 = identity.sha256("another executable")
+        write_report_fixture(paths, report)?
+        assert (try read_operator_report(paths)).is_err()
+        report = report_fixture(paths, true)?
+        report.current.project_sha256 = identity.sha256("another project")
+        write_report_fixture(paths, report)?
+        let captured = capture_inputs(paths)?
+        assert (try runtime.diagnose_report(captured.files.manifest(), runtime.read_diagnosis_report(captured.report_json)?)).is_err()
+        assert (try confirm_inputs(original)).is_err()
+        report = report_fixture(paths, true)?
+        report.current.confirmed = false
+        write_report_fixture(paths, report)?
+        let unconfirmed = capture_inputs(paths)?
+        assert runtime.diagnose_report(unconfirmed.files.manifest(), runtime.read_diagnosis_report(unconfirmed.report_json)?)?.disposition == .InsufficientEvidence
+    }
+}

@@ -298,3 +298,29 @@ test "first terminal steering binds only the admitted settled dispatch" {
         }
     }
 }
+
+
+test "observation authority belongs only to the explicit current submission" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log, false, 0) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            controller.snapshot.review_id = ""
+            let context = std.json.encode(controller.snapshot.context)
+            let _ = interactive_command(mut controller, .SubmitObserved { text: "inspect", context }, false, output, wake.waker())
+            assert controller.next_request is .Some(request) && request.allow_verifier_observation
+            controller.next_request = .None
+            let _ = interactive_command(mut controller, .Submit("next"), false, output, wake.waker())
+            assert controller.next_request is .Some(request) && !request.allow_verifier_observation
+            controller.next_request = .None
+            let _ = interactive_command(mut controller, .SubmitObserved { text: "stale", context: "{}" }, false, output, wake.waker())
+            assert controller.next_request is .None
+        }
+        log.close(); output.close()
+        std.sync.Channel.release(move log)
+        std.sync.Channel.release(move output)
+        terminal.WakeChannel.close(move wake)
+    }
+}

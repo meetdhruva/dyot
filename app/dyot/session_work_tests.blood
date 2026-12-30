@@ -2,6 +2,7 @@ namespace dyot
 
 layer ReadThenExplain: SessionInference {
     fn validate(instruction: str) {}
+    fn attribution() -> Option<runtime.Attribution> { .None }
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 
     fn exchange(request: str) -> SessionReply {
@@ -22,6 +23,7 @@ layer ReadThenExplain: SessionInference {
 
 layer LostReply: SessionInference {
     fn validate(instruction: str) {}
+    fn attribution() -> Option<runtime.Attribution> { .None }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
         fail runtime.Rejected { message: "lost reply" }
     }
@@ -54,6 +56,7 @@ test "a completed turn can be inspected reopened and delivered twice without rep
         let again = investigate_session(reopened, paths, input, 4096)?
         assert again.replay && again.state.model_calls == 2 && again.state.prompt_tokens == 42 && again.state.output_tokens == 16
         let view = session_view(reopened, again.state, "resume", false)?
+        assert view.request_manifests.len() == 2 && !view.state.request_manifest_sha256.is_empty()
         assert view.review.is_some() && view.save.is_none() && !view.writer_present && view.project_state == "baseline"
         let .Some(retained) = view.review else { assert false; return }
         assert retained.context.requests == 2 && retained.context.request_bytes > 0
@@ -70,6 +73,9 @@ test "a completed turn can be inspected reopened and delivered twice without rep
         correction.objective_id = result.state.objective_id.clone()
         correction.expected_revision = result.state.revision
         let lost = provide { LostReply } { investigate_session(reopened, paths, correction, 4096)? }
+        let lost_view = session_view(reopened, lost.state, "show", false)?
+        assert lost_view.request_manifests.len() == 3
+        for index in 0..3 { assert lost_view.request_manifests[index].ordinal == index + 1 }
         assert lost.state.status == "uncertain" && !lost.state.usage_complete && lost.state.held_tokens >= 4096
         assert lost.state.prompt_tokens == 42 && lost.state.model_calls == 3
         assert lost.state.task == input.task && lost.state.instruction == correction.task
@@ -105,6 +111,7 @@ test "a completed turn can be inspected reopened and delivered twice without rep
 
 layer ChargedRefusal: SessionInference {
     fn validate(instruction: str) {}
+    fn attribution() -> Option<runtime.Attribution> { .None }
     fn exchange(request: str) -> SessionReply {
         refused_reply(inference.TokenUsage { input_tokens: 32, cached_input_tokens: .Some(8), output_tokens: 9, reasoning_tokens: .Some(3) }, "refused")
     }

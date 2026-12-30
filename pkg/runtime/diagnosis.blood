@@ -1,0 +1,253 @@
+namespace runtime
+
+pub const MAX_DIAGNOSIS_REPORT_BYTES: u64 = 32768
+priv const MAX_DIAGNOSIS_REFERENCE_BYTES: u64 = 96
+priv const MAX_DIAGNOSIS_MISSING_FIELDS: u64 = 32
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RequirementEvidence { id: str, source: str, sha256: str, confirmed: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BuildEvidence {
+    id: str
+    project_sha256: str
+    executable_sha256: str
+    context_sha256: str
+    requirement_sha256: str
+    conforms: Option<bool>
+    confirmed: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct BuildLineage {
+    earlier_project_sha256: str
+    later_project_sha256: str
+    evidence_id: str
+    confirmed: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct DiagnosisReport {
+    requirement: RequirementEvidence
+    current: BuildEvidence
+    reported: Option<BuildEvidence>
+    lineage: Option<BuildLineage>
+    unavailable: Vec<str>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DiagnosisDisposition { Repair, AlreadyCorrect, StaleExecutable, InsufficientEvidence }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Diagnosis {
+    project_sha256: str
+    report_sha256: str
+    requirement_sha256: str
+    disposition: DiagnosisDisposition
+    evidence_ids: Vec<str>
+    missing_fields: Vec<str>
+    summary: str
+    claims_report_resolved: bool = false
+}
+
+pub fn diagnosis_name(disposition: DiagnosisDisposition) -> str {
+    match disposition {
+        .Repair => "repair",
+        .AlreadyCorrect => "already_correct",
+        .StaleExecutable => "stale_executable",
+        .InsufficientEvidence => "insufficient_evidence"
+    }
+}
+
+priv fn diagnosis_reference(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_DIAGNOSIS_REFERENCE_BYTES { return false }
+    for byte in std.bytes.of_str(value) {
+        if !std.text.is_ascii_alnum(byte) && byte != 45 && byte != 46 && byte != 95 { return false }
+    }
+    true
+}
+
+priv fn diagnosis_hash(value: str) fails { Rejected } {
+    if !value.is_empty() && !identity.is_sha256(value) { reject("diagnosis identities must be empty or lowercase SHA-256")? }
+}
+
+priv fn validate_build_evidence(build: BuildEvidence) fails { Rejected } {
+    if !diagnosis_reference(build.id) { reject("invalid build evidence reference")? }
+    for value in [build.project_sha256.clone(), build.executable_sha256.clone(), build.context_sha256.clone(), build.requirement_sha256.clone()] { diagnosis_hash(value)? }
+}
+
+priv fn validate_diagnosis_report(report: DiagnosisReport) fails { Rejected } {
+    if std.json.encode(report).len() > MAX_DIAGNOSIS_REPORT_BYTES { reject("diagnosis report exceeds its byte limit")? }
+    if !diagnosis_reference(report.requirement.id) { reject("invalid requirement evidence reference")? }
+    validate_text(report.requirement.source, MAX_SOURCE_BYTES)?
+    diagnosis_hash(report.requirement.sha256)?
+    if !report.requirement.sha256.is_empty() && identity.sha256(report.requirement.source) != report.requirement.sha256 {
+        reject("requirement text differs from its diagnosis identity")?
+    }
+    validate_build_evidence(report.current)?
+    let ids: Set<str> = Set.new()
+    ids.insert(report.requirement.id.clone())
+    if !ids.insert(report.current.id.clone()) { reject("duplicate diagnosis evidence reference")? }
+    if report.reported is .Some(build) {
+        validate_build_evidence(build)?
+        if !ids.insert(build.id.clone()) { reject("duplicate diagnosis evidence reference")? }
+    }
+    if report.lineage is .Some(lineage) {
+        if !diagnosis_reference(lineage.evidence_id) || !ids.insert(lineage.evidence_id.clone()) { reject("invalid or duplicate build lineage reference")? }
+        if !identity.is_sha256(lineage.earlier_project_sha256) || !identity.is_sha256(lineage.later_project_sha256)
+            || lineage.earlier_project_sha256 == lineage.later_project_sha256 { reject("build lineage requires two distinct project identities")? }
+    }
+    if report.unavailable.len() > MAX_DIAGNOSIS_MISSING_FIELDS { reject("too many missing diagnosis fields")? }
+    let missing: Set<str> = Set.new()
+    for field in report.unavailable {
+        if !diagnosis_reference(field) || !missing.insert(field.clone()) { reject("invalid or duplicate missing diagnosis field")? }
+    }
+}
+
+priv fn diagnosis_shape(node: std.json.DocNode, fields: u64) fails { Rejected } {
+    if !node.is_object() || node.len() != fields { reject("expected the complete diagnosis record")? }
+    check_unique_fields(node)?
+}
+
+pub fn read_diagnosis_report(text: str) -> DiagnosisReport fails { Rejected } {
+    if text.len() > MAX_DIAGNOSIS_REPORT_BYTES { reject("diagnosis report exceeds its byte limit")? }
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 5, surrogates: .Reject }) catch {
+        std.json.Bad { .. } => fail Rejected { message: "expected one diagnosis report" }
+    }
+    let root = doc.root()
+    diagnosis_shape(root, 5)?
+    let .Some(requirement) = root.get("requirement") else { fail Rejected { message: "missing diagnosis requirement" } }
+    let .Some(current) = root.get("current") else { fail Rejected { message: "missing current build evidence" } }
+    diagnosis_shape(requirement, 4)?
+    diagnosis_shape(current, 7)?
+    for field in ["reported", "lineage"] {
+        let .Some(value) = root.get(field) else { fail Rejected { message: "missing diagnosis field" } }
+        if !value.is_null() { diagnosis_shape(value, if field == "reported" { 7 } else { 4 })? }
+    }
+    let report = doc.decode<DiagnosisReport>() catch { std.json.Bad { .. } => fail Rejected { message: "incomplete diagnosis fields" } }
+    validate_diagnosis_report(report)?
+    move report
+}
+
+priv fn diagnosis_missing(mut fields: Vec<str>, name: str) {
+    if !fields.contains(name) { fields.push(name.clone()) }
+}
+
+priv fn missing_build_evidence(build: BuildEvidence, label: str, mut fields: Vec<str>) {
+    if !build.confirmed { diagnosis_missing(mut fields, "${label}_observation") }
+    if build.project_sha256.is_empty() { diagnosis_missing(mut fields, "${label}_project") }
+    if build.executable_sha256.is_empty() { diagnosis_missing(mut fields, "${label}_executable") }
+    if build.context_sha256.is_empty() { diagnosis_missing(mut fields, "${label}_context") }
+    if build.requirement_sha256.is_empty() { diagnosis_missing(mut fields, "${label}_requirement") }
+    if build.conforms.is_none() { diagnosis_missing(mut fields, "${label}_comparison") }
+}
+
+pub fn diagnose_report(project: identity.ProjectInputs, report: DiagnosisReport) -> Diagnosis fails { Rejected } {
+    inspection_project(project)?
+    validate_diagnosis_report(report)?
+    if !report.current.project_sha256.is_empty() && report.current.project_sha256 != project.digest() { reject("current diagnosis evidence belongs to another project snapshot")? }
+    let result = Diagnosis {
+        project_sha256: project.digest()
+        report_sha256: identity.sha256(std.json.encode(report))
+        requirement_sha256: report.requirement.sha256.clone()
+        disposition: .InsufficientEvidence
+        evidence_ids: []
+        missing_fields: report.unavailable.clone()
+        summary: "The report lacks confirmed matching evidence. No repair is authorized."
+    }
+    if report.requirement.confirmed && !report.requirement.source.trim().is_empty() && !report.requirement.sha256.is_empty() {
+        result.evidence_ids.push(report.requirement.id.clone())
+    } else { diagnosis_missing(mut result.missing_fields, "requirement_authority") }
+    missing_build_evidence(report.current, "current", mut result.missing_fields)
+    if report.current.confirmed { result.evidence_ids.push(report.current.id.clone()) }
+    let .Some(reported) = report.reported else {
+        diagnosis_missing(mut result.missing_fields, "reported_build")
+        return move result
+    }
+    missing_build_evidence(reported, "reported", mut result.missing_fields)
+    if reported.confirmed { result.evidence_ids.push(reported.id.clone()) }
+    if !result.missing_fields.is_empty() { return move result }
+    if report.current.requirement_sha256 != report.requirement.sha256 || reported.requirement_sha256 != report.requirement.sha256 {
+        diagnosis_missing(mut result.missing_fields, "matching_requirement")
+        return move result
+    }
+    if report.current.context_sha256 != reported.context_sha256 {
+        diagnosis_missing(mut result.missing_fields, "matching_context")
+        return move result
+    }
+    if report.current.conforms == .Some(false) && reported.conforms == .Some(false) {
+        result.disposition = .Repair
+        result.summary = "The current checkout and reported build both contradict the approved requirement under matching inputs. A repair still requires independent verification."
+        return move result
+    }
+    if report.current.conforms == .Some(true) && reported.conforms == .Some(true)
+        && report.current.project_sha256 == reported.project_sha256 {
+        result.disposition = .AlreadyCorrect
+        result.summary = "Both confirmed builds of the current project satisfy the approved requirement under matching inputs. No file change is needed."
+        return move result
+    }
+    if report.current.conforms == .Some(true) && reported.conforms == .Some(false)
+        && report.current.project_sha256 != reported.project_sha256
+        && report.current.executable_sha256 != reported.executable_sha256 {
+        if report.lineage is .Some(lineage) && lineage.confirmed
+            && lineage.earlier_project_sha256 == reported.project_sha256
+            && lineage.later_project_sha256 == report.current.project_sha256 {
+            result.disposition = .StaleExecutable
+            result.evidence_ids.push(lineage.evidence_id.clone())
+            result.summary = "The confirmed failing executable belongs to an earlier project. The current build satisfies the same requirement under matching inputs. The reported running system remains unresolved."
+            return move result
+        }
+        diagnosis_missing(mut result.missing_fields, "build_lineage")
+        return move result
+    }
+    diagnosis_missing(mut result.missing_fields, "consistent_observations")
+    move result
+}
+
+priv fn validate_diagnosis(diagnosis: Diagnosis, project_sha256: str) fails { Rejected } {
+    if diagnosis.project_sha256 != project_sha256 || !identity.is_sha256(diagnosis.project_sha256) || !identity.is_sha256(diagnosis.report_sha256) {
+        reject("diagnosis does not identify the reviewed project and report")?
+    }
+    diagnosis_hash(diagnosis.requirement_sha256)?
+    validate_text(diagnosis.summary, MAX_SUMMARY_BYTES)?
+    if diagnosis.summary.trim().is_empty() || diagnosis.claims_report_resolved { reject("a diagnosis must explain its result without claiming a saved repair")? }
+    if diagnosis.evidence_ids.len() > 4 || diagnosis.missing_fields.len() > MAX_DIAGNOSIS_MISSING_FIELDS + 16 { reject("diagnosis references exceed their bounds")? }
+    let ids: Set<str> = Set.new()
+    for id in diagnosis.evidence_ids {
+        if !diagnosis_reference(id) || !ids.insert(id.clone()) { reject("invalid or duplicate diagnosis evidence reference")? }
+    }
+    let missing: Set<str> = Set.new()
+    for field in diagnosis.missing_fields {
+        if !diagnosis_reference(field) || !missing.insert(field.clone()) { reject("invalid or duplicate missing diagnosis field")? }
+    }
+    if diagnosis.disposition != .InsufficientEvidence && (!diagnosis.missing_fields.is_empty() || diagnosis.evidence_ids.len() < 3 || diagnosis.requirement_sha256.is_empty()) {
+        reject("diagnosis requires complete evidence for its conclusion")?
+    }
+    if diagnosis.disposition == .StaleExecutable && diagnosis.evidence_ids.len() != 4 { reject("a stale executable requires confirmed build lineage")? }
+}
+
+priv fn investigate_report(instruction: str, project: identity.ProjectInputs, report: DiagnosisReport, observation_allowed: bool)
+    -> AgentResult needs { Source, Model, Checks, AgentEvents, CandidateObservations } fails { Rejected }
+{
+    validate_text(instruction, MAX_TASK_BYTES)?
+    if instruction.trim().is_empty() { reject("provide a nonempty issue")? }
+    let diagnosis = diagnose_report(project, report)?
+    if diagnosis.disposition == .Repair {
+        let result = investigate_context(instruction, project, .Some(report.clone()), observation_allowed)?
+        if result.status != "ready_for_review" { result.status = "blocked" }
+        result.diagnosis = .Some(diagnosis.clone())
+        return move result
+    }
+    AgentResult {
+        status: diagnosis_name(diagnosis.disposition)
+        summary: diagnosis.summary.clone()
+        changes: [], tests: "", evidence: "", model: "", model_calls: 0, prompt_tokens: 0, output_tokens: 0
+        diagnosis: .Some(move diagnosis)
+    }
+}

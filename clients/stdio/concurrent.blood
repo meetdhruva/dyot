@@ -255,7 +255,52 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { 
                                     continue
                                 }
                             }
-                            let admitted = History.admit(current, blocks, adapter.model_choice()) catch {
+                            let choice = adapter.model_choice()
+                            let offered = History.observation_content(current, blocks, choice) catch {
+                                PromptError { message } => {
+                                    if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                    continue
+                                }
+                            }
+                            let observation_allowed = false
+                            if offered is .Some(offer) {
+                                let .Some(permission) = adapter.request_observation_permission(offer.content) else {
+                                    if adapter.fail_prompt(session_id, "Cannot request candidate observation permission.") is .Some(json) { Delivery.write(json)? }
+                                    continue
+                                }
+                                Delivery.write(permission)?
+                                match await_permission(mut adapter, session_id, .None, mut reader, mut poller)? {
+                                    .Matched => observation_allowed = true,
+                                    .Stopped => continue,
+                                    .Closed => return
+                                }
+                                let cancelled = false
+                                loop {
+                                    match poll_active(mut adapter, mut reader, mut poller, 0)? {
+                                        .Waiting => { if reader.at == reader.chunk.len() { break } },
+                                        .Cancel { eof } => {
+                                            if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }
+                                            if eof { return }
+                                            cancelled = true
+                                            break
+                                        },
+                                        .Closed => return,
+                                        .Permission(_) | .EditorRead(_) => ()
+                                    }
+                                }
+                                if cancelled { continue }
+                                let refreshed = History.observation_content(current, blocks, choice) catch {
+                                    PromptError { message } => {
+                                        if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
+                                        continue
+                                    }
+                                }
+                                if refreshed != offered || adapter.model_choice() != choice {
+                                    if adapter.fail_prompt(session_id, "The observation target, objective or chosen model changed while permission was pending. Submit the prompt again.") is .Some(json) { Delivery.write(json)? }
+                                    continue
+                                }
+                            }
+                            let admitted = History.admit(current, blocks, choice, if observation_allowed { offered.clone() } else { .None }) catch {
                                 PromptError { message } => {
                                     if adapter.fail_prompt(session_id, message) is .Some(json) { Delivery.write(json)? }
                                     continue
@@ -295,7 +340,10 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { 
                             context = .Some(created.clone())
                             created.session_id.clone()
                         } else { "session-1" }
-                        if adapter.open_session(session) is .Some(json) { Delivery.write(json)? }
+                        if adapter.open_session(session) is .Some(json) {
+                            Delivery.write(json)?
+                            if adapter.history_enabled { Delivery.write(acp.encode_commands_update(session))? }
+                        }
                     },
                     .ListSessions { id, cwd, cursor } => {
                         if cwd is .Some(path) && path != root {
@@ -323,7 +371,10 @@ priv fn serve_adapter(root: str, mut adapter: acp.Adapter, agent: bool) needs { 
                             _ => ?
                         }
                         context = .Some(restored)
-                        if adapter.loaded_session(session_id) is .Some(result) { Delivery.write(acp.encode_result(id, result))? }
+                        if adapter.loaded_session(session_id) is .Some(result) {
+                            Delivery.write(acp.encode_result(id, result))?
+                            Delivery.write(acp.encode_commands_update(session_id))?
+                        }
                     },
                     .Cancel { session_id } => {
                         if adapter.complete_prompt(session_id, .Cancelled) is .Some(json) { Delivery.write(json)? }

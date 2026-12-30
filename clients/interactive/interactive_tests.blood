@@ -168,6 +168,58 @@ test "a narrow terminal shows wrapped evidence and the end of a reviewed line" {
 }
 
 
+test "observation submission requires a fresh separate confirmation each turn" {
+    let state = State.new()
+    let _ = update(mut state, .ObservationPolicy("provider and verifier"))
+    let _ = update(mut state, .ObservationContext("context-1"))
+    let _ = state.composer.insert("inspect")
+    assert key(mut state, 'g', terminal.MOD_CTRL, terminal.KEY_PRESS) is .Some(.Submit("inspect"))
+    assert key(mut state, 'o', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    assert state.panel == .Observe
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.SubmitObserved { text: "inspect", context: "context-1" })
+    assert state.panel == .Compose
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    assert key(mut state, 'g', terminal.MOD_CTRL, terminal.KEY_PRESS) is .Some(.Submit("inspect"))
+}
+
+test "editing denial route and context changes invalidate observation consent" {
+    for change in 0..5u64 {
+        let state = State.new()
+        let _ = update(mut state, .ObservationPolicy("provider and verifier"))
+        let _ = update(mut state, .ObservationContext("context-1"))
+        let _ = state.composer.insert("inspect")
+        let _ = key(mut state, 'o', terminal.MOD_CTRL, terminal.KEY_PRESS)
+        if change == 0 { let _ = key(mut state, 'n', 0, terminal.KEY_PRESS) }
+        if change == 1 { let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS) }
+        if change == 2 { let _ = update(mut state, .RouteSelected("other provider")) }
+        if change == 3 { let _ = update(mut state, .ObservationContext("context-2")) }
+        if change == 4 { let _ = paste(mut state, "changed") }
+        assert state.panel != .Observe
+        assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    }
+}
+
+
+test "a small confirmation exposes the complete disclosure and persistent controls" {
+    let state = State.new()
+    let _ = update(mut state, .ObservationPolicy("Allow one prompt with four observations. The selected verifier is bound to its exact descriptor. Bounded facts can leave this project for the selected provider. Expected rows stay private. DISCLOSURE_END"))
+    let _ = update(mut state, .ObservationContext("current"))
+    let _ = state.composer.insert("PROMPT_END")
+    let _ = key(mut state, 'o', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let app = tui.TestApp.new_mono<Message>(32u16, 8u16)
+    let end_visible = false
+    let prompt_visible = false
+    for _ in 0..64u64 {
+        let _ = app.draw() { v => draw(mut state, mut v) }
+        assert app.contains("Ctrl+Y send") && app.contains("Esc deny")
+        end_visible = end_visible || app.contains("DISCLOSURE_END")
+        prompt_visible = prompt_visible || app.contains("PROMPT_END")
+        let _ = key(mut state, terminal.KEY_DOWN, 0, terminal.KEY_PRESS)
+    }
+    assert end_visible && prompt_visible
+}
+
 test "external shutdown keeps its exit status without approving a proposal" {
     let state = State.new()
     let _ = state.composer.insert("unsent draft")

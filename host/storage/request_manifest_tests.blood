@@ -1,0 +1,61 @@
+namespace sessionstore
+
+priv fn manifest_fixture_request() -> str {
+    r#"{"issue":"PRIVATE_OWNER_BODY","project_files":"PRIVATE_PATH","observations":"PRIVATE_TOOL_BODY","read_files":[],"staged_files":[],"all_suites_passed":false,"staged_changes":[],"latest_check":null,"last_error":"","last_error_current":false,"omitted_observations":[]}"#
+}
+
+test "reservation and manifest commit together and survive stop settlement and reopen" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "manifest-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "manifest-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let state = admit(store, writer, request_for(store, "manifest"))?.state.clone()
+        let manifest = runtime.prepare_request_manifest(state, manifest_fixture_request(), "system", "schema", 4096, .None)?
+        let body = std.json.encode(manifest)
+        let invalid = manifest.clone()
+        invalid.ordinal += 1
+        assert (try record(store, state, .Reserve(4096), std.json.encode(invalid))).is_err()
+        assert show(store, state.objective_id)?.held_tokens == 0 && show(store, state.objective_id)?.model_calls == 0
+        let held = record(store, state, .Reserve(4096), body)?
+        assert held.request_manifest_sha256 == identity.sha256(body)
+        let reopened = open(directory)?
+        let retained = artifact(reopened, held.request_manifest_sha256)?
+        assert retained == body && !retained.contains("PRIVATE_OWNER_BODY") && !retained.contains("PRIVATE_TOOL_BODY")
+        assert runtime.read_request_manifest(retained)?.reservation_sequence == held.sequence
+        let stopped = record(reopened, held, .Stop)?
+        assert stopped.held_tokens == 4096 && stopped.request_manifest_sha256 == held.request_manifest_sha256
+        let settled = record(reopened, held, .Settle(inference.TokenUsage { input_tokens: 20, output_tokens: 4 }))?
+        assert settled.stopped && settled.held_tokens == 0 && settled.request_manifest_sha256 == held.request_manifest_sha256
+        let events = history(reopened, state.objective_id, 0)?
+        let page = request_manifests(reopened, settled, events)?
+        assert page.len() == 1 && page[0].ordinal == manifest.ordinal
+        assert request_manifests(reopened, settled, [])?.len() == 1
+        let wrong = settled.clone()
+        wrong.objective_id = "other"
+        assert (try request_manifests(reopened, wrong, events)).is_err()
+        assert events[1].request_manifest_sha256 == held.request_manifest_sha256 && events[3].observed_usage.is_some()
+    }
+}
+
+test "hosted reservations without a manifest leave no charge or extra event" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "reservation-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "reservation-records")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let request = request_for(store, "hosted")
+        request.disclosure = .Some(runtime.DisclosureRoute { connection: "work", provider: "example-host" })
+        let state = admit(store, writer, request)?.state.clone()
+        assert (try record(store, state, .Reserve(4096))).is_err()
+        let unchanged = show(store, state.objective_id)?
+        assert unchanged.model_calls == 0 && unchanged.held_tokens == 0
+        assert history(store, state.objective_id, 0)?.len() == 1
+    }
+}

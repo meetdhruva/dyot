@@ -1,6 +1,6 @@
 namespace dyot
 
-priv fn recovery_receipt(plan: runtime.RepairPlan, approval: str, recovery: str) -> SaveResult {
+priv fn recovery_receipt(plan: runtime.RepairPlan, approval: str, recovery: str, report_sha256: str = "") -> SaveResult {
     let paths: Vec<str> = []
     for change in plan.changes { paths.push(change.path.clone()) }
     SaveResult {
@@ -10,12 +10,13 @@ priv fn recovery_receipt(plan: runtime.RepairPlan, approval: str, recovery: str)
         saved_project_sha256: plan.evidence.candidate_sha256.clone()
         compiler_sha256: plan.compiler_sha256.clone()
         evidence: plan.evidence.clone(), changed_files: paths, recovery: recovery.clone()
+        diagnosis_sha256: plan.diagnosis_sha256.clone(), report_sha256: report_sha256.clone()
     }
 }
 
 priv fn validate_recovery_receipt(saved: SaveResult, plan: runtime.RepairPlan, approval: str) fails { runtime.Rejected } {
-    let expected = recovery_receipt(plan, approval, saved.recovery)
-    if saved.required_verifier_sha256 != expected.required_verifier_sha256 || saved.status != expected.status || saved.approval_sha256 != expected.approval_sha256 || saved.initial_project_sha256 != expected.initial_project_sha256 || saved.saved_project_sha256 != expected.saved_project_sha256 || saved.compiler_sha256 != expected.compiler_sha256 || saved.evidence != expected.evidence || saved.changed_files != expected.changed_files {
+    let expected = recovery_receipt(plan, approval, saved.recovery, saved.report_sha256)
+    if saved.required_verifier_sha256 != expected.required_verifier_sha256 || saved.status != expected.status || saved.approval_sha256 != expected.approval_sha256 || saved.initial_project_sha256 != expected.initial_project_sha256 || saved.saved_project_sha256 != expected.saved_project_sha256 || saved.compiler_sha256 != expected.compiler_sha256 || saved.evidence != expected.evidence || saved.changed_files != expected.changed_files || saved.diagnosis_sha256 != expected.diagnosis_sha256 {
         fail runtime.Rejected { message: "the retained receipt does not match the approved candidate and compiler proof" }
     }
 }
@@ -54,7 +55,8 @@ fails { runtime.Rejected } {
     }
     let baseline = runtime.changed_manifest(files.manifest(), inverse)?
     plan.validate(paths.root, baseline, compiler_sha256)?
-    let captured = CapturedProject { paths: paths.clone(), files, compiler_sha256 }
+    let report_sha256 = confirm_plan_report(paths, baseline, plan)?
+    let captured = CapturedProject { paths: paths.clone(), files, compiler_sha256, report_json: read_operator_report(paths)? }
 
     if captured.compiler_sha256 != plan.compiler_sha256 { fail runtime.Rejected { message: "recovery requires the exact retained compiler" } }
     let observed = localfiles.observe_reviewed_save(paths.root, plan.changes, plan.project_sha256, plan.evidence.candidate_sha256, body) catch {
@@ -76,7 +78,7 @@ fails { runtime.Rejected } {
     if observed.state != "candidate" { fail runtime.Rejected { message: "the project differs from the approved baseline and candidate. User edits were preserved" } }
     let unverified = state.clone()
     let receipt: SaveResult = if state.pending == "save" {
-        let saved = recovery_receipt(plan, options.approval, observed.recovery)
+        let saved = recovery_receipt(plan, options.approval, observed.recovery, report_sha256)
         let encoded = std.json.encode(saved)
         unverified = sessionstore.record(store, state, .Saved { receipt: identity.sha256(encoded), verified: false }, encoded)?
         saved
@@ -85,6 +87,7 @@ fails { runtime.Rejected } {
         std.json.decode<SaveResult>(retained) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "the retained saved receipt is invalid" } }
     }
     validate_recovery_receipt(receipt, plan, options.approval)?
+    if receipt.report_sha256 != report_sha256 { fail runtime.Rejected { message: "The retained saved receipt names another authorized report." } }
     localfiles.finish_reviewed_observation(paths.root, plan.changes, plan.project_sha256, plan.evidence.candidate_sha256, body) catch {
         localfiles.Refused { message } => fail runtime.Rejected { message },
         std.os.Errno { .. } => fail runtime.Rejected { message: "could not retire the exact candidate marker. The save remains unverified" }

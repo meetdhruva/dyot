@@ -141,3 +141,76 @@ test "project offers preserve context counts and reject malformed accounting wit
         assert (try read_approved(invalid, offer.approval_sha256)).is_err()
     }
 }
+
+test "approval binds report diagnosis and refuses changed metadata" {
+    let project = inspection_fixture(
+        ["helpers/clock_tests.blood", "package.blood", "rules.blood", "rules_tests.blood"],
+        ["test \"epoch\" { assert true }\n", "manifest", "value <= 1", "test \"early\" { assert true }\n"]
+    )
+    let report = diagnosis_fixture(false)
+    report.current.project_sha256 = project.digest()
+    let .Some(reported) = report.reported else { assert false; return }
+    reported.project_sha256 = project.digest()
+    report.reported = .Some(move reported)
+    let diagnosis = diagnose_report(project, report)?
+    let checked = project_outcome("correct")?
+    let proof = std.json.decode<ProjectProof>(checked.evidence)?
+    let changes = proposed_inputs()
+    proof.baseline_sha256 = changed_manifest(project, test_extensions(changes)?)?.digest()
+    proof.candidate_sha256 = changed_manifest(project, changes)?.digest()
+    let result = AgentResult {
+        status: checked.verdict.clone(), summary: checked.summary.clone(), changes: changes.clone()
+        tests: "rules_tests.blood", evidence: std.json.encode(proof), model: "fixture", model_calls: 1, prompt_tokens: 12, output_tokens: 9
+        context: ContextAccounting { requests: 1, request_bytes: 6200 }
+        diagnosis: .Some(diagnosis.clone())
+    }
+    let offer = project_offer("/work", project, identity.sha256("compiler"), result)?
+    let record = std.json.encode(offer)
+    assert record.contains("\"disposition\":\"repair\"")
+    assert read_approved(record, offer.approval_sha256)?.digest() == offer.approval_sha256
+    let combined = offer.clone()
+    let .Some(plan) = combined.review else { assert false; return }
+    let verified = plan.clone()
+    verified.required_verifier_sha256 = identity.sha256("observer")
+    combined.approval_sha256 = verified.digest()
+    combined.review = .Some(move verified)
+    combined.required_verifier = .Some("observer")
+    let encoded = std.json.encode(combined)
+    let approved = read_approved(encoded, combined.approval_sha256)?
+    assert approved.digest() == combined.approval_sha256
+    for invalid in [
+        encoded.replace("\"required_verifier\":\"observer\"", "\"required_verifier\":null"),
+        encoded.replace("\"required_verifier\":\"observer\"", "\"required_verifier\":\"other\""),
+        encoded.replace("\"diagnosis\":", "\"discarded\":"),
+        encoded.replace("\"route\":", "\"unknown\":"),
+        encoded.replace("\"context\":", "\"discarded\":")
+    ] {
+        assert invalid != encoded
+        assert (try read_approved(invalid, combined.approval_sha256)).is_err()
+    }
+    for variant in 0..4 {
+        let altered = diagnosis.clone()
+        if variant == 0 { altered.summary = "A different explanation" }
+        if variant == 1 { altered.claims_report_resolved = true }
+        if variant == 2 { altered.project_sha256 = identity.sha256("another baseline") }
+        if variant == 3 { altered.disposition = .AlreadyCorrect }
+        let tampered = offer.clone()
+        tampered.diagnosis = .Some(altered.clone())
+        if variant > 0 {
+            let .Some(plan) = tampered.review else { assert false; return }
+            plan.diagnosis_sha256 = identity.sha256(std.json.encode(altered))
+            tampered.approval_sha256 = plan.digest()
+            tampered.review = .Some(move plan)
+        }
+        assert (try read_approved(std.json.encode(tampered), tampered.approval_sha256)).is_err()
+    }
+    offer.diagnosis = .None
+    assert (try read_approved(std.json.encode(offer), offer.approval_sha256)).is_err()
+}
+
+test "unreported repairs retain their original review shape" {
+    let offer = sample_offer()?
+    let record = std.json.encode(offer)
+    assert !record.contains("diagnosis")
+    assert read_approved(record, offer.approval_sha256)?.digest() == offer.approval_sha256
+}

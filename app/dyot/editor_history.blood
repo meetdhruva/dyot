@@ -15,10 +15,11 @@ priv fn decode_editor_choice(text: str) -> Option<acp.ModelChoice> fails { acpst
 
 pub shareable service EditorRoute {
     fn disclosure(choice: Option<acp.ModelChoice>) -> Option<runtime.DisclosureRoute> fails { acpstdio.PromptError }
+    fn attribution(choice: Option<acp.ModelChoice>) -> Option<runtime.Attribution> fails { acpstdio.PromptError }
     fn describe(choice: Option<acp.ModelChoice>) -> str fails { acpstdio.PromptError }
     fn output_limit(choice: Option<acp.ModelChoice>) -> u64 fails { acpstdio.PromptError }
     fn validate(task: str) fails { acpstdio.PromptError }
-    fn exchange(choice: Option<acp.ModelChoice>, request: str) -> SessionReply fails { runtime.Rejected }
+    fn exchange(choice: Option<acp.ModelChoice>, request: str, observation_allowed: bool) -> SessionReply fails { runtime.Rejected }
 }
 
 priv fn ready_editor_connection(connection: Option<inferencehttp.Session>) -> inferencehttp.Session fails { acpstdio.PromptError } {
@@ -32,10 +33,11 @@ priv fn select_editor_turn(connection: Option<inferencehttp.Session>, selectable
     if choice is .Some(picked) { editor_session(session, picked)? } else { move session }
 }
 
-layer HostedEditorRoute(connection: Option<inferencehttp.Session>, selectable: bool): EditorRoute
+layer HostedEditorRoute(connection: Option<inferencehttp.Session>, selectable: bool, observe: bool): EditorRoute
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 {
     fn disclosure(choice: Option<acp.ModelChoice>) -> Option<runtime.DisclosureRoute> fails { acpstdio.PromptError } { identify_disclosure_route(select_editor_turn(connection, selectable, choice)?.selection()) }
+    fn attribution(choice: Option<acp.ModelChoice>) -> Option<runtime.Attribution> fails { acpstdio.PromptError } { .Some(model_attribution(select_editor_turn(connection, selectable, choice)?.selection())) }
     fn describe(choice: Option<acp.ModelChoice>) -> str fails { acpstdio.PromptError } {
         selection_label(select_editor_turn(connection, selectable, choice)?.selection())
     }
@@ -46,10 +48,10 @@ layer HostedEditorRoute(connection: Option<inferencehttp.Session>, selectable: b
         let session = ready_editor_connection(connection)?
         validate_private_task(session, task) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
     }
-    fn exchange(choice: Option<acp.ModelChoice>, request: str) -> SessionReply fails { runtime.Rejected } {
+    fn exchange(choice: Option<acp.ModelChoice>, request: str, observation_allowed: bool) -> SessionReply fails { runtime.Rejected } {
         let turn = select_editor_turn(connection, selectable, choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
         provide { QuietTransfers } {
-            provide { UseHostedSession(turn) } { SessionInference.exchange(request)? }
+            provide { UseHostedSession(turn, observe && observation_allowed) } { SessionInference.exchange(request)? }
         }
     }
 }
@@ -129,10 +131,34 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
         authorize_editor_attachment(attachment)?
         if current.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment changed." } }
     }
-    fn admit(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> acpstdio.HistoryContext fails { acpstdio.PromptError } {
+    fn observation_content(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>) -> Option<acpstdio.ObservationOffer> fails { acpstdio.PromptError } {
+        if !paths.allow_verifier_observation || acp.local_command(blocks) != .None { return .None }
         let current = editor_expected(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
         authorize_editor_attachment(attachment)?
+        let selected = selected_verifier(paths) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        let sequence = if current.objective_id.is_empty() { 0u64 } else {
+            let state = sessionstore.show(store, current.objective_id) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+            state.sequence
+        }
+        let route = EditorRoute.describe(choice)?
+        let text = "Permit up to ${runtime.MAX_CANDIDATE_OBSERVATIONS} candidate observations for this prompt only at objective revision ${current.revision}, sequence $sequence. Bounded observed facts may be sent to $route as untrusted input. Verifier ${selected.configuration.tool.publisher}/${selected.configuration.tool.name}, generation ${selected.configuration.tool.generation}, criterion ${selected.configuration.criterion}, configuration ${selected.configuration_sha256}, executable SHA-256 ${selected.configuration.tool.executable_sha256}, input schema ${selected.configuration.tool.input_schema_sha256}, output schema ${selected.configuration.tool.output_schema_sha256}. This grants neither an edit nor final verification."
+        .Some(acpstdio.ObservationOffer { content: "[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${std.json.encode(text)}}}]", expected_sequence: sequence })
+    }
+    fn admit(context: acpstdio.HistoryContext, blocks: Vec<acp.Block>, choice: Option<acp.ModelChoice>, observation: Option<acpstdio.ObservationOffer>) -> acpstdio.HistoryContext fails { acpstdio.PromptError } {
+        let current = editor_expected(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+        let observation_allowed = observation.is_some()
+        if observation_allowed && !paths.allow_verifier_observation { fail acpstdio.PromptError { message: "Candidate observation was not available on this launch." } }
+        authorize_editor_attachment(attachment)?
         if current.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment changed." } }
+        let command = acp.local_command(blocks)
+        if command == .Invalid { fail acpstdio.PromptError { message: "Send /review or /apply as one text block without arguments or attachments." } }
+        if command != .None {
+            let _ = editor_state(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+            for update in acpstdio.user_history(blocks) {
+                sessionstore.editor_record(store, current, update.session_update) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+            }
+            return context.clone()
+        }
         if !context.objective_id.is_empty() {
             let previous = editor_state(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
             if previous.pending == "model" { fail acpstdio.PromptError { message: describe_pending_model(previous) } }
@@ -152,8 +178,9 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
                 disclosure: disclosure.clone()
                 kind: .Investigate, scope: store.scope.scope.clone(), request_id: sessionstore.random_id()?
                 objective_id: current.objective_id.clone(), expected_revision: current.revision
-                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${std.json.encode(attachment)}\n${std.json.encode(disclosure)}\n${encode_editor_choice(choice)}")
-                verifier: attachment.clone(), task, route, read_only, project_sha256: input.files.manifest().digest()
+                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${std.json.encode(attachment)}\n${std.json.encode(disclosure)}\n${encode_editor_choice(choice)}\n${observation_allowed}\n${std.json.encode(observation)}")
+                expected_sequence: if observation is .Some(offer) { offer.expected_sequence } else { 0 }
+                allow_verifier_observation: observation_allowed, verifier: attachment.clone(), task, route, read_only, project_sha256: input.files.manifest().digest()
             }
             let admitted = sessionstore.editor_admit(store, writer, current, request, updates, encode_editor_choice(choice))?
             editor_context(admitted.session)

@@ -72,7 +72,7 @@ pub fn editor_record(store: Store, expected: EditorSession, update: str)
     defer bsqlite.Database.close(move db)
     let session = editor_current(mut db, editor_load(mut db, store, expected.session_id)?)?
     editor_match(session, expected)?
-    if session.ordinal == 0 { error("admit this conversation before appending a visible response")? }
+    if session.ordinal == 0 { session = editor_insert(mut db, session)? }
     editor_append(mut db, mut session, update)?
     editor_write(mut db, session)?
     exec(mut db, "COMMIT")?

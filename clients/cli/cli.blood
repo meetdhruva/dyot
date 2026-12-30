@@ -1,11 +1,12 @@
 namespace dyotcli
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Recover, Init, Sessions, Show, Resume, Fork, Stop, Doctor, Tui }
+pub enum Mode { Help, Version, Run, Verify, CheckReceipt, Edit, Acp, Models, Inspect, Solve, Apply, Reassess, Recover, Init, Sessions, Show, Resume, Fork, Stop, Doctor, Tui }
 
 pub struct Invalid { message: str }
 
 pub struct Options {
+    allow_verifier_observation: bool = false
     required_verifier: str = ""
     verifier: runtime.VerifierBinding = runtime.VerifierBinding {}
     mode: Mode,
@@ -20,6 +21,7 @@ pub struct Options {
     allow_model_switch: bool = false,
     agent: bool = false,
     review: bool = false,
+    rerun_tests: bool = false,
     approval: str = "",
     live_catalog: bool,
     thinking: str,
@@ -39,7 +41,11 @@ pub struct Options {
     offset: u64 = 0,
     json: bool = false,
     stdin_prompt: bool = false,
-    read_only: bool = false
+    read_only: bool = false,
+    report: str = "",
+    trust_report: bool = false,
+    report_current_executable: str = "",
+    report_observed_executable: str = ""
 }
 
 priv fn has_controls(value: str) -> bool {
@@ -74,21 +80,42 @@ priv fn is_model(value: str) -> bool {
     true
 }
 
+@derive(Copy)
+priv enum Switch { RerunTests, Pick, Agent, Review, Json, ReadOnly, TrustReport, AllowVerifierObservation, AllowModelSwitch }
+
+priv fn boolean_option(flag: str) -> Option<Switch> {
+    match flag {
+        "--rerun-tests" => .Some(.RerunTests),
+        "--pick" => .Some(.Pick),
+        "--agent" => .Some(.Agent),
+        "--review" => .Some(.Review),
+        "--json" => .Some(.Json),
+        "--read-only" => .Some(.ReadOnly),
+        "--trust-report" => .Some(.TrustReport),
+        "--allow-verifier-observation" => .Some(.AllowVerifierObservation),
+        "--allow-model-switch" => .Some(.AllowModelSwitch),
+        _ => .None
+    }
+}
+
 priv fn allows(mode: Mode, flag: str) -> bool {
     if session_flag(mode, flag) { return true }
     match flag {
-        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Recover | .Init | .Tui,
+        "--root" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt | .Inspect | .Solve | .Apply | .Reassess | .Recover | .Init | .Tui,
         "--file" => mode is .Run | .Edit | .Acp | .Verify | .CheckReceipt,
         "--pick" => mode is .Edit | .Solve,
         "--allow-model-switch" | "--agent" => mode == .Acp,
+        "--report" | "--trust-report" | "--report-current-executable" | "--report-observed-executable" => mode is .Solve | .Apply | .Recover | .Run,
         "--review" => mode == .Solve,
+        "--allow-verifier-observation" => mode is .Solve | .Acp | .Tui,
         "--require-verifier" => mode is .Solve | .Apply | .Acp | .Tui | .Recover,
-        "--approval" => mode is .Apply | .Recover,
+        "--approval" => mode is .Apply | .Reassess | .Recover,
+        "--rerun-tests" => mode == .Reassess,
         "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models | .Solve | .Tui,
         "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp | .Solve | .Tui,
         "--prompt" => mode is .Run | .Edit | .Solve,
         "--tests" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
-        "--compiler" | "--scratch" => mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply | .Acp | .Tui | .Recover,
+        "--compiler" | "--scratch" => mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply | .Reassess | .Acp | .Tui | .Recover,
         _ => false
     }
 }
@@ -108,6 +135,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         "inspect" => .Inspect,
         "solve" => .Solve,
         "apply" => .Apply,
+        "reassess" => .Reassess,
         "recover" => .Recover,
         "init" => .Init,
         "sessions" => .Sessions,
@@ -145,14 +173,17 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         }
         if !allows(options.mode, flag) { fail Invalid { message: "Unexpected flag. Use --help." } }
         if flag != "--bind" && seen.contains(flag) { fail Invalid { message: "Each flag may appear only once." } }
-        if flag == "--pick" || flag == "--allow-model-switch" || flag == "--agent" || flag == "--review" || flag == "--json" || flag == "--read-only" {
-            match flag {
-                "--pick" => options.pick = true,
-                "--agent" => options.agent = true,
-                "--review" => options.review = true,
-                "--json" => options.json = true,
-                "--read-only" => options.read_only = true,
-                _ => options.allow_model_switch = true
+        if boolean_option(flag) is .Some(option) {
+            match option {
+                .RerunTests => options.rerun_tests = true,
+                .Pick => options.pick = true,
+                .Agent => options.agent = true,
+                .Review => options.review = true,
+                .Json => options.json = true,
+                .ReadOnly => options.read_only = true,
+                .TrustReport => options.trust_report = true,
+                .AllowVerifierObservation => options.allow_verifier_observation = true,
+                .AllowModelSwitch => options.allow_model_switch = true
             }
             seen.push(flag.clone())
             index = index + 1
@@ -201,6 +232,9 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
                 options.port = port.to_u16()
             },
             "--prompt" => options.prompt = value.clone(),
+            "--report" => options.report = value.clone(),
+            "--report-current-executable" => options.report_current_executable = value.clone(),
+            "--report-observed-executable" => options.report_observed_executable = value.clone(),
             "--tests" => options.tests = value.clone(),
             "--compiler" => options.compiler = value.clone(),
             "--scratch" => options.scratch = value.clone(),
@@ -218,6 +252,17 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             fail Invalid { message: "Editor and recovery verifiers require retained project work." }
         }
         if options.read_only { fail Invalid { message: "Read-only work excludes a required verifier." } }
+    }
+    if options.trust_report != !options.report.is_empty() { fail Invalid { message: "Use --report and --trust-report together to authorize the supplied requirement and observations." } }
+    for path in [options.report.clone(), options.report_current_executable.clone(), options.report_observed_executable.clone()] {
+        if !path.is_empty() && (!is_absolute(path) || path == "/") { fail Invalid { message: "Report inputs require absolute physical file paths." } }
+    }
+    if options.report.is_empty() && (!options.report_current_executable.is_empty() || !options.report_observed_executable.is_empty()) { fail Invalid { message: "Report executable paths require an authorized report." } }
+    if !options.report.is_empty() && options.mode == .Run && !persistent { fail Invalid { message: "A report requires a retained project or the solve command." } }
+    if options.mode == .Recover && !persistent && !options.report.is_empty() { fail Invalid { message: "An authorized report is used by retained recovery. Standalone rollback uses its original review and approval." } }
+    if options.allow_verifier_observation && options.mode == .Acp && (!options.agent || !persistent) { fail Invalid { message: "ACP observations require retained project work and a fresh permission for each prompt." } }
+    if options.allow_verifier_observation && (options.required_verifier.is_empty() || options.read_only) {
+        fail Invalid { message: "--allow-verifier-observation requires a selected verifier and write-capable project work." }
     }
     validate_session_options(options, seen)?
     if session_command(options.mode) { return move options }
@@ -256,7 +301,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     }
     if !reads_file { options = select_options(move options)? }
     if options.mode == .Models { return move options }
-    let project = options.mode is .Solve | .Apply | .Tui || options.agent || (options.mode == .Recover && persistent)
+    let project = options.mode is .Solve | .Apply | .Reassess | .Tui || options.agent || (options.mode == .Recover && persistent)
     for flag in ["--root", "--file", "--prompt", "--tests", "--compiler", "--scratch", "--output", "--approval"] {
         let required = match flag {
             "--root" => true,
@@ -264,7 +309,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--prompt" => options.mode == .Run || (options.mode == .Solve && !options.review && !options.stdin_prompt),
             "--tests" | "--output" => options.mode is .Verify | .CheckReceipt | .Edit,
             "--compiler" | "--scratch" => options.mode is .Verify | .CheckReceipt | .Edit || project,
-            "--approval" => options.mode is .Apply | .Recover,
+            "--approval" => options.mode is .Apply | .Reassess | .Recover,
             _ => false
         }
         if required && !seen.contains(flag) { fail Invalid { message: "A required flag is missing. Use --help." } }
@@ -274,21 +319,21 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     if project {
         if !is_absolute(options.compiler) || options.compiler == "/" || !is_absolute(options.scratch) { fail Invalid { message: "--compiler and --scratch must be absolute physical paths without aliases or control characters." } }
     }
-    if options.mode is .Apply | .Recover {
+    if options.mode is .Apply | .Reassess | .Recover {
         if !is_approval(options.approval) { fail Invalid { message: "--approval must be a 64-character lowercase SHA-256 digest." } }
         return move options
     }
     if !(options.mode is .Solve | .Tui) && !options.agent && !domain.is_source_path(options.file, false) { fail Invalid { message: "--file must be a portable project path to a .blood source file." } }
     if options.mode is .Run | .Edit | .Acp | .Solve | .Tui {
         let hosted = named || seen.contains("--provider") || seen.contains("--key-fd")
-        if (options.mode is .Solve | .Tui || options.agent) && !hosted { fail Invalid { message: "Project solving requires an explicit hosted account." } }
+        if (options.mode is .Solve | .Tui || options.agent) && !hosted && options.report.is_empty() { fail Invalid { message: "Project solving requires an explicit hosted account." } }
         if options.allow_model_switch && (!hosted || options.live_catalog) {
             fail Invalid { message: "--allow-model-switch requires a hosted account and the bundled catalog." }
         }
         if hosted {
             if seen.contains("--port") { fail Invalid { message: "--port applies only to local model selection." } }
-            if !named && (!seen.contains("--provider") || (!seen.contains("--key-fd") && !can_open_history(options))) { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
-        } else {
+            if !named && (!seen.contains("--provider") || (!seen.contains("--key-fd") && !can_open_history(options) && options.report.is_empty())) { fail Invalid { message: "Hosted selection requires both --provider and --key-fd." } }
+        } else if options.report.is_empty() {
             if seen.contains("--thinking") || seen.contains("--max-output-tokens") { fail Invalid { message: "Thinking and output-token controls require a hosted provider." } }
             if !seen.contains("--model") { fail Invalid { message: "Select a hosted provider with --key-fd or a local model with --model." } }
             if !is_model(options.model) { fail Invalid { message: "--model must be a safe local Ollama model name. Cloud models are refused." } }

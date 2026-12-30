@@ -1,0 +1,130 @@
+namespace runtime
+
+pub const MAX_REQUEST_MANIFEST_BYTES: u64 = 16384
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RequestInputIdentity { kind: str, sha256: str, bytes: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct RequestManifest {
+    version: u64 = 1
+    objective_id: str
+    attempt_id: str
+    revision: u64
+    ordinal: u64
+    reservation_sequence: u64
+    reserved_tokens: u64
+    route: Option<Attribution>
+    baseline_sha256: str
+    verifier: VerifierBinding
+    allow_verifier_observation: bool
+    request_sha256: str
+    system_sha256: str
+    action_schema_sha256: str
+    request_bytes: u64
+    inputs: Vec<RequestInputIdentity>
+    source_references: Vec<str>
+    candidate_references: Vec<str>
+    omitted_references: Vec<str>
+}
+
+priv fn required_manifest_inputs() -> Vec<str> {
+    ["issue", "project_files", "observations", "read_files", "staged_files", "all_suites_passed", "staged_changes", "latest_check", "last_error", "last_error_current", "omitted_observations"]
+}
+
+pub fn prepare_request_manifest(state: SessionState, request: str, system: str, schema: str, reserved_tokens: u64, route: Option<Attribution>) -> RequestManifest fails { Rejected } {
+    if request.is_empty() || request.len() + system.len() + schema.len() > MAX_AGENT_CONTEXT_BYTES { reject("request manifest input exceeds the context limit")? }
+    let doc = std.json.Doc.parse_with(request, std.json.ParseOptions { max_depth: 16, surrogates: .Reject }) catch { _ => fail Rejected { message: "request manifest requires bounded JSON context" } }
+    let root = doc.root()
+    check_unique_fields(root)?
+    let inputs: Vec<RequestInputIdentity> = []
+    let names = required_manifest_inputs()
+    if root.len() < names.len() || root.len() > names.len() + 1 { reject("request manifest context fields differ")? }
+    for name in names {
+        let .Some(value) = root.get(name) else { fail Rejected { message: "request manifest context input is missing" } }
+        let encoded = value.encode()
+        inputs.push(RequestInputIdentity { kind: name.clone(), sha256: identity.sha256(encoded), bytes: encoded.len() })
+    }
+    if root.len() > names.len() {
+        let .Some(report) = root.get("confirmed_report") else { fail Rejected { message: "unknown request manifest input" } }
+        let encoded = report.encode()
+        inputs.push(RequestInputIdentity { kind: "confirmed_report", sha256: identity.sha256(encoded), bytes: encoded.len() })
+    }
+    for name in ["issue", "project_files", "observations", "last_error"] {
+        let .Some(value) = root.get(name) else { fail Rejected { message: "missing manifest text category" } }
+        if !value.is_str() { reject("manifest text category has another type")? }
+    }
+    for name in ["all_suites_passed", "last_error_current"] {
+        let .Some(value) = root.get(name) else { fail Rejected { message: "missing manifest state category" } }
+        if !value.is_bool() { reject("manifest state category has another type")? }
+    }
+    let groups: Vec<Vec<str>> = []
+    for field in ["read_files", "staged_changes", "omitted_observations"] {
+        let .Some(values) = root.get(field) else { fail Rejected { message: "manifest references are absent" } }
+        if !values.is_array() || values.len() > 512 { reject("request manifest references exceed their limit")? }
+        let refs: Vec<str> = []
+        for index in 0..values.len() {
+            let .Some(value) = values.at(index) else { fail Rejected { message: "manifest reference is missing" } }
+            refs.push(identity.sha256(value.encode()))
+        }
+        groups.push(move refs)
+    }
+    let ordinal = state.model_calls.checked_add(1) catch { _ => fail Rejected { message: "manifest ordinal exhausted" } }
+    let sequence = state.sequence.checked_add(1) catch { _ => fail Rejected { message: "manifest sequence exhausted" } }
+    let manifest = RequestManifest {
+        objective_id: state.objective_id.clone(), attempt_id: state.attempt_id.clone(), revision: state.revision
+        ordinal, reservation_sequence: sequence, reserved_tokens
+        allow_verifier_observation: state.allow_verifier_observation
+        route: route.clone(), baseline_sha256: state.baseline_sha256.clone(), verifier: state.verifier.clone()
+        request_sha256: identity.sha256(request), system_sha256: identity.sha256(system), action_schema_sha256: identity.sha256(schema)
+        request_bytes: request.len() + system.len() + schema.len(), inputs: move inputs
+        source_references: groups[0].clone(), candidate_references: groups[1].clone(), omitted_references: groups[2].clone()
+    }
+    validate_request_manifest(manifest, state, false)?
+    manifest
+}
+
+pub fn validate_request_manifest(manifest: RequestManifest, state: SessionState, reserved: bool) fails { Rejected } {
+    let offset = if reserved { 0u64 } else { 1u64 }
+    let ordinal = state.model_calls.checked_add(offset) catch { _ => fail Rejected { message: "manifest ordinal exhausted" } }
+    let sequence = state.sequence.checked_add(offset) catch { _ => fail Rejected { message: "manifest sequence exhausted" } }
+    if manifest.version != 1 || std.json.encode(manifest).len() > MAX_REQUEST_MANIFEST_BYTES || manifest.objective_id != state.objective_id || manifest.attempt_id != state.attempt_id || manifest.revision != state.revision || manifest.ordinal != ordinal || manifest.reservation_sequence != sequence || manifest.baseline_sha256 != state.baseline_sha256 || manifest.verifier != state.verifier || manifest.allow_verifier_observation != state.allow_verifier_observation {
+        reject("request manifest identity differs from its reservation")?
+    }
+    if manifest.reserved_tokens == 0 || manifest.reserved_tokens > MAX_SESSION_TOKENS || (reserved && manifest.reserved_tokens != state.held_tokens) || manifest.request_bytes == 0 || manifest.request_bytes > MAX_AGENT_CONTEXT_BYTES { reject("invalid manifest allowance")? }
+    for hash in [manifest.request_sha256.clone(), manifest.system_sha256.clone(), manifest.action_schema_sha256.clone()] { if !identity.is_sha256(hash) { reject("invalid manifest content identity")? } }
+    if manifest.route is .Some(route) { check_attribution(route, route.requested_model, 0)? }
+    if state.disclosure is .Some(recipient) {
+        let .Some(selection) = manifest.route else { fail Rejected { message: "missing manifest route" } }
+        if selection.provider != recipient.provider || selection.connection != recipient.connection { reject("manifest route differs from the admitted connection")? }
+        if manifest.system_sha256 != identity.sha256(observation_system_prompt(state.allow_verifier_observation)) || manifest.action_schema_sha256 != identity.sha256(observation_action_schema(state.allow_verifier_observation)) {
+            reject("manifest prompt or schema differs from the admitted operations")?
+        }
+    }
+    let required = required_manifest_inputs()
+    if !state.report_sha256.is_empty() { required.push("confirmed_report") }
+    if manifest.inputs.len() != required.len() { reject("invalid manifest category count")? }
+    for index in 0..required.len() {
+        let input = manifest.inputs[index]
+        if input.kind != required[index] || !identity.is_sha256(input.sha256) || input.bytes == 0 || input.bytes > MAX_AGENT_CONTEXT_BYTES {
+            reject("invalid manifest input identity")?
+        }
+        if input.kind == "confirmed_report" && input.sha256 != state.report_sha256 { reject("manifest report differs from the confirmed input")? }
+    }
+    for refs in [manifest.source_references.clone(), manifest.candidate_references.clone(), manifest.omitted_references.clone()] {
+        if refs.len() > 512 { reject("too many manifest references")? }
+        for hash in refs { if !identity.is_sha256(hash) { reject("invalid manifest reference")? } }
+    }
+}
+
+pub fn read_request_manifest(text: str) -> RequestManifest fails { Rejected } {
+    if text.len() > MAX_REQUEST_MANIFEST_BYTES { reject("request manifest exceeds its byte limit")? }
+    let doc = std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 8, surrogates: .Reject }) catch { _ => fail Rejected { message: "invalid request manifest" } }
+    check_unique_fields(doc.root())?
+    if doc.root().len() != 19 || doc.root().get("version").is_none() { reject("missing request manifest version")? }
+    let manifest = doc.decode<RequestManifest>() catch { _ => fail Rejected { message: "invalid request manifest fields" } }
+    if manifest.version != 1 { reject("unsupported request manifest version")? }
+    manifest
+}

@@ -105,3 +105,20 @@ test "project commands reject aliased or relative physical paths" {
     let text = help("catalog")
     for expected in ["dyot solve", "dyot apply", "dyot recover", "acp --agent", "project paths", "cost money", "trusted compiler", "No project file is saved without exact approval"] { assert text.contains(expected) }
 }
+
+test "reassessment defaults to inspection and excludes model save and session authority" {
+    let args: Vec<str> = ["reassess", "--root", "/work/demo", "--compiler", "/tools/blood", "--scratch", "/work/scratch", "--approval", approval_digest()]
+    assert parse(args)?.mode == .Reassess && !parse(args)?.rerun_tests
+    let rerun = args.clone()
+    rerun.push("--rerun-tests")
+    assert parse(rerun)?.rerun_tests
+    rerun.push("--rerun-tests")
+    assert (try parse(rerun)).is_err()
+    for flag in ["--root", "--compiler", "--scratch", "--approval"] { assert (try parse(without_flag(args, flag))).is_err() }
+    for flag in ["--model", "--prompt", "--provider", "--key-fd", "--require-verifier", "--session-dir", "--tests", "--output", "--review", "--read-only"] {
+        let invalid = args.clone()
+        invalid.push(flag.clone())
+        invalid.push("/work/settings")
+        assert (try parse(invalid)).is_err()
+    }
+}

@@ -1,0 +1,28 @@
+namespace acp
+
+@derive(Copy, Eq)
+pub enum LocalCommand { None, Review, Apply, Invalid }
+
+priv fn reserved_command(text: str, name: str) -> bool {
+    if !text.starts_with(name) { return false }
+    if text.len() == name.len() { return true }
+    std.text.is_whitespace(std.text.Char(text.scalar_at(name.len())))
+}
+
+pub fn local_command(blocks: Vec<Block>) -> LocalCommand {
+    let selected = LocalCommand.None
+    for block in blocks {
+        if block is .Text(value) {
+            let text = value.trim()
+            if reserved_command(text, "/review") || reserved_command(text, "/apply") {
+                if blocks.len() != 1 { return .Invalid }
+                selected = match text { "/review" => .Review, "/apply" => .Apply, _ => .Invalid }
+            }
+        }
+    }
+    selected
+}
+
+pub fn encode_commands_update(session_id: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${std.json.encode(session_id)},\"update\":{\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"review\",\"description\":\"Inspect the current local objective and retained repair without a model request\"},{\"name\":\"apply\",\"description\":\"Review the pending repair and request fresh permission to save it\"}]}}}"
+}

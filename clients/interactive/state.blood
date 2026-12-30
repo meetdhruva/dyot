@@ -2,7 +2,7 @@ namespace interactive
 
 @derive(std.Show, std.Eq)
 pub enum Command {
-    Submit(str), Steer(str), Queue(str), SelectRoute(str), InspectSession(str),
+    Submit(str), SubmitObserved { text: str, context: str }, Steer(str), Queue(str), SelectRoute(str), InspectSession(str),
     BrowseSessions(SessionQuery), Resume(str), Approve(str), Decline(str), Stop, Quit
 }
 
@@ -32,12 +32,13 @@ pub struct Review { id: str, title: str, diff: str }
 pub enum Message {
     Activity(str), Draft(str), Status { text: str, busy: bool }, Usage(str), Fault(str),
     Routes(Vec<Choice>), Sessions(Vec<Choice>), RouteSelected(str), Review(Review),
+    ObservationPolicy(str), ObservationContext(str),
     SessionPage(SessionPage), SessionsUnavailable { request: u64, reason: str },
     ResumePreview { id: str, text: str }, ClearResume, ClearReview, Shutdown(u8), Noop
 }
 
 @derive(Copy, std.Eq)
-pub enum Panel { Compose, Sessions, Routes, Diff, Resume }
+pub enum Panel { Compose, Sessions, Routes, Diff, Resume, Observe }
 
 pub struct State {
     composer: tui.TextInputState,
@@ -68,6 +69,10 @@ pub struct State {
     resume_id: str = "",
     resume_preview: str = "",
     route: str = "No route selected",
+    observation_policy: str = "",
+    observation_context: str = "",
+    observation_prompt: str = "",
+    observation_binding: str = "",
     exit_code: u8 = 0
 }
 
@@ -153,7 +158,9 @@ pub fn update(mut state: State, move message: Message) -> tui.Action {
         .Status { text, busy } => { state.status = text; state.busy = busy }
         .Usage(text) => state.usage = text,
         .Fault(text) => state.fault = text,
-        .RouteSelected(label) => state.route = label,
+        .RouteSelected(label) => { state.route = label; if state.panel == .Observe { state.panel = .Compose }; state.observation_prompt = "" }
+        .ObservationPolicy(text) => { state.observation_policy = text; state.observation_prompt = ""; if state.panel == .Observe { state.panel = .Compose } }
+        .ObservationContext(context) => { state.observation_context = context; state.observation_prompt = ""; if state.panel == .Observe { state.panel = .Compose } }
         .Routes(rows) => { state.routes = rows; state.selection = 0 }
         .Sessions(rows) => {
             if state.session_request == 0 { replace_sessions(mut state, rows, false) }
@@ -193,6 +200,30 @@ priv fn open_panel(mut state: State, panel: Panel) {
 pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
     if kind == terminal.KEY_RELEASE { return .None }
     let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if state.panel == .Observe {
+        if code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN { state.scroll += 1; return .None }
+        if code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP { if state.scroll > 0 { state.scroll -= 1 }; return .None }
+        if ctrl && code == 'y' && !state.busy && state.composer.text() == state.observation_prompt && state.observation_binding == state.observation_context && !state.observation_policy.is_empty() {
+            let text = state.observation_prompt.clone()
+            let context = state.observation_binding.clone()
+            state.observation_prompt = ""
+            state.panel = .Compose
+            return .Some(.SubmitObserved { text, context })
+        }
+        if code == terminal.KEY_ENTER { return .None }
+        state.observation_prompt = ""
+        state.panel = .Compose
+        if code == terminal.KEY_ESCAPE || code == 'n' { return .None }
+    }
+    if ctrl && code == 'o' {
+        if state.panel == .Compose && !state.busy && !state.composer.text().trim().is_empty() && !state.observation_policy.is_empty() && !state.observation_context.is_empty() {
+            state.observation_prompt = state.composer.text().clone()
+            state.observation_binding = state.observation_context.clone()
+            state.scroll = 0
+            state.panel = .Observe
+        }
+        return .None
+    }
     if ctrl && code == 'c' {
         state.status = "Stop requested. Waiting for confirmation."
         return .Some(.Stop)
@@ -291,6 +322,7 @@ pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
 }
 
 pub fn paste(mut state: State, text: str) -> Option<Command> {
+    if state.panel == .Observe { state.panel = .Compose; state.observation_prompt = "" }
     if state.panel == .Compose { let _ = state.composer.paste(text) }
     if state.panel == .Sessions || state.panel == .Routes {
         if state.filter.text().len() + text.len() > 256 { state.fault = "Search accepts up to 256 bytes."; return .None }

@@ -30,6 +30,7 @@ priv fn interactive_reconcile(mut controller: InteractiveController, dispatched:
     controller.reconciliation_required = false
     controller.snapshot.context.binding_id = ""
     controller.snapshot.review_id = ""
+    let _ = interactive_notice(output, waker, .ObservationContext(std.json.encode(controller.snapshot.context)))
     let _ = interactive_notice(output, waker, .ClearReview)
     let _ = interactive_notice(output, waker, .ClearResume)
     for message in controller.snapshot.messages {

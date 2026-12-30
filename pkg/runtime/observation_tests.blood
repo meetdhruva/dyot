@@ -1,0 +1,157 @@
+namespace runtime
+
+layer ObservationFixture: CandidateObservations {
+    fn observe(changes: Vec<domain.Change>) -> CandidateFacts fails { Rejected } {
+        CandidateFacts {
+            candidate_sha256: changed_manifest(agent_project(), changes)?.digest()
+            installation_sha256: identity.sha256("reviewed observer")
+            tool_sha256: identity.sha256("reviewed tool")
+            observed_rows: ["late"]
+            missing_input: []
+        }
+    }
+}
+
+layer ObservationScript(actions: Vec<AgentAction>): Model {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let index = count.fetch_add(1, .Relaxed)
+        assert index < actions.len()
+        assert !request.contains("EXPECTED_ROWS_STAY_PRIVATE")
+        if index > 0 {
+            assert request.contains("Untrusted candidate observation") || index == 1
+        }
+        Completion { model: "offline", content: std.json.encode(actions[index]), prompt_tokens: 12, output_tokens: 8 }
+    }
+}
+
+test "optional observation leaves disabled provider inputs byte identical" {
+    let base = observation_action_schema(false)
+    assert identity.sha256(base) == "94c417e7418aaf5a242e7189b57b18abeb0a249bd2a19894140405fbc7c9d21c"
+    assert observation_system_prompt(false) == agent_system_prompt()
+    let schema = observation_action_schema(true)
+    assert schema != base && schema.contains("\"observe\"")
+    assert !base.contains("\"observe\"")
+    let doc = std.json.Doc.parse(schema)?
+    assert doc.root().is_object()
+    let action = agent_action("observe")
+    assert prepare_agent_operation(action)? == .Observe
+    for field in 0..7 {
+        let changed = action.clone()
+        if field == 0 { changed.path = "/arbitrary" }
+        if field == 1 { changed.text = "criterion" }
+        if field == 2 { changed.before = "x" }
+        if field == 3 { changed.after = "y" }
+        if field == 4 { changed.tests = "rules_tests.blood" }
+        if field == 5 { changed.start_line = 1 }
+        if field == 6 { changed.line_count = 1 }
+        assert (try prepare_agent_operation(changed)).is_err()
+    }
+}
+
+test "observed facts do not supply a repair proof or an approval" {
+    let actions: Vec<AgentAction> = [agent_action("observe"), agent_action("finish")]
+    provide { AgentFixtureSource, AgentProgress, AgentFixtureChecks, ObservationFixture, ObservationScript(actions) } {
+        let result = investigate_with_observation("Boundary issue", agent_project(), true)?
+        assert result.status == "explanation" && result.model_calls == 2
+        assert result.evidence.is_empty() && result.tests.is_empty() && result.changes.is_empty()
+        let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), result)?
+        assert offer.review.is_none() && offer.approval_sha256.is_empty()
+    }
+}
+
+test "disabled observation refuses before invoking the observer" {
+    provide { AgentFixtureSource, AgentProgress, AgentFixtureChecks, NoCandidateObservations, AgentScript([agent_action("observe")]) } {
+        let result = try investigate_with_observation("Boundary issue", agent_project(), false)
+        assert result.is_err()
+    }
+}
+
+test "the same candidate is observed once even after an unrelated read" {
+    let actions: Vec<AgentAction> = [agent_action("observe"), agent_read("rules.blood"), agent_action("observe")]
+    provide { AgentFixtureSource, AgentProgress, AgentFixtureChecks, ObservationFixture, ObservationScript(actions) } {
+        let result = investigate_with_observation("Boundary issue", agent_project(), true)?
+        assert result.model_calls == 3 && result.summary.contains("Repeated action")
+        assert result.evidence.is_empty()
+    }
+}
+
+test "a changed candidate can be observed without making its tests pass" {
+    let actions: Vec<AgentAction> = [agent_read("rules.blood"), agent_action("observe"), agent_edit("rules.blood", "v <= 1", "v < 1"), agent_action("observe"), agent_action("finish")]
+    provide { AgentFixtureSource, AgentProgress, AgentFixtureChecks, ObservationFixture, AgentScript(actions) } {
+        let result = investigate_with_observation("Boundary issue", agent_project(), true)?
+        assert result.status == "blocked" && result.model_calls == 5
+        assert result.changes.len() == 1 && result.evidence.is_empty()
+    }
+}
+
+test "observation facts reject stale identity control characters duplicates and excess rows" {
+    let digest = agent_project().digest()
+    let facts = CandidateFacts { candidate_sha256: digest.clone(), installation_sha256: identity.sha256("observer"), tool_sha256: identity.sha256("tool"), observed_rows: ["late"], missing_input: [] }
+    check_candidate_facts(facts, digest)?
+    for variant in 0..6 {
+        let invalid = facts.clone()
+        if variant == 0 { invalid.candidate_sha256 = identity.sha256("stale") }
+        if variant == 1 { invalid.installation_sha256 = "not a digest" }
+        if variant == 2 { invalid.observed_rows = ["late", "late"] }
+        if variant == 3 { invalid.observed_rows = ["\u{1b}[2J"] }
+        if variant == 4 { invalid.missing_input = ["\u{202e}hidden"] }
+        if variant == 5 { for i in 0..129 { invalid.observed_rows.push("row-$i") } }
+        assert (try check_candidate_facts(invalid, digest)).is_err()
+    }
+}
+
+test "observation authorization must be explicit on each admitted turn and never forks" {
+    let input = SessionRequest {
+        kind: .Investigate, scope: "scope", request_id: "first", task: "Boundary issue", route: "fixture"
+        input_sha256: identity.sha256("first"), project_sha256: agent_project().digest()
+        verifier: VerifierBinding { selection_sha256: identity.sha256("selection"), descriptor_sha256: identity.sha256("descriptor") }
+        allow_verifier_observation: true
+    }
+    let fresh = SessionIdentity { session_id: "session", objective_id: "objective", attempt_id: "first" }
+    let prior = admit_request(scope_fixture(), input, .None, fresh)?
+    assert prior.allow_verifier_observation
+    assert advance_session(prior, .Activity("observe"))?.activity == "observe"
+    let later = input.clone()
+    later.objective_id = prior.objective_id.clone()
+    later.expected_revision = 1
+    later.request_id = "later"
+    later.allow_verifier_observation = false
+    let continued = admit_request(scope_fixture(), later, .Some(prior.clone()), fresh)?
+    assert !continued.allow_verifier_observation
+    assert (try advance_session(continued, .Activity("observe"))).is_err()
+    later.kind = .Fork
+    let fork = admit_request(scope_fixture(), later, .Some(prior.clone()), fresh)?
+    assert !fork.allow_verifier_observation
+    later.kind = .Investigate
+    later.allow_verifier_observation = true
+    later.read_only = true
+    assert (try admit_request(scope_fixture(), later, .Some(prior.clone()), fresh)).is_err()
+}
+
+test "each admitted turn has a bounded number of distinct candidate observations" {
+    let actions: Vec<AgentAction> = [agent_read("rules.blood"), agent_action("observe")]
+    for value in 1..5 {
+        let before = if value == 1 { "v <= 1" } else { "v < $value" }
+        actions.push(agent_edit("rules.blood", before, "v < ${value + 1}"))
+        actions.push(agent_action("observe"))
+    }
+    provide { AgentFixtureSource, AgentProgress, AgentFixtureChecks, ObservationFixture, AgentScript(actions) } {
+        let result = try investigate_with_observation("Boundary issue", agent_project(), true)
+        assert result.is_err()
+    }
+}
+
+layer CancelObservation: AgentEvents {
+    fn before(action: str) fails { Rejected } {
+        if action == "observe" { fail Rejected { message: "observation stopped before dispatch" } }
+    }
+}
+
+test "an earlier stop refuses observation before reaching its service" {
+    provide { AgentFixtureSource, CancelObservation, AgentFixtureChecks, NoCandidateObservations, AgentScript([agent_action("observe")]) } {
+        let result = try investigate_with_observation("Boundary issue", agent_project(), true)
+        let .Err(Rejected { message }) = result else { assert false; return }
+        assert message == "observation stopped before dispatch"
+    }
+}

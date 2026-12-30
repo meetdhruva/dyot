@@ -5,7 +5,7 @@ priv fn has_session_directory(args: [str]) -> bool {
     while index < args.len() {
         let flag = args[index]
         if flag == "--session-dir" { return true }
-        if flag.starts_with("--") && !(flag == "--json" || flag == "--read-only" || flag == "--pick" || flag == "--review" || flag == "--agent" || flag == "--allow-model-switch") { index += 2 }
+        if flag.starts_with("--") && boolean_option(flag).is_none() { index += 2 }
         else { index += 1 }
     }
     false

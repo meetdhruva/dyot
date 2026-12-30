@@ -156,6 +156,14 @@ priv fn run(move launch: dyotcli.Options) -> u8
         }
         return 0
     }
+    if launch.mode == .Solve {
+        if classify_operator_report(launch)? is .Some(status) { return status }
+    }
+    if launch.mode == .Reassess {
+        let record = read_document("project review", runtime.MAX_REVIEW_BYTES)?
+        print_result(std.json.encode(reassess_project(project_paths(launch), record, launch.approval, launch.rerun_tests)?))?
+        return 0
+    }
     let options = if launch.pick { pick_model(move launch)? } else { move launch }
     let selected: Option<hosted.Plan> = if options.provider.is_empty() {
         .None
@@ -196,7 +204,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
             serve_model_options(options, session)?
             return 0
         }
-        provide { HostedModel(session, .SingleFile) } {
+        provide { HostedModel(session, .SingleFile, false) } {
             request_proposal(options, prepared)?
         }
     }

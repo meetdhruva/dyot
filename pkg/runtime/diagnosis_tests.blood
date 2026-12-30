@@ -1,0 +1,218 @@
+namespace runtime
+
+priv fn diagnosis_fixture(conforms: bool) -> DiagnosisReport {
+    let requirement = RequirementEvidence { id: "owner_rule", source: "The boundary excludes the upper limit", sha256: identity.sha256("The boundary excludes the upper limit"), confirmed: true }
+    let current = BuildEvidence {
+        id: "checked_build"
+        project_sha256: agent_project().digest()
+        executable_sha256: identity.sha256("checked executable")
+        context_sha256: identity.sha256("matched input and runtime context")
+        requirement_sha256: requirement.sha256.clone()
+        conforms: .Some(conforms)
+        confirmed: true
+    }
+    let reported = current.clone()
+    reported.id = "reported_build"
+    DiagnosisReport { requirement: move requirement, current: move current, reported: .Some(move reported), lineage: .None, unavailable: [] }
+}
+
+priv fn stale_diagnosis_fixture() -> DiagnosisReport {
+    let report = diagnosis_fixture(true)
+    let .Some(reported) = report.reported else { assert false; return report }
+    reported.project_sha256 = identity.sha256("earlier project")
+    reported.executable_sha256 = identity.sha256("earlier executable")
+    reported.conforms = .Some(false)
+    report.reported = .Some(reported.clone())
+    report.lineage = .Some(BuildLineage {
+        earlier_project_sha256: reported.project_sha256.clone()
+        later_project_sha256: report.current.project_sha256.clone()
+        evidence_id: "build_history"
+        confirmed: true
+    })
+    move report
+}
+
+layer DiagnosisNoModel: Model {
+    fn complete(request: str) -> Completion fails { Rejected } { fail Rejected { message: "diagnosis must not call inference" } }
+}
+
+layer DiagnosisNoChecks: Checks {
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult fails { Rejected } { fail Rejected { message: "diagnosis must not run a check" } }
+}
+
+layer DiagnosisNoSource: Source {
+    fn read(path: str) -> str fails { Rejected } { fail Rejected { message: "diagnosis must not read a file" } }
+}
+
+priv fn run_no_change_diagnosis(report: DiagnosisReport) -> AgentResult fails { Rejected } {
+    provide { DiagnosisNoModel, DiagnosisNoChecks, DiagnosisNoSource, AgentProgress } {
+        investigate("Boundary issue", agent_project(), .Some(report.clone()))?
+    }
+}
+
+test "diagnosis enum has stable lowercase wire names" {
+    let choices = [DiagnosisDisposition.Repair, DiagnosisDisposition.AlreadyCorrect, DiagnosisDisposition.StaleExecutable, DiagnosisDisposition.InsufficientEvidence]
+    for choice in choices {
+        assert std.json.encode(choice) == std.json.encode(diagnosis_name(choice))
+        assert std.json.decode<DiagnosisDisposition>(std.json.encode(choice))? == choice
+    }
+}
+
+test "matched confirmed requirement violations admit repair without claiming resolution" {
+    let diagnosis = diagnose_report(agent_project(), diagnosis_fixture(false))?
+    assert diagnosis.disposition == .Repair
+    assert diagnosis.evidence_ids == ["owner_rule", "checked_build", "reported_build"]
+    assert diagnosis.missing_fields.is_empty() && !diagnosis.claims_report_resolved
+}
+
+test "correct and stale report diagnoses preserve files without inference or checks" {
+    for report in [diagnosis_fixture(true), stale_diagnosis_fixture()] {
+        let result = run_no_change_diagnosis(report)?
+        assert result.changes.is_empty() && result.model_calls == 0 && result.prompt_tokens == 0 && result.output_tokens == 0
+        let .Some(diagnosis) = result.diagnosis else { assert false; return }
+        assert !diagnosis.claims_report_resolved
+        let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), result)?
+        assert offer.review.is_none() && offer.approval_sha256.is_empty()
+        assert offer.diagnosis.is_some()
+    }
+}
+
+test "missing report provenance cannot authorize patches or inspect protected files" {
+    let report = diagnosis_fixture(false)
+    report.reported = .None
+    report.current.context_sha256 = ""
+    let result = run_no_change_diagnosis(report)?
+    assert result.status == "insufficient_evidence" && result.changes.is_empty()
+    let .Some(diagnosis) = result.diagnosis else { assert false; return }
+    assert diagnosis.missing_fields.contains("reported_build") && diagnosis.missing_fields.contains("current_context")
+    assert !diagnosis.claims_report_resolved
+}
+
+test "unknown authority and mismatched check inputs remain insufficient" {
+    for index in 0..7 {
+        let report = diagnosis_fixture(true)
+        if index == 0 { report.requirement.confirmed = false }
+        if index == 1 { report.current.confirmed = false }
+        if index == 2 { report.current.conforms = .None }
+        if index == 3 { report.current.requirement_sha256 = identity.sha256("other rule") }
+        if index == 4 { report.current.context_sha256 = identity.sha256("other date") }
+        if index == 5 { report.unavailable = ["independent_check"] }
+        if index == 6 { report.current.executable_sha256 = "" }
+        let diagnosis = diagnose_report(agent_project(), report)?
+        assert diagnosis.disposition == .InsufficientEvidence && !diagnosis.missing_fields.is_empty()
+    }
+}
+
+test "different build alone cannot establish an older executable" {
+    let report = stale_diagnosis_fixture()
+    report.lineage = .None
+    let unknown = diagnose_report(agent_project(), report)?
+    assert unknown.disposition == .InsufficientEvidence && unknown.missing_fields.contains("build_lineage")
+    report.lineage = .Some(BuildLineage { earlier_project_sha256: identity.sha256("unrelated"), later_project_sha256: report.current.project_sha256.clone(), evidence_id: "lineage", confirmed: true })
+    assert diagnose_report(agent_project(), report)?.disposition == .InsufficientEvidence
+    report = stale_diagnosis_fixture()
+    let .Some(lineage) = report.lineage else { assert false; return }
+    lineage.confirmed = false
+    report.lineage = .Some(move lineage)
+    assert diagnose_report(agent_project(), report)?.disposition == .InsufficientEvidence
+}
+
+test "contradictory current and reported observations require reconciliation" {
+    for index in 0..2 {
+        let report = diagnosis_fixture(true)
+        if index == 0 { report.current.conforms = .Some(false) }
+        else {
+            let .Some(reported) = report.reported else { assert false; return }
+            reported.conforms = .Some(false)
+            report.reported = .Some(move reported)
+        }
+        let diagnosis = diagnose_report(agent_project(), report)?
+        assert diagnosis.disposition == .InsufficientEvidence && diagnosis.missing_fields.contains("consistent_observations")
+    }
+}
+
+test "diagnosis binds current project and rejects malformed evidence identities" {
+    let report = diagnosis_fixture(true)
+    report.current.project_sha256 = identity.sha256("changed project")
+    assert (try diagnose_report(agent_project(), report)).is_err()
+    report = diagnosis_fixture(true)
+    report.current.executable_sha256 = "invalid"
+    assert (try diagnose_report(agent_project(), report)).is_err()
+    report = diagnosis_fixture(true)
+    report.current.id = report.requirement.id.clone()
+    assert (try diagnose_report(agent_project(), report)).is_err()
+    report = diagnosis_fixture(true)
+    report.requirement.source = "different owner rule"
+    assert (try diagnose_report(agent_project(), report)).is_err()
+}
+
+test "diagnosis JSON rejects duplicate unknown incomplete and oversized records" {
+    let text = std.json.encode(diagnosis_fixture(true))
+    assert diagnose_report(agent_project(), read_diagnosis_report(text)?)?.disposition == .AlreadyCorrect
+    for invalid in [
+        text.replace("\"current\":", "\"current\":null,\"current\":"),
+        text.replace("\"id\":", "\"id\":\"duplicate\",\"id\":"),
+        text.replace("\"confirmed\":true", "\"other\":true"),
+        text.replace("\"current\":", "\"unexpected\":true,\"current\":"),
+        text.replace("\"conforms\":true", "\"conforms\":\"true\""),
+        "{}", "[]"
+    ] { assert (try read_diagnosis_report(invalid)).is_err() }
+    let large = " ".repeat(MAX_DIAGNOSIS_REPORT_BYTES + 1)
+    assert (try read_diagnosis_report(large)).is_err()
+}
+
+test "confirmed repair uses normal investigation and retains paired verification" {
+    let actions: Vec<AgentAction> = [agent_read("rules.blood"), agent_read("rules_tests.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(), agent_action("finish")]
+    let result = provide { AgentFixtureSource, AgentScript(actions), AgentProgress, AgentFixtureChecks } {
+        investigate("Boundary issue", agent_project(), .Some(diagnosis_fixture(false)))?
+    }
+    assert result.status == "ready_for_review" && result.changes.len() == 1 && result.model_calls == 5
+    let .Some(diagnosis) = result.diagnosis else { assert false; return }
+    assert diagnosis.disposition == .Repair && !diagnosis.claims_report_resolved
+    assert result.evidence == "PRIVATE_HOST_PROOF"
+}
+
+test "a diagnosis cannot invent a saved resolution or smuggle a no-change patch" {
+    let result = run_no_change_diagnosis(diagnosis_fixture(true))?
+    let .Some(diagnosis) = result.diagnosis else { assert false; return }
+    diagnosis.claims_report_resolved = true
+    result.diagnosis = .Some(diagnosis.clone())
+    assert (try project_offer("/work", agent_project(), identity.sha256("compiler"), result)).is_err()
+    diagnosis.claims_report_resolved = false
+    result.diagnosis = .Some(move diagnosis)
+    result.changes = [domain.Change { path: "rules.blood", before: "old", after: "new" }]
+    assert (try project_offer("/work", agent_project(), identity.sha256("compiler"), result)).is_err()
+}
+
+test "a model finish cannot resolve a confirmed current discrepancy" {
+    let finish = agent_action("finish")
+    finish.summary = "The report is resolved without a repair"
+    let result = provide { AgentFixtureSource, AgentScript([finish]), AgentProgress, AgentFixtureChecks } {
+        investigate("Boundary issue", agent_project(), .Some(diagnosis_fixture(false)))?
+    }
+    assert result.status == "blocked" && result.changes.is_empty() && result.evidence.is_empty()
+    let .Some(diagnosis) = result.diagnosis else { assert false; return }
+    assert diagnosis.disposition == .Repair && !diagnosis.claims_report_resolved
+    let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), result)?
+    assert offer.review.is_none() && offer.approval_sha256.is_empty()
+}
+
+test "compaction retains the complete confirmed report and charges its encoded bytes" {
+    let report = diagnosis_fixture(false)
+    let result = context_result()
+    let empty = AgentContext {}
+    let plain = build_context_request(mut empty, "Boundary", "", [], result, 200, 32768)
+    let context = AgentContext { confirmed_report: .Some(report.clone()) }
+    let required = build_context_request(mut context, "Boundary", "", [], result, 200, 32768)
+    let field = ",\"confirmed_report\":${std.json.encode(report)}"
+    assert !plain.body.contains("confirmed_report")
+    assert required.body.contains(field) && required.bytes == plain.bytes + field.len()
+    let refused = build_context_request(mut context, "Boundary", "", [], result, 200, required.bytes - 1)
+    assert !refused.fits && refused.bytes == required.bytes
+    append_context(mut context, ContextInput { operation: "read", body: context_text(4096, " discard"), observation: "", fingerprint: "first" })
+    let compact = build_context_request(mut context, "Boundary", "", [], result, 200, required.bytes + 500)
+    assert compact.fits && compact.compacted && compact.body.contains(field)
+    assert !compact.body.contains("discard")
+    let doc = std.json.Doc.parse(compact.body)?
+    assert doc.root().get("confirmed_report").is_some()
+}

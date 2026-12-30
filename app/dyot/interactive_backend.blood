@@ -142,6 +142,9 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 .Activity("Project ${store.scope.root}"),
                 .Activity(if session.is_none() { "Offline review. Inspect a session with Ctrl+S. No model calls are available." } else { "Inspect a session with Ctrl+S or describe a new task. No work has started." })]
         }
+        if options.allow_verifier_observation && !options.required_verifier.is_empty() && session.is_some() {
+            snapshot.messages.push(.ObservationPolicy("For this prompt only, allow up to ${runtime.MAX_CANDIDATE_OBSERVATIONS} extra calls to the selected verifier ${options.required_verifier}, selection ${options.verifier.selection_sha256}, descriptor ${options.verifier.descriptor_sha256}. Bounded observed facts may be sent to the active provider shown above. Expected rows stay private. This grants no save approval."))
+        }
         snapshot
     }
 
@@ -217,6 +220,8 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             backend_validate(state, request.context)?
         }
         let turn = options.clone()
+        turn.allow_verifier_observation = options.allow_verifier_observation && request.allow_verifier_observation && !request.correction
+        if request.allow_verifier_observation && !turn.allow_verifier_observation { fail InteractiveFailure { message: "Observation submission was not enabled at launch." } }
         turn.objective = request.context.objective_id.clone()
         turn.revision = request.context.revision
         turn.scope = store.scope.scope.clone()
@@ -231,7 +236,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
             }
         }
-        let command = runtime.SessionRequest { disclosure: identify_disclosure_route(selected), verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+        let command = runtime.SessionRequest { disclosure: identify_disclosure_route(selected), allow_verifier_observation: action == .Investigate && turn.allow_verifier_observation, verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, expected_sequence: request.context.sequence, input_sha256: identity.sha256("${request_digest(turn)}\n${std.json.encode(request.context)}"), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
         last_request.with() { mut value => { value = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() } } }
         let admission = if action == .Apply {
             let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
@@ -241,7 +246,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
             let active = account.for_turn(selected) catch { inferencehttp.CredentialError { message } => fail InteractiveFailure { message } }
             validate_private_task(active, command.task) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
             provide { BackendProgress(progress), TerminalTransfers(progress) } {
-                provide { UseHostedSession(active) } {
+                provide { UseHostedSession(active, turn.allow_verifier_observation) } {
                     investigate_session(store, project_paths(turn), command, selected.output_limit()) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
                 }
             }

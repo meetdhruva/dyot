@@ -73,6 +73,29 @@ pub fn artifact(store: Store, digest: str) -> str
     recorded(mut db, digest)?
 }
 
+pub fn request_manifests(store: Store, state: runtime.SessionState, events: Vec<runtime.SessionEntry>) -> Vec<runtime.RequestManifest>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let references: Vec<runtime.SessionEntry> = []
+    let seen: Set<str> = Set.new()
+    for entry in events {
+        if !entry.request_manifest_sha256.is_empty() && seen.insert(entry.request_manifest_sha256.clone()) { references.push(entry.clone()) }
+    }
+    if !state.request_manifest_sha256.is_empty() && seen.insert(state.request_manifest_sha256.clone()) { references.push(runtime.session_entry(state, false)) }
+    if references.is_empty() { return [] }
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    let results: Vec<runtime.RequestManifest> = []
+    for reference in references {
+        let manifest = runtime.read_request_manifest(recorded(mut db, reference.request_manifest_sha256)?)?
+        if manifest.objective_id != state.objective_id || manifest.attempt_id != reference.attempt_id || manifest.revision != reference.revision || manifest.reservation_sequence > reference.sequence || reference.sequence > state.sequence {
+            error("the saved request manifest differs from its session event")?
+        }
+        results.push(move manifest)
+    }
+    move results
+}
+
 priv fn attach(mut db: bsqlite.Database, digest: str, body: str) needs { std.sys.Fs } fails { runtime.Rejected } {
     if body.len() > runtime.MAX_REVIEW_BYTES || identity.sha256(body) != digest { error("invalid saved observation")? }
     let result = query(mut db, "SELECT digest FROM artifacts WHERE digest=?", [string(digest)])?
@@ -164,7 +187,15 @@ pub fn record(store: Store, expected: runtime.SessionState, event: runtime.Sessi
         }
     }
     let state = runtime.advance_session(current, event)?
-    if event is .Offer { digest, .. } { attach(mut db, digest, body)? }
+    if event is .Reserve(_) && state.disclosure.is_some() && body.is_empty() {
+        error("a hosted model reservation requires a request manifest")?
+    }
+    if event is .Reserve(_) && !body.is_empty() {
+        let manifest = runtime.read_request_manifest(body)?
+        runtime.validate_request_manifest(manifest, state, true)?
+        state.request_manifest_sha256 = identity.sha256(body)
+        attach(mut db, state.request_manifest_sha256, body)?
+    } else if event is .Offer { digest, .. } { attach(mut db, digest, body)? }
     else if event is .Saved { receipt, .. } { attach(mut db, receipt, body)? }
     else if event is .Confirmed { verified, .. } { attach(mut db, verified, body)? }
     else if !body.is_empty() { error("this event cannot carry an observation")? }
@@ -182,10 +213,10 @@ pub service DispatchControl {
     fn cancelled() -> bool
 }
 
-pub fn reserve_for_dispatch(store: Store, expected: runtime.SessionState, tokens: u64) -> runtime.SessionState
+pub fn reserve_for_dispatch(store: Store, expected: runtime.SessionState, tokens: u64, manifest: str = "") -> runtime.SessionState
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc, DispatchControl } fails { runtime.Rejected }
 {
-    let hold = record(store, expected, .Reserve(tokens))?
+    let hold = record(store, expected, .Reserve(tokens), manifest)?
     check_current(store, hold)?
     move hold
 }
@@ -218,6 +249,7 @@ priv fn admit_rows(mut db: bsqlite.Database, store: Store, request: runtime.Sess
 {
     let prior: Option<runtime.SessionState> = if request.objective_id.is_empty() { .None } else { .Some(load(mut db, request.objective_id)?) }
     let state = runtime.admit_request(store.scope, request, prior, fresh)?
+    if !request.report_json.is_empty() { attach(mut db, identity.sha256(request.report_json), request.report_json)? }
     stamp(mut state)?
     if request.kind == .Investigate { validate_owner_admission(mut db, prior, state)? }
     save_state(mut db, state)?

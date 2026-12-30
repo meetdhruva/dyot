@@ -82,13 +82,8 @@ priv fn transport_error(reason: inferencehttp.Error) -> str {
 @derive(Copy)
 priv enum TaskMode { SingleFile, Investigation }
 
-priv fn model_completion(selection: hosted.Selection, reply: hosted.Reply) -> runtime.Completion {
-    runtime.Completion {
-        model: reply.model.clone()
-        content: reply.content.clone()
-        prompt_tokens: reply.prompt_tokens
-        output_tokens: reply.output_tokens
-        route: .Some(runtime.Attribution {
+priv fn model_attribution(selection: hosted.Selection) -> runtime.Attribution {
+    runtime.Attribution {
             connection: selection.connection().name.clone()
             provider: selection.provider_id()
             protocol: selection.protocol_id()
@@ -96,14 +91,23 @@ priv fn model_completion(selection: hosted.Selection, reply: hosted.Reply) -> ru
             thinking: inference.effort_name(selection.thinking_mode())
             max_output_tokens: selection.output_limit()
             catalog: selection.catalog_source()
-        })
+         }
+}
+
+priv fn model_completion(selection: hosted.Selection, reply: hosted.Reply) -> runtime.Completion {
+    runtime.Completion {
+        model: reply.model.clone()
+        content: reply.content.clone()
+        prompt_tokens: reply.prompt_tokens
+        output_tokens: reply.output_tokens
+        route: .Some(model_attribution(selection))
     }
 }
 
-layer HostedModel(session: inferencehttp.Session, mode: TaskMode): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+layer HostedModel(session: inferencehttp.Session, mode: TaskMode, observe: bool): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
-        let prompt = match mode { .SingleFile => runtime.system_prompt(), .Investigation => runtime.agent_system_prompt() }
-        let schema = match mode { .SingleFile => runtime.EDIT_SCHEMA, .Investigation => runtime.ACTION_SCHEMA }
+        let prompt = match mode { .SingleFile => runtime.system_prompt(), .Investigation => runtime.observation_system_prompt(observe) }
+        let schema = match mode { .SingleFile => runtime.EDIT_SCHEMA, .Investigation => runtime.observation_action_schema(observe) }
         let reply = session.complete(prompt, request, schema) catch {
             hosted.Error.InvalidRequest => fail runtime.Rejected { message: "Cannot prepare the provider request." },
             hosted.Error.MalformedReply => fail runtime.Rejected { message: "Incomplete provider reply. Check the requested model, stop reason and usage." },

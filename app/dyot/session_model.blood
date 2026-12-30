@@ -43,16 +43,18 @@ pub struct SessionReply {
 
 pub shareable service SessionInference {
     fn validate(instruction: str) fails { runtime.Rejected }
+    fn attribution() -> Option<runtime.Attribution> fails { runtime.Rejected }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected }
 }
 
-layer UseHostedSession(session: inferencehttp.Session): SessionInference
+layer UseHostedSession(session: inferencehttp.Session, observe: bool): SessionInference
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, inferencehttp.StreamEvents }
 {
     fn validate(instruction: str) fails { runtime.Rejected } { validate_private_task(session, instruction)? }
 
+    fn attribution() -> Option<runtime.Attribution> { .Some(model_attribution(session.selection())) }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
-        let result = session.stream(runtime.agent_system_prompt(), request, runtime.ACTION_SCHEMA) catch {
+        let result = session.stream(runtime.observation_system_prompt(observe), request, runtime.observation_action_schema(observe)) catch {
             hosted.Error.InvalidRequest | inferencehttp.Error.InvalidInput | inferencehttp.Error.SpawnFailed => {
                 return undelivered("Cannot start the selected request. Check the input, credential descriptor and HTTPS client.")
             },
@@ -91,11 +93,15 @@ layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.M
 {
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
         check_cancellation()?
-        let bytes = runtime.agent_system_prompt().len() + request.len() + runtime.ACTION_SCHEMA.len()
+        let system = runtime.observation_system_prompt(attempt.state.allow_verifier_observation)
+        let schema = runtime.observation_action_schema(attempt.state.allow_verifier_observation)
+        let bytes = system.len() + request.len() + schema.len()
         let reserved = bytes.checked_add(max_output_tokens) catch {
             std.Overflow { .. } => fail runtime.Rejected { message: "token reservation exceeds supported limits" }
         }
-        let hold = provide { ClientControl } { sessionstore.reserve_for_dispatch(attempt.store, attempt.state, reserved)? }
+        let current = sessionstore.show(attempt.store, attempt.state.objective_id)?
+        let manifest = runtime.prepare_request_manifest(current, request, system, schema, reserved, SessionInference.attribution()?)?
+        let hold = provide { ClientControl } { sessionstore.reserve_for_dispatch(attempt.store, attempt.state, reserved, std.json.encode(manifest))? }
         let result = SessionInference.exchange(request)?
         let settled = sessionstore.record(attempt.store, hold, .Settle(result.usage))?
         if settled.stopped { fail runtime.Rejected { message: "received the outstanding response after stop" } }
@@ -122,14 +128,17 @@ priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SessionInference, SessionProgress }
     fails { runtime.Rejected }
 {
+    if input.paths.allow_verifier_observation != attempt.state.allow_verifier_observation { fail runtime.Rejected { message: "candidate observation requires this turn's explicit launch choice" } }
     let instruction = session_instruction(attempt)?
     SessionInference.validate(instruction)?
     check_cancellation()?
     SessionProgress.update(attempt.state)?
     let project = input.files.manifest()
+    let report_sha256 = if input.report_json.is_empty() { "" } else { identity.sha256(input.report_json) }
+    if report_sha256 != attempt.state.report_sha256 { fail runtime.Rejected { message: "The attempt requires its original authorized report." } }
     let result = provide { FrozenSources(input.files), ProjectTrials(input), RecordedModel(attempt, max_output_tokens), RecordedActivity(attempt) } {
-        provide { ProjectChecks(project) } {
-            runtime.investigate(instruction, project)?
+        provide { ProjectChecks(project), SelectedCandidateObservations(input) } {
+            investigate_input(instruction, input)?
         }
     }
     confirm_inputs(input)?

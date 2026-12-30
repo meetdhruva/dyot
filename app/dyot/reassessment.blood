@@ -1,0 +1,16 @@
+namespace dyot
+
+priv fn reassess_project(paths: ProjectPaths, record: str, approval: str, rerun_tests: bool)
+    -> runtime.Reassessment needs { std.os.Libc, std.sys.Process, std.sys.Clock }
+    fails { runtime.Rejected }
+{
+    check_cancellation()?
+    let plan = runtime.read_approved(record, approval)?
+    let input = capture_inputs(paths)?
+    let assessment = provide { FrozenSources(input.files), ProjectTrials(input) } {
+        runtime.reassess_project(plan, paths.root, input.files.manifest(), input.compiler_sha256, rerun_tests)?
+    }
+    confirm_inputs(input)?
+    check_cancellation()?
+    move assessment
+}

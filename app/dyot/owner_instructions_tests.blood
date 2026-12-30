@@ -1,6 +1,12 @@
 namespace dyot
 
 layer OwnerRuleProbe(required: Vec<str>, excluded: Vec<str>): SessionInference {
+    fn attribution() -> Option<runtime.Attribution> {
+        .Some(runtime.Attribution {
+            connection: "work", provider: "anthropic", protocol: "messages"
+            requested_model: "offline", thinking: "off", max_output_tokens: 1024, catalog: "bundled"
+        })
+    }
     fn validate(instruction: str) {
         for text in required { assert instruction.contains(text) }
         for text in excluded { assert !instruction.contains(text) }
@@ -14,6 +20,7 @@ layer OwnerRuleProbe(required: Vec<str>, excluded: Vec<str>): SessionInference {
 }
 
 layer OwnerInputRefusal: SessionInference {
+    fn attribution() -> Option<runtime.Attribution> { .None }
     fn validate(instruction: str) fails { runtime.Rejected } { fail runtime.Rejected { message: "private input refused before reservation" } }
     fn exchange(request: str) -> SessionReply { assert false; refused_reply(inference.TokenUsage { input_tokens: 0, output_tokens: 0 }, "unexpected request") }
 }

@@ -1,0 +1,79 @@
+namespace runtime
+
+layer RetainedSources(changes: Vec<domain.Change>): Source {
+    fn read(file: str) -> str fails { Rejected } {
+        for change in changes { if change.path == file { return change.after.clone() } }
+        reject("unexpected read")?
+        ""
+    }
+}
+
+priv fn retained_assessment(plan: RepairPlan, changes: Vec<domain.Change>) -> Reassessment fails { Rejected } {
+    let actual = changed_manifest(original_inputs(), changes)?
+    provide { RetainedSources(changes) } { reassess_reference(plan, "/work", actual, identity.sha256("compiler"))? }
+}
+
+test "partial retention preserves owner edited bytes and invalidates old approval" {
+    let .Some(plan) = sample_offer()?.review else { assert false; return }
+    let changes = proposed_inputs()
+    changes[0].after = "owner edited value < 1"
+    let assessment = retained_assessment(plan, changes)?
+    assert assessment.status == "insufficient_evidence" && assessment.approval_sha256.is_empty()
+    assert assessment.reference_approval_sha256 == plan.digest()
+    assert assessment.can_rerun && assessment.checked_project_sha256.is_empty()
+    assert assessment.files[0].state == "owner_edited"
+    assert assessment.files[0].actual == .Some("owner edited value < 1")
+    assert assessment.files[1].state == "kept"
+    changes[0].after = changes[0].before.clone()
+    assert retained_assessment(plan, changes)?.files[0].state == "rejected"
+}
+
+test "changed tests compiler dependencies and absent targets cannot inherit proof" {
+    let .Some(plan) = sample_offer()?.review else { assert false; return }
+    let changes = proposed_inputs()
+    changes[1].after = changes[1].before.clone()
+    assert !retained_assessment(plan, changes)?.can_rerun
+    changes[1].after = "test \"weakened\" { assert true }"
+    assert !retained_assessment(plan, changes)?.can_rerun
+    let missing = changed_manifest(original_inputs(), proposed_inputs())?
+    let at = missing.files.find_index(|file| file.path == "rules.blood") ?? 99
+    let _ = missing.files.remove(at)?
+    provide { RetainedSources(proposed_inputs()) } {
+        let absent = reassess_reference(plan, "/work", missing, plan.compiler_sha256)?
+        assert !absent.can_rerun && absent.files[0].state == "missing"
+    }
+    let actual = changed_manifest(original_inputs(), proposed_inputs())?
+    actual.files[0].sha256 = identity.sha256("dependency edit")
+    provide { RetainedSources(proposed_inputs()) } {
+        let assessment = reassess_reference(plan, "/work", actual, plan.compiler_sha256)?
+        assert !assessment.can_rerun && assessment.unresolved.len() > 1
+        assert !reassess_reference(plan, "/work", changed_manifest(original_inputs(), proposed_inputs())?, identity.sha256("other compiler"))?.can_rerun
+        assert (try reassess_reference(plan, "/other", actual, plan.compiler_sha256)).is_err()
+    }
+}
+
+test "fresh retained regression failure blocks and missing names stay unresolved" {
+    let .Some(plan) = sample_offer()?.review else { assert false; return }
+    let assessment = retained_assessment(plan, proposed_inputs())?
+    let results: Vec<domain.TestResult> = []
+    for name in plan.evidence.tests { results.push(domain.TestResult { name: name.clone(), passed: true }) }
+    let passed = reassess_observation(assessment.clone(), plan, ProjectRun { results: results.clone() })
+    assert passed.status == "insufficient_evidence" && passed.regression_status == "ready_for_review" && passed.approval_sha256.is_empty()
+    assert passed.checked_project_sha256 == assessment.actual_project_sha256
+    assert passed.checked_suites.len() == 2 && passed.checked_tests == plan.evidence.tests
+    results[0].passed = false
+    let failed = reassess_observation(assessment.clone(), plan, ProjectRun { results: results.clone() })
+    assert failed.status == "blocked" && !failed.unresolved.is_empty()
+    let missing = reassess_observation(assessment.clone(), plan, ProjectRun { results: [] })
+    assert missing.status == "insufficient_evidence"
+    let incomplete = reassess_observation(assessment.clone(), plan, ProjectRun { results: [], diagnostic: "cancelled" })
+    assert incomplete.status == "insufficient_evidence" && incomplete.checked_project_sha256.is_empty()
+    plan.required_verifier_sha256 = identity.sha256("external")
+    plan.diagnosis_sha256 = identity.sha256("report")
+    let reference = retained_assessment(plan, proposed_inputs())?
+    assert reference.diagnosis_status == "stale" && reference.verifier_status == "stale"
+    let external = reassess_observation(move reference, plan, ProjectRun { results: passed.checked_tests.map(|name| domain.TestResult { name: name.clone(), passed: true }) })
+    assert external.status == "insufficient_evidence" && external.unresolved.len() == 3
+    assert external.diagnosis_sha256 == identity.sha256("report") && external.diagnosis_status == "stale"
+    assert external.required_verifier_sha256 == identity.sha256("external") && external.verifier_status == "stale"
+}

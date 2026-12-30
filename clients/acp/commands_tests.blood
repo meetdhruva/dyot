@@ -1,0 +1,27 @@
+namespace acp
+
+test "local review commands require one unambiguous text block" {
+    assert local_command([.Text("/review")]) == .Review
+    assert local_command([.Text(" /apply\n")]) == .Apply
+    for value in ["/review now", "/review\napply", "/apply\twhatever", "/apply\u{a0}whatever"] { assert local_command([.Text(value.clone())]) == .Invalid }
+    for value in ["/reviewing", "Explain /review", "Review the patch", "/unknown"] { assert local_command([.Text(value.clone())]) == .None }
+    for command in ["/review", "/apply"] {
+        assert local_command([.Text(command.clone()), .Text("more context")]) == .Invalid
+        assert local_command([.Text("more context"), .Text(command.clone())]) == .Invalid
+        assert local_command([.Text(command.clone()), .ResourceLink { uri: "file:///tmp/private", name: "private", source_json: "{}" }]) == .Invalid
+    }
+}
+
+test "local command menu contains no executable operation or inferred permission" {
+    let doc = std.json.Doc.parse(encode_commands_update("session-1"))?
+    let .Some(params) = doc.root().get("params") else { assert false; return }
+    assert get_string(params, "sessionId") == .Some("session-1")
+    let .Some(update) = params.get("update") else { assert false; return }
+    assert get_string(update, "sessionUpdate") == .Some("available_commands_update")
+    let .Some(commands) = update.get("availableCommands") else { assert false; return }
+    assert commands.len() == 2
+    let .Some(review) = commands.at(0) else { assert false; return }
+    let .Some(apply) = commands.at(1) else { assert false; return }
+    assert get_string(review, "name") == .Some("review") && get_string(apply, "name") == .Some("apply")
+    assert !encode_commands_update("session-1").contains("allow_once")
+}
