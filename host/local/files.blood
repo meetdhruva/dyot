@@ -80,7 +80,12 @@ priv fn read_at(dir: std.os.DirFd, leaf: str, max_bytes: u64) -> str
     let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd = dir.open_at_bytes(std.bytes.of_str(leaf), flags, 0)?
     defer std.os.close_quiet(move fd)
-    let stat = fd.fstat()?
+    read_open_file(fd, fd.fstat()?, max_bytes)?
+}
+
+priv fn read_open_file(fd: std.os.Fd, stat: std.sys.CStat, max_bytes: u64) -> str
+    needs { std.os.Libc } fails { Refused, std.os.Errno, std.Malformed }
+{
     if (std.sys.stat_mode(stat).to_u32() & 61440) != 32768 { refuse("target is not a regular file")? }
     let size = std.sys.stat_size(stat)
     if size < 0 || size.to_u64() > max_bytes { refuse("source exceeds the bounded byte limit")? }
