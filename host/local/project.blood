@@ -12,6 +12,14 @@ priv struct ProjectFile { path: str, source: str }
 priv enum Layout { Pair, Package, Workspace }
 
 @derive(Eq)
+priv struct ProjectFiles {
+    priv files: Vec<ProjectFile>
+    priv layout: Layout
+}
+
+priv struct StandalonePair { source: str, suite: str }
+
+@derive(Eq)
 pub struct Snapshot {
     priv source_index: u64
     priv suite_index: u64
@@ -141,12 +149,9 @@ priv fn Inventory.sort_files(mut inputs: Inventory) {
     inputs.files.sort_by(|left, right| std.text.cmp(left.path, right.path))
 }
 
-pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
+priv fn collect_inputs(root: str, standalone: Option<StandalonePair>) -> ProjectFiles
     needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
-    if !domain.is_source_path(file, false) || !domain.is_source_path(tests, true) {
-        refuse("choose source and regression files under the project root")?
-    }
     let dir = open_root(root)?
     defer std.os.DirFd.close_quiet(move dir)
     let workspace = has_entry(dir, "workspace.blood")?
@@ -166,39 +171,57 @@ pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
     } else if package {
         collect_package(dir, "", mut inputs)?
     } else {
-        if lock || file.contains("/") || tests.contains("/") { refuse("select a project root containing workspace.blood or package.blood")? }
+        let required = Refused { message: "select a project root containing workspace.blood or package.blood" }
+        let .Some(pair) = standalone else { fail required }
+        if lock || pair.source.contains("/") || pair.suite.contains("/") { fail required }
         add_input(mut inputs, "package.blood", STANDALONE_PACKAGE)?
-        add_input(mut inputs, file, read_project_input(dir, "", file)?)?
-        add_input(mut inputs, tests, read_project_input(dir, "", tests)?)?
+        add_input(mut inputs, pair.source, read_project_input(dir, "", pair.source)?)?
+        add_input(mut inputs, pair.suite, read_project_input(dir, "", pair.suite)?)?
     }
     inputs.sort_files()
+    let layout: Layout = if workspace { .Workspace } else if package { .Package } else { .Pair }
+    ProjectFiles { files: move inputs.files, layout }
+}
+
+pub fn capture_project(root: str, file: str, tests: str) -> Snapshot
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    if !domain.is_source_path(file, false) || !domain.is_source_path(tests, true) {
+        refuse("choose source and regression files under the project root")?
+    }
+    let inputs = collect_inputs(root, .Some(StandalonePair { source: file.clone(), suite: tests.clone() }))?
     let .Some(source_index) = inputs.files.find_index(|input| input.path == file) else {
         fail Refused { message: "source $file must belong to the declared project" }
     }
     let .Some(suite_index) = inputs.files.find_index(|input| input.path == tests) else {
         fail Refused { message: "regression suite $tests must belong to the declared project" }
     }
-    let layout: Layout = if workspace { .Workspace } else if package { .Package } else { .Pair }
-    Snapshot { source_index, suite_index, files: move inputs.files, layout }
+    Snapshot { source_index, suite_index, layout: inputs.layout, files: move inputs.files }
 }
 
 pub fn Snapshot.original(project: Snapshot) -> str { project.files[project.source_index].source.clone() }
 
 pub fn Snapshot.suite(project: Snapshot) -> str { project.files[project.suite_index].source.clone() }
 
-pub fn Snapshot.project_inputs(project: Snapshot) -> identity.ProjectInputs {
-    let layout = match project.layout {
+priv fn Layout.name(layout: Layout) -> str {
+    match layout {
         .Pair => "pair"
         .Package => "package"
         .Workspace => "workspace"
     }
+}
+
+priv fn ProjectFile.digest(input: ProjectFile) -> identity.FileDigest {
+    identity.FileDigest { path: input.path.clone(), sha256: identity.sha256(input.source) }
+}
+
+pub fn Snapshot.project_inputs(project: Snapshot) -> identity.ProjectInputs {
     let files: Vec<identity.FileDigest> = []
     for index in 0..project.files.len() {
         if index == project.source_index || index == project.suite_index { continue }
-        let input = project.files[index]
-        files.push(identity.FileDigest { path: input.path.clone(), sha256: identity.sha256(input.source) })
+        files.push(project.files[index].digest())
     }
-    identity.ProjectInputs { layout: move layout, files: move files }
+    identity.ProjectInputs { layout: project.layout.name(), files: move files }
 }
 
 pub fn Snapshot.confirm_selection(project: Snapshot, original: str, suite: str) fails { Refused } {
