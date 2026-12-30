@@ -44,9 +44,9 @@ priv fn solve_project(paths: ProjectPaths, instruction: str, session: inferenceh
 
 priv fn solve_terminal(options: dyotcli.Options, session: inferencehttp.Session) -> u8
     needs { std.sys.Stdio, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Clock }
-    fails { std.sys.IoError, runtime.Rejected, terminal.Refused }
+    fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused }
 {
-    let instruction = if options.prompt.is_empty() { terminal.ask_task()? } else { options.prompt.clone() }
+    let instruction = if options.prompt.is_empty() { reviewterminal.ask_task()? } else { options.prompt.clone() }
     let paths = project_paths(options)
     let offer = if options.review {
         provide { ReviewEvents } { solve_project(paths, instruction, session)? }
@@ -62,7 +62,7 @@ priv fn solve_terminal(options: dyotcli.Options, session: inferencehttp.Session)
     let binding = runtime.project_publication_binding(record, paths.root, "local")?
     let .Ok(owner) = domain.Publication.new(binding, false) else { fail runtime.Rejected { message: "invalid publication binding" } }
     defer owner.finish()
-    let approved = terminal.approve_project(offer, paths.compiler, paths.scratch)?
+    let approved = reviewterminal.approve_project(offer, paths.compiler, paths.scratch)?
     let .Ok(_) = owner.advance(binding, .Decision(approved)) else { fail runtime.Rejected { message: "publication decision is stale" } }
     if !approved {
         print_result("{\"status\":\"declined\"}")?

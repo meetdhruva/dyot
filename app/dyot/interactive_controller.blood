@@ -1,0 +1,180 @@
+namespace dyot
+
+struct InteractiveController {
+    snapshot: InteractiveSnapshot,
+    preview: Option<InteractiveSnapshot> = .None,
+    preview_reference: str = "",
+    preview_sequence: u64 = 0,
+    queued: Vec<str> = [],
+    next_request: Option<InteractiveRequest> = .None,
+    pending_route: str = "",
+    queue_paused: bool = false,
+    reconciliation_required: bool = false,
+    quitting: bool = false
+}
+
+priv fn interactive_notice(output: std.sync.Channel<interactive.Message>, waker: terminal.Waker, move message: interactive.Message) -> bool needs { terminal.TermWakeSys } {
+    match output.send(move message) {
+        .Ok(_) => waker.wake() >= 0,
+        .Err(_) => false
+    }
+}
+
+priv fn interactive_fault(output: std.sync.Channel<interactive.Message>, waker: terminal.Waker, text: str) needs { terminal.TermWakeSys } {
+    let _ = interactive_notice(output, waker, .Fault(text.clone()))
+}
+
+priv fn interactive_restore(output: std.sync.Channel<interactive.Message>, waker: terminal.Waker, text: str, reason: str) needs { terminal.TermWakeSys } {
+    interactive_fault(output, waker, reason)
+    let _ = interactive_notice(output, waker, .Draft(text.clone()))
+}
+
+priv fn interactive_publish_snapshot(snapshot: InteractiveSnapshot, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let _ = interactive_notice(output, waker, .ClearReview)
+    let _ = interactive_notice(output, waker, .ClearResume)
+    for message in snapshot.messages { let _ = interactive_notice(output, waker, message.clone()) }
+}
+
+priv fn interactive_invalidate(mut controller: InteractiveController, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    controller.snapshot.review_id = ""
+    controller.snapshot.context.binding_id = ""
+    controller.preview = .None
+    controller.preview_reference = ""
+    let _ = interactive_notice(output, waker, .ClearReview)
+    let _ = interactive_notice(output, waker, .ClearResume)
+}
+
+priv fn interactive_route(mut controller: InteractiveController, route_id: str, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { InteractiveWork, terminal.TermWakeSys } {
+    let snapshot = InteractiveWork.select_route(controller.snapshot.context, route_id) catch {
+        InteractiveFailure { message } => { interactive_fault(output, waker, message); return }
+    }
+    interactive_invalidate(mut controller, output, waker)
+    controller.snapshot = snapshot
+    interactive_publish_snapshot(controller.snapshot, output, waker)
+}
+
+priv fn interactive_resume(mut controller: InteractiveController, session_id: str, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { InteractiveWork, terminal.TermWakeSys } {
+    let .Some(preview) = controller.preview else { interactive_fault(output, waker, "Inspect a session before requesting resume"); return }
+    if controller.preview_reference != session_id { interactive_fault(output, waker, "Resume preview does not match the selected session"); return }
+    let fresh = InteractiveWork.inspect(preview.context, preview.context.session_id) catch {
+        InteractiveFailure { message } => { interactive_fault(output, waker, message); return }
+    }
+    if fresh.context != preview.context {
+        controller.preview = .None
+        controller.preview_reference = ""
+        let _ = interactive_notice(output, waker, .ClearResume)
+        interactive_fault(output, waker, "Session changed after inspection. Inspect its current state before resuming.")
+        return
+    }
+    let accepted = InteractiveWork.accept(fresh.context, fresh.context.session_id) catch {
+        InteractiveFailure { message } => { interactive_fault(output, waker, message); return }
+    }
+    if accepted.context.session_id != fresh.context.session_id || accepted.context.objective_id != fresh.context.objective_id || accepted.context.revision != fresh.context.revision || accepted.context.sequence != fresh.context.sequence || accepted.context.route_id != fresh.context.route_id {
+        controller.preview = .None
+        controller.preview_reference = ""
+        let _ = interactive_notice(output, waker, .ClearResume)
+        interactive_fault(output, waker, "The session changed during revalidation. Inspect it again.")
+        return
+    }
+    interactive_invalidate(mut controller, output, waker)
+    controller.snapshot = accepted
+    controller.reconciliation_required = false
+    interactive_publish_snapshot(controller.snapshot, output, waker)
+    let _ = interactive_notice(output, waker, .Status { text: "Session selected. Open the diff or submit a task. No work started.", busy: false })
+}
+
+priv fn interactive_command(mut controller: InteractiveController, move command: interactive.Command, busy: bool, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) -> bool needs { InteractiveWork, terminal.TermWakeSys } {
+    match command {
+        .Stop | .Quit => {
+            controller.quitting = command == .Quit
+            controller.next_request = .None
+            for text in controller.queued { let _ = interactive_notice(output, waker, .Activity("Cancelled queued input · $text")) }
+            controller.queued.clear()
+            if busy || controller.quitting {
+                interactive_invalidate(mut controller, output, waker)
+                let _ = interactive_notice(output, waker, .Status { text: "Stop requested. Checking outstanding actions.", busy })
+            } else {
+                let _ = interactive_notice(output, waker, .Status { text: "No active task. Cleared queued input.", busy: false })
+            }
+            return busy
+        }
+        .Submit(text) => {
+            if controller.reconciliation_required {
+                interactive_restore(output, waker, text, "Reconciliation is unavailable. Inspect and revalidate the session before another task.")
+            } else if busy || controller.next_request.is_some() {
+                interactive_restore(output, waker, text, "Work is active. Steer it or queue an explicit follow-up.")
+            } else if !controller.snapshot.review_id.is_empty() {
+                interactive_restore(output, waker, text, "Review or decline the current proposal before starting another task.")
+            } else {
+                controller.queue_paused = false
+                controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run(text.clone()) })
+            }
+        }
+        .Steer(text) => {
+            if !busy { interactive_restore(output, waker, text, "No active task to steer. Submit this as a new task."); return false }
+            if controller.snapshot.task_text.is_empty() { interactive_restore(output, waker, text, "The active task context is unavailable. Stop and inspect before correcting it."); return false }
+            let task = controller.snapshot.task_text.clone()
+            interactive_invalidate(mut controller, output, waker)
+            controller.next_request = .Some(InteractiveRequest {
+                context: controller.snapshot.context.clone(), action: .Run("Original task:\n$task\n\nCorrection:\n$text"), correction: true
+            })
+            let _ = interactive_notice(output, waker, .Activity("Correction retained. Stop the active attempt and reconcile it before admission."))
+            return true
+        }
+        .Queue(text) => {
+            if controller.queued.len() >= 8 {
+                interactive_restore(output, waker, text, "Eight follow-ups are already queued. Input was not admitted.")
+            } else {
+                controller.queued.push(text.clone())
+                let _ = interactive_notice(output, waker, .Activity("Queued follow-up ${controller.queued.len()} · $text"))
+            }
+        }
+        .SelectRoute(id) => {
+            if busy {
+                controller.pending_route = id.clone()
+                let _ = interactive_notice(output, waker, .Activity("Selected $id for the next turn. The active request keeps its route."))
+            } else { interactive_route(mut controller, id, output, waker) }
+        }
+        .InspectSession(id) => {
+            let preview = InteractiveWork.inspect(controller.snapshot.context, id) catch {
+                InteractiveFailure { message } => { interactive_fault(output, waker, message); return false }
+            }
+            controller.preview_sequence += 1
+            controller.preview_reference = "preview-${controller.preview_sequence}"
+            controller.preview = .Some(preview.clone())
+            for message in preview.messages {
+                match message {
+                    .ResumePreview { text, .. } => { let _ = interactive_notice(output, waker, .ResumePreview { id: controller.preview_reference.clone(), text: text.clone() }) }
+                    _ => ()
+                }
+            }
+        }
+        .Resume(id) => {
+            if busy { interactive_fault(output, waker, "Stop and reconcile the active task before selecting another session.") }
+            else if !controller.queued.is_empty() || controller.next_request.is_some() { interactive_fault(output, waker, "Clear pending tasks with Ctrl+C before switching sessions.") }
+            else { interactive_resume(mut controller, id, output, waker) }
+        }
+        .Approve(id) => {
+            if controller.reconciliation_required { interactive_fault(output, waker, "Reconcile the previous effect before admitting an approval.") }
+            else if busy || controller.next_request.is_some() { interactive_fault(output, waker, "A task is active. No approval was admitted.") }
+            else if id.is_empty() || id != controller.snapshot.review_id || id != controller.snapshot.context.binding_id || controller.snapshot.context.session_id.is_empty() || controller.snapshot.context.objective_id.is_empty() {
+                interactive_fault(output, waker, "Approval does not match the current task and grant. Inspect a current proposal.")
+            } else {
+                controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Apply(id.clone()) })
+                controller.snapshot.review_id = ""
+            }
+        }
+        .Decline(id) => {
+            if busy || id != controller.snapshot.review_id || id.is_empty() { interactive_fault(output, waker, "Decline does not match an idle current review.") }
+            else {
+                let next = InteractiveWork.reject(controller.snapshot.context, id) catch {
+                    InteractiveFailure { message } => { interactive_fault(output, waker, message); return false }
+                }
+                interactive_invalidate(mut controller, output, waker)
+                controller.snapshot = next
+                interactive_publish_snapshot(controller.snapshot, output, waker)
+            }
+        }
+    }
+    false
+}

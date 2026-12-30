@@ -1,4 +1,4 @@
-namespace terminal
+namespace reviewterminal
 
 priv const FAILURE_NAME_BYTES: u64 = 96
 priv const NAMES_PER_GROUP: u64 = 4

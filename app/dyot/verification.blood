@@ -77,7 +77,7 @@ priv fn explain_regression(assessment: domain.Regression, baseline: str, candida
         .InvalidTests => "Check that every regression test has a distinct, nonempty name.",
         .DifferentTests => "the two runs selected different tests. Check the suite and test names",
         .Failed { new_failures, still_failing } => {
-            let message = terminal.failed_tests(new_failures, still_failing)
+            let message = reviewterminal.failed_tests(new_failures, still_failing)
             if candidate is .Some(directory) {
                 message.push("\nCompare ${stage_path(baseline)} (original) and ${stage_path(directory)} (candidate).")
             }

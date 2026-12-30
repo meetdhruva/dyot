@@ -1,4 +1,4 @@
-namespace terminal
+namespace reviewterminal
 
 priv fn example_review() -> Review {
     Review {

@@ -1,4 +1,4 @@
-namespace terminal
+namespace reviewterminal
 
 priv fn pick_choices() -> Vec<Choice> {
     [

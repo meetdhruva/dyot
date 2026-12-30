@@ -144,6 +144,8 @@ test "terminal and persistent editor launches validate their own controls" {
     let tui = omit_session_flag(omit_session_flag(session_solve_args(), "--request-id"), "--prompt")
     tui[0] = "tui"
     assert parse(tui)?.mode == .Tui
+    assert parse(omit_session_flag(tui, "--key-fd"))?.key_fd == -1
+    assert (try parse(omit_session_flag(tui, "--provider"))).is_err()
     assert (try parse(omit_session_flag(tui, "--scope"))).is_err()
     assert parse(set_session_flag(tui, "--resume", SESSION_OBJECTIVE))?.objective == SESSION_OBJECTIVE
     for flag in ["--json", "--pick", "--review"] {

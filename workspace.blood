@@ -14,6 +14,7 @@ Workspace {
         "pkg/runtime"
         "clients/stdio"
         "clients/tui"
+        "clients/interactive"
         "clients/cli"
         "tests/journeys"
         "app/dyot"

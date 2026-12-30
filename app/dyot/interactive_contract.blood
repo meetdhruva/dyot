@@ -1,0 +1,55 @@
+namespace dyot
+
+@derive(std.Eq, std.Show)
+pub struct InteractiveContext {
+    session_id: str = "",
+    objective_id: str = "",
+    revision: u64 = 0,
+    sequence: u64 = 0,
+    route_id: str = "",
+    binding_id: str = ""
+}
+
+@derive(std.Eq, std.Show)
+pub enum InteractiveAction { Run(str), Apply(str) }
+
+pub struct InteractiveRequest {
+    context: InteractiveContext,
+    action: InteractiveAction,
+    correction: bool = false
+}
+
+pub struct InteractiveSnapshot {
+    context: InteractiveContext,
+    messages: Vec<interactive.Message> = [],
+    task_text: str = "",
+    review_id: str = "",
+    inspect_objective: str = "",
+    accept_next: bool = false,
+    timeout_ns: u64 = 180000000000
+}
+
+pub struct InteractiveFailure { message: str }
+
+pub enum InteractiveProgressEvent { Activity(str), Usage(str) }
+
+pub struct InteractiveProgress {
+    sink: std.sync.Sink<InteractiveProgressEvent>,
+    waker: terminal.Waker
+}
+
+pub fn InteractiveProgress.emit(progress: InteractiveProgress, move event: InteractiveProgressEvent) -> bool needs { terminal.TermWakeSys } {
+    match progress.sink.try_send(move event) {
+        .Ok(_) => progress.waker.wake() >= 0,
+        .Err(_) => false
+    }
+}
+
+pub shareable service InteractiveWork {
+    fn initial() -> InteractiveSnapshot fails { InteractiveFailure }
+    fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
+    fn accept(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
+    fn select_route(context: InteractiveContext, route_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
+    fn reject(context: InteractiveContext, review_id: str) -> InteractiveSnapshot fails { InteractiveFailure }
+    fn execute(request: InteractiveRequest, progress: InteractiveProgress) -> InteractiveSnapshot fails { InteractiveFailure }
+}

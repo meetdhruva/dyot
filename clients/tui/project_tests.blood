@@ -1,4 +1,4 @@
-namespace terminal
+namespace reviewterminal
 
 priv fn project_example() -> runtime.ProjectOffer fails { std.json.Bad } {
     let offer = std.json.decode<runtime.ProjectOffer>(r#"{"status":"ready_for_review","summary":"Fix threshold","model":"example","model_calls":4,"prompt_tokens":123,"output_tokens":45,"route":null,"review":{"root":"/work/demo","project_sha256":"project","compiler_sha256":"compiler","tests":"rules_tests.blood","changes":[{"path":"rules.blood","before":"a \t\r\n\u001b\u202e","after":"a\n"},{"path":"other.blood","before":"remove this\n","after":""}],"evidence":{"baseline_sha256":"baseline","candidate_sha256":"candidate","suites":["rules_tests.blood"],"tests":["fixed threshold"],"failed_before":["old threshold"]}},"approval_sha256":""}"#)?

@@ -8,7 +8,9 @@ Package {
         Dep { name: "identity", caps: [] }
         Dep { name: "inference", caps: [] }
         Dep { name: "cli", caps: [] }
-        Dep { name: "terminal", caps: [.Stdio] }
+        Dep { name: "interactive", caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "reviewterminal", caps: [.Stdio] }
         Dep { name: "domain", caps: [] }
         Dep { name: "runtime", caps: [] }
         Dep { name: "sessionstore", caps: [.Fs, .Random, .Stdio, .Clock], allow_ffi: true }

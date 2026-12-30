@@ -1,0 +1,59 @@
+namespace interactive
+
+priv fn deliver(mut state: State, command: Command, outgoing: std.sync.Channel<Command>) -> tui.Action {
+    let quit = command == .Quit
+    match outgoing.try_send(command.clone()) {
+        .Ok(_) => {
+            match command {
+                .Submit(_) | .Steer(_) | .Queue(_) => state.composer.clear(),
+                .Approve(_) | .Decline(_) => { state.review = .None; state.panel = .Compose }
+                .Resume(_) => { state.resume_id = ""; state.panel = .Compose }
+                _ => ()
+            }
+            if quit { .Quit } else { .Redraw }
+        }
+        .Err(_) => { state.fault = "Runtime command queue unavailable. Nothing dispatched. Retry or quit."; .Redraw }
+    }
+}
+
+pub fn event(mut state: State, ev: terminal.Event, rx: [u8], outgoing: std.sync.Channel<Command>) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            match key(mut state, code, mods, kind) {
+                .Some(command) => return deliver(mut state, command, outgoing),
+                .None => ()
+            }
+        }
+        .Paste { span } => {
+            let start = span.off.to_u64()
+            let end = start + span.len.to_u64()
+            if end > rx.len() { state.fault = "Invalid terminal paste span"; return .Redraw }
+            let text: Option<str> = try std.text.from_utf8_slice(rx[start..end])
+            match text {
+                .Some(value) => paste(mut state, value),
+                .None => state.fault = "Paste must use UTF-8. Your draft is unchanged."
+            }
+        }
+        _ => return .None
+    }
+    .Redraw
+}
+
+pub fn publish(incoming: std.sync.Channel<Message>, waker: terminal.Waker, move message: Message) -> bool needs { terminal.TermWakeSys } {
+    match incoming.try_send(move message) {
+        .Ok(_) => waker.wake() >= 0,
+        .Err(_) => false
+    }
+}
+
+pub fn run(mut state: State, outgoing: std.sync.Channel<Command>, incoming: std.sync.Channel<Message>, wake: terminal.WakeChannel, caps: terminal.Caps) -> i32
+needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } {
+    let config = tui.RunConfig { mouse: false, probes: false, title: "Dyot" }
+    let runtime = tui.Runtime.new<Message>(80u16, 24u16, ui.tokens.Theme.Dark, caps, config)
+    let status = tui.run(mut runtime, mut state, config, wake, incoming,
+        draw,
+        update,
+        { mut s, ev, rx => event(mut s, ev, rx, outgoing) })
+    let _ = outgoing.try_send(.Stop)
+    status
+}

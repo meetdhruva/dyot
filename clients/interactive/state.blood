@@ -1,0 +1,182 @@
+namespace interactive
+
+@derive(std.Show, std.Eq)
+pub enum Command {
+    Submit(str), Steer(str), Queue(str), SelectRoute(str), InspectSession(str),
+    Resume(str), Approve(str), Decline(str), Stop, Quit
+}
+
+pub struct Choice { id: str, label: str }
+
+pub struct Review { id: str, title: str, diff: str }
+
+pub enum Message {
+    Activity(str), Draft(str), Status { text: str, busy: bool }, Usage(str), Fault(str),
+    Routes(Vec<Choice>), Sessions(Vec<Choice>), RouteSelected(str), Review(Review),
+    ResumePreview { id: str, text: str }, ClearResume, ClearReview, Noop
+}
+
+@derive(Copy, std.Eq)
+pub enum Panel { Compose, Sessions, Routes, Diff, Resume }
+
+pub struct State {
+    composer: tui.TextInputState,
+    filter: tui.TextInputState,
+    activity: Vec<str> = [],
+    status: str = "Ready",
+    usage: str = "Usage unknown",
+    fault: str = "",
+    busy: bool = false,
+    panel: Panel = .Compose,
+    routes: Vec<Choice> = [],
+    sessions: Vec<Choice> = [],
+    selection: u64 = 0,
+    scroll: u32 = 0,
+    activity_scroll: u32 = 0,
+    follow_activity: bool = true,
+    review: Option<Review> = .None,
+    resume_id: str = "",
+    resume_preview: str = "",
+    route: str = "No route selected"
+}
+
+pub fn State.new() -> State { State { composer: tui.TextInputState.multiline(), filter: tui.TextInputState.single_line() } }
+
+priv fn add_activity(mut state: State, text: str) {
+    if state.activity.len() >= 256 { let _ = state.activity.try_remove(0) }
+    state.activity.push(text.clone())
+}
+
+priv fn matches(state: State) -> Vec<u64> {
+    let query = state.filter.text().trim().lower()
+    let indices: Vec<u64> = []
+    if state.panel == .Routes {
+        for i in 0..state.routes.len() {
+            let row = state.routes[i]
+            if query.is_empty() || row.label.lower().contains(query) || row.id.lower().contains(query) { indices.push(i) }
+        }
+    } else {
+        for i in 0..state.sessions.len() {
+            let row = state.sessions[i]
+            if query.is_empty() || row.label.lower().contains(query) || row.id.lower().contains(query) { indices.push(i) }
+        }
+    }
+    move indices
+}
+
+pub fn update(mut state: State, move message: Message) -> tui.Action {
+    match move message {
+        .Activity(text) => add_activity(mut state, text),
+        .Draft(text) => {
+            if state.composer.is_empty() { state.composer.set_text(text) }
+            else { add_activity(mut state, "Retained unsent input · $text"); state.fault = "Earlier input is in the activity list. Your draft is unchanged." }
+        }
+        .Status { text, busy } => { state.status = text; state.busy = busy }
+        .Usage(text) => state.usage = text,
+        .Fault(text) => state.fault = text,
+        .RouteSelected(label) => state.route = label,
+        .Routes(rows) => { state.routes = rows; state.selection = 0 }
+        .Sessions(rows) => { state.sessions = rows; state.selection = 0 }
+        .Review(review) => { state.review = .Some(review); state.scroll = 0 }
+        .ResumePreview { id, text } => {
+            state.resume_id = id
+            state.resume_preview = text
+            state.panel = .Resume
+            state.scroll = 0
+        }
+        .ClearResume => { state.resume_id = ""; state.resume_preview = "Resume unavailable. Inspect current state." }
+        .ClearReview => { state.review = .None; if state.panel == .Diff { state.panel = .Compose } }
+        .Noop => return .None
+    }
+    .Redraw
+}
+
+priv fn open_panel(mut state: State, panel: Panel) {
+    state.panel = panel
+    state.filter.clear()
+    state.selection = 0
+    state.scroll = 0
+}
+
+pub fn key(mut state: State, code: u32, mods: u8, kind: u8) -> Option<Command> {
+    if kind == terminal.KEY_RELEASE { return .None }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'c' {
+        state.status = "Stop requested. Waiting for confirmation."
+        return .Some(.Stop)
+    }
+    if ctrl && code == 'q' { return .Some(.Quit) }
+    if ctrl && code == 's' { open_panel(mut state, .Sessions); return .None }
+    if ctrl && code == 'r' { open_panel(mut state, .Routes); return .None }
+    if ctrl && code == 'd' { open_panel(mut state, .Diff); return .None }
+    if code == terminal.KEY_ESCAPE {
+        if state.panel != .Compose { state.panel = .Compose; return .None }
+        if state.busy { return .Some(.Stop) }
+        return .None
+    }
+    if state.panel == .Routes || state.panel == .Sessions {
+        if code != terminal.KEY_DOWN && code != terminal.KEY_UP && code != terminal.KEY_ENTER {
+            if state.filter.text().len() < 256 || code == terminal.KEY_BACKSPACE || code == terminal.KEY_DELETE {
+                let _ = state.filter.handle_key(tui.KeyEvent { code, mods, kind })
+                state.selection = 0
+            }
+            return .None
+        }
+        let visible = matches(state)
+        let rows = visible.len()
+        if code == terminal.KEY_DOWN && state.selection + 1 < rows { state.selection += 1 }
+        if code == terminal.KEY_UP && state.selection > 0 { state.selection -= 1 }
+        if code == terminal.KEY_ENTER && state.selection < rows {
+            if state.panel == .Routes {
+                let row = state.routes[visible[state.selection]]
+                let id = row.id.clone()
+                state.panel = .Compose
+                return .Some(.SelectRoute(id))
+            }
+            return .Some(.InspectSession(state.sessions[visible[state.selection]].id.clone()))
+        }
+        return .None
+    }
+    if state.panel == .Diff || state.panel == .Resume {
+        if code == terminal.KEY_DOWN || code == terminal.KEY_PAGE_DOWN { state.scroll += 1 }
+        if code == terminal.KEY_UP || code == terminal.KEY_PAGE_UP {
+            if state.scroll > 0 { state.scroll -= 1 }
+        }
+        if state.panel == .Diff {
+            if state.review is .Some(review) {
+                if code == 'y' && ctrl { return .Some(.Approve(review.id.clone())) }
+                if code == 'n' { return .Some(.Decline(review.id.clone())) }
+            }
+        } else if code == 'y' && ctrl && !state.resume_id.is_empty() {
+            return .Some(.Resume(state.resume_id.clone()))
+        }
+        return .None
+    }
+    if code == terminal.KEY_PAGE_UP { state.follow_activity = false; state.activity_scroll = if state.activity_scroll > 3 { state.activity_scroll - 3 } else { 0 }; return .None }
+    if code == terminal.KEY_PAGE_DOWN { state.activity_scroll += 3; return .None }
+    if ctrl && code == 'e' { state.follow_activity = true }
+    if (ctrl && code == 'j') || (code == terminal.KEY_ENTER && !ctrl) { let _ = state.composer.insert("\n"); return .None }
+    if ctrl && (code == terminal.KEY_ENTER || code == 'g') {
+        if state.composer.text().trim().is_empty() { return .None }
+        if state.busy {
+            state.fault = "Work is active. Use Alt+S to steer or Alt+Q to queue."
+            return .None
+        }
+        return .Some(.Submit(state.composer.text().clone()))
+    }
+    if (mods & terminal.MOD_ALT) != 0 && state.busy && !state.composer.text().trim().is_empty() {
+        if code == 's' { return .Some(.Steer(state.composer.text().clone())) }
+        if code == 'q' { return .Some(.Queue(state.composer.text().clone())) }
+    }
+    let _ = state.composer.handle_key(tui.KeyEvent { code, mods, kind })
+    .None
+}
+
+pub fn paste(mut state: State, text: str) {
+    if state.panel == .Compose { let _ = state.composer.paste(text) }
+    if state.panel == .Sessions || state.panel == .Routes {
+        if state.filter.text().len() + text.len() > 256 { state.fault = "Search accepts up to 256 bytes."; return }
+        let _ = state.filter.paste(text)
+        state.selection = 0
+    }
+}

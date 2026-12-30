@@ -1,0 +1,244 @@
+namespace dyot
+
+priv fn interactive_fixture_snapshot() -> InteractiveSnapshot {
+    InteractiveSnapshot {
+        context: InteractiveContext { session_id: "s1", objective_id: "o1", revision: 1, route_id: "offline", binding_id: "review-1" }
+        task_text: "Repair the overdue rule"
+        review_id: "review-1"
+        messages: [.Activity("Fixture state"), .Review(interactive.Review { id: "review-1", title: "rules.blood", diff: "- due <= today\n+ due < today" })]
+    }
+}
+
+priv layer InteractiveFixture(log: std.sync.Channel<str>): InteractiveWork needs { terminal.TermWakeSys, std.tasks.Tasks } {
+    fn initial() -> InteractiveSnapshot { interactive_fixture_snapshot() }
+    fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot {
+        let _ = log.try_send("inspect")
+        let snapshot = interactive_fixture_snapshot()
+        snapshot.context.session_id = session_id.clone()
+        snapshot.context.binding_id = ""
+        snapshot.review_id = ""
+        snapshot.messages = [.ResumePreview { id: session_id.clone(), text: "Saved edit. Check pending. Select explicitly." }]
+        snapshot
+    }
+    fn accept(context: InteractiveContext, session_id: str) -> InteractiveSnapshot {
+        let _ = log.try_send("accept")
+        let next = interactive_fixture_snapshot()
+        next.context = context.clone()
+        next.context.session_id = session_id.clone()
+        next.context.binding_id = "review-1"
+        next
+    }
+    fn select_route(context: InteractiveContext, route_id: str) -> InteractiveSnapshot {
+        let next = interactive_fixture_snapshot()
+        next.context.route_id = route_id.clone()
+        next.context.binding_id = ""
+        next.review_id = ""
+        next.messages = [.RouteSelected(route_id.clone())]
+        next
+    }
+    fn reject(context: InteractiveContext, review_id: str) -> InteractiveSnapshot {
+        let next = interactive_fixture_snapshot()
+        next.context.binding_id = ""
+        next.review_id = ""
+        next.messages = [.Status { text: "Declined", busy: false }]
+        next
+    }
+    fn execute(request: InteractiveRequest, progress: InteractiveProgress) -> InteractiveSnapshot fails { InteractiveFailure } {
+        let _ = log.try_send("execute")
+        if request.action == .Run("wait") {
+            let _ = progress.emit(.Activity("Fixture waiting"))
+            loop {
+                std.tasks.sleep(std.time.millis(10)) catch {
+                    std.tasks.Cancelled {} => fail InteractiveFailure { message: "Cancelled fixture" }
+                }
+            }
+        }
+        if request.action is .Apply(id) {
+            if id != request.context.binding_id { fail InteractiveFailure { message: "Grant mismatch" } }
+            let _ = log.try_send("save")
+        }
+        interactive_fixture_snapshot()
+    }
+}
+
+test "interactive stale review and route switch cannot dispatch an old grant" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            let _ = interactive_command(mut controller, .Approve("wrong-review"), false, output, wake.waker())
+            assert controller.next_request is .None
+            let _ = interactive_command(mut controller, .SelectRoute("other"), false, output, wake.waker())
+            let _ = interactive_command(mut controller, .Approve("review-1"), false, output, wake.waker())
+            assert controller.next_request is .None
+            assert log.len() == 0
+        }
+        output.close(); log.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "interactive approval retains the exact context for one dispatch" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            let _ = interactive_command(mut controller, .Approve("review-1"), false, output, wake.waker())
+            assert controller.next_request.is_some()
+            let request = match controller.next_request { .Some(request) => request.clone(), .None => InteractiveRequest { context: controller.snapshot.context.clone(), action: .Apply("invalid") } }
+            assert request.context == controller.snapshot.context
+            assert request.action == .Apply("review-1")
+            assert controller.snapshot.review_id.is_empty()
+            let _ = interactive_command(mut controller, .Approve("review-1"), false, output, wake.waker())
+            assert log.len() == 0
+        }
+        output.close(); log.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "interactive queue is bounded and rejected input remains recoverable" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            for index in 0..9u64 { let _ = interactive_command(mut controller, .Queue("task $index"), true, output, wake.waker()) }
+            assert controller.queued.len() == 8
+            let restored = false
+            while output.try_recv() is .Ok(message) { if message is .Draft(text) { restored = text == "task 8" } }
+            assert restored
+        }
+        output.close(); log.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "interactive inspect and explicit resume execute nothing" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            let _ = interactive_command(mut controller, .InspectSession("s2"), false, output, wake.waker())
+            assert controller.snapshot.context.session_id == "s1"
+            let _ = interactive_command(mut controller, .Resume("preview-1"), false, output, wake.waker())
+            assert controller.snapshot.context.session_id == "s2"
+            assert controller.snapshot.context.binding_id == "review-1"
+            assert controller.next_request is .None
+            assert log.try_recv() == .Ok("inspect")
+            assert log.try_recv() == .Ok("inspect")
+            assert log.try_recv() == .Ok("accept")
+            let _ = interactive_command(mut controller, .Resume("preview-1"), false, output, wake.waker())
+            assert log.len() == 0
+        }
+        output.close(); log.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "interactive stop cancels an active task and reconciles before continuation" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let commands = std.sync.Channel.new<interactive.Command>(32)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            controller.snapshot.review_id = ""
+            controller.snapshot.context.binding_id = ""
+            let request = InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run("wait") }
+            scope {
+                let sender = fork {
+                    let received = log.recv_timeout(2000000000)
+                    let _ = commands.try_send(.Stop)
+                    received == .Ok("execute")
+                }
+                interactive_job(mut controller, request, commands, output, wake.waker())
+                assert std.tasks.Task.join_ok(move sender)
+            }
+            assert controller.snapshot.context.binding_id.is_empty()
+            assert controller.next_request is .None
+            assert log.try_recv() == .Ok("inspect")
+            assert controller.queue_paused
+        }
+        output.close(); log.close(); commands.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log); std.sync.Channel.release(move commands)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "interactive changed preview cannot be accepted by repeated stale selection" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            let old = interactive_fixture_snapshot()
+            old.context.revision = 0
+            controller.preview = .Some(old)
+            controller.preview_reference = "preview-old"
+            let _ = interactive_command(mut controller, .Resume("preview-old"), false, output, wake.waker())
+            assert controller.preview_reference.is_empty()
+            let _ = interactive_command(mut controller, .Resume("preview-old"), false, output, wake.waker())
+            assert log.try_recv() == .Ok("inspect")
+            assert log.len() == 0
+            assert controller.snapshot.context.session_id == "s1"
+        }
+        output.close(); log.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "interactive unavailable reconciliation withholds admission and restores input" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot(), reconciliation_required: true }
+            let _ = interactive_command(mut controller, .Submit("Keep my correction"), false, output, wake.waker())
+            let _ = interactive_command(mut controller, .Approve("review-1"), false, output, wake.waker())
+            assert controller.next_request is .None
+            assert log.len() == 0
+            let restored = false
+            while output.try_recv() is .Ok(message) { if message is .Draft(text) { restored = text == "Keep my correction" } }
+            assert restored
+        }
+        output.close(); log.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log)
+        terminal.WakeChannel.close(move wake)
+    }
+}
+
+test "a pending follow-up cannot move into another session via resume" {
+    provide { terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        let log = std.sync.Channel.new<str>(16)
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        provide { InteractiveFixture(log) } {
+            let controller = InteractiveController { snapshot: interactive_fixture_snapshot() }
+            let _ = interactive_command(mut controller, .Queue("check the original task"), true, output, wake.waker())
+            let _ = interactive_command(mut controller, .InspectSession("s2"), false, output, wake.waker())
+            let _ = interactive_command(mut controller, .Resume("preview-1"), false, output, wake.waker())
+            assert controller.snapshot.context.session_id == "s1"
+            assert controller.queued.len() == 1 && controller.next_request is .None
+            assert log.try_recv() == .Ok("inspect") && log.len() == 0
+        }
+        output.close(); log.close()
+        std.sync.Channel.release(move output); std.sync.Channel.release(move log)
+        terminal.WakeChannel.close(move wake)
+    }
+}

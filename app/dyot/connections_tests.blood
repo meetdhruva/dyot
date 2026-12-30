@@ -42,7 +42,7 @@ test "the picker and exact launch resolve the same account model and effort" {
     for index in 0..choices.len() {
         let choice = choices[index]
         if choice.model != hosted.resolve(hosted.Preferences { provider: "anthropic" })?.model_id() { continue }
-        let pick = terminal.Pick { index, thinking: "medium" }
+        let pick = reviewterminal.Pick { index, thinking: "medium" }
         if choice.connection == "other" {
             assert !choice.available
             assert (try apply_pick(options.clone(), choices, pick)).is_err()

@@ -1,0 +1,198 @@
+namespace dyot
+
+priv fn interactive_reconcile(mut controller: InteractiveController, context: InteractiveContext, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker) needs { InteractiveWork, terminal.TermWakeSys } {
+    let fresh = InteractiveWork.inspect(context, context.session_id) catch {
+        InteractiveFailure { message } => {
+            if controller.next_request is .Some(request) {
+                if request.action is .Run(text) { interactive_restore(output, waker, text, "Correction retained because reconciliation is unavailable.") }
+            }
+            controller.next_request = .None
+            controller.reconciliation_required = true
+            interactive_fault(output, waker, "Could not reconcile the last action. $message")
+            return
+        }
+    }
+    if controller.next_request is .Some(request) {
+        if request.correction && (request.context.objective_id != fresh.context.objective_id || request.context.session_id != fresh.context.session_id) {
+            if request.action is .Run(text) { interactive_restore(output, waker, text, "Correction belongs to the previous objective. Resubmit after inspection.") }
+            controller.next_request = .None
+            interactive_fault(output, waker, "The objective changed during stop. Correction was not admitted.")
+        } else if request.correction {
+            let replacement = request.clone()
+            replacement.context = fresh.context.clone()
+            replacement.context.binding_id = ""
+            controller.next_request = .Some(replacement)
+        }
+    }
+    controller.snapshot = fresh
+    controller.reconciliation_required = false
+    controller.snapshot.context.binding_id = ""
+    controller.snapshot.review_id = ""
+    let _ = interactive_notice(output, waker, .ClearReview)
+    let _ = interactive_notice(output, waker, .ClearResume)
+    for message in controller.snapshot.messages {
+        match message {
+            .Review(_) => (),
+            .ResumePreview { text, .. } => { let _ = interactive_notice(output, waker, .Activity(text.clone())) }
+            _ => { let _ = interactive_notice(output, waker, message.clone()) }
+        }
+    }
+    let _ = interactive_notice(output, waker, .ClearReview)
+    let _ = interactive_notice(output, waker, .Status { text: "Stopped. Inspected retained work. Check the current state before continuing.", busy: false })
+}
+
+priv fn cancel_interactive_pending(move pending: Option<std.tasks.Task<InteractiveSnapshot, InteractiveFailure>>) needs { std.tasks.Tasks } {
+    match move pending { .Some(task) => std.tasks.Task.cancel(move task), .None => () }
+}
+
+priv fn interactive_job(mut controller: InteractiveController, request: InteractiveRequest, commands: std.sync.Channel<interactive.Command>, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker)
+needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } {
+    let progress = std.sync.Channel.new<InteractiveProgressEvent>(32)
+    defer { progress.close(); std.sync.Channel.release(move progress) }
+    let context = request.context.clone()
+    let timeout = std.num.min(std.num.max(controller.snapshot.timeout_ns, 1000000000), 300000000000)
+    let started = std.sys.Clock.now()
+    let cancelled = false
+    let omitted = 0u64
+    let _ = interactive_notice(output, waker, .Status { text: "Working", busy: true })
+    scope {
+        let pending: Option<std.tasks.Task<InteractiveSnapshot, InteractiveFailure>> = .Some(fork {
+            let reporter = InteractiveProgress { sink: progress.sink(), waker }
+            defer std.sync.Sink.release(move reporter.sink)
+            InteractiveWork.execute(request, reporter)?
+        })
+        defer cancel_interactive_pending(move pending)
+        loop {
+            let ready = if pending is .Some(task) { task.is_finished() } else { false }
+            if ready {
+                let owned = move pending
+                pending = .None
+                let .Some(finished) = move owned else { break }
+                match std.tasks.Task.join(move finished) {
+                    .Ok(snapshot) => {
+                        controller.queue_paused = !snapshot.accept_next
+                        controller.snapshot = snapshot
+                        interactive_publish_snapshot(controller.snapshot, output, waker)
+                        let has_status = false
+                        for message in controller.snapshot.messages { if message is .Status { .. } { has_status = true } }
+                        if !has_status { let _ = interactive_notice(output, waker, .Status { text: "Ready for your next decision", busy: false }) }
+                    }
+                    .Err(InteractiveFailure { message }) => {
+                        interactive_fault(output, waker, message)
+                        cancelled = true
+                    }
+                }
+                break
+            }
+            for _ in 0..32u64 {
+                match progress.try_recv() {
+                    .Ok(event) => {
+                        let message = match event { .Activity(text) => interactive.Message.Activity(text), .Usage(text) => interactive.Message.Usage(text) }
+                        match output.try_send(message) {
+                            .Ok(_) => { let _ = waker.wake() }
+                            .Err(_) => omitted += 1
+                        }
+                    }
+                    .Err(_) => break
+                }
+            }
+            let stop = false
+            match commands.recv_timeout(10000000) {
+                .Ok(command) => stop = interactive_command(mut controller, command.clone(), true, output, waker),
+                .Err(.Closed) => { stop = true; controller.quitting = true }
+                .Err(.Timeout) => ()
+            }
+            if !stop && std.sys.Clock.now() - started >= timeout {
+                interactive_fault(output, waker, "The task exceeded its deadline. Stop and reconciliation are required.")
+                stop = true
+                controller.next_request = .None
+            }
+            if stop {
+                let abandoned = move pending
+                pending = .None
+                match move abandoned { .Some(task) => std.tasks.Task.cancel(move task), .None => () }
+                cancelled = true
+                break
+            }
+        }
+    }
+    if omitted > 0 { let _ = interactive_notice(output, waker, .Activity("$omitted progress updates were coalesced while the terminal was busy.")) }
+    if cancelled { controller.queue_paused = true; interactive_reconcile(mut controller, context, output, waker) }
+}
+
+priv fn interactive_worker(commands: std.sync.Channel<interactive.Command>, output: std.sync.Channel<interactive.Message>, waker: terminal.Waker)
+needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } {
+    let initial = InteractiveWork.initial() catch {
+        InteractiveFailure { message } => {
+            interactive_fault(output, waker, message)
+            return
+        }
+    }
+    let controller = InteractiveController { snapshot: initial }
+    interactive_publish_snapshot(controller.snapshot, output, waker)
+    if !controller.snapshot.inspect_objective.is_empty() {
+        let requested = controller.snapshot.inspect_objective.clone()
+        let _ = interactive_command(mut controller, .InspectSession(requested), false, output, waker)
+    }
+    while !controller.quitting {
+        if controller.next_request is .Some(saved_request) {
+            let request = saved_request.clone()
+            controller.next_request = .None
+            if request.context != controller.snapshot.context {
+                match request.action {
+                    .Run(text) => interactive_restore(output, waker, text, "The task context changed before admission. Resubmit after inspection."),
+                    .Apply(_) => interactive_fault(output, waker, "The approved task context changed before dispatch. Nothing saved.")
+                }
+                continue
+            }
+            match request.action {
+                .Run(text) => controller.snapshot.task_text = text.clone(),
+                .Apply(_) => ()
+            }
+            interactive_job(mut controller, request, commands, output, waker)
+            if !controller.pending_route.is_empty() {
+                let route = controller.pending_route.clone()
+                controller.pending_route = ""
+                interactive_route(mut controller, route, output, waker)
+            }
+            continue
+        }
+        if !controller.reconciliation_required && !controller.queue_paused && !controller.queued.is_empty() && controller.snapshot.review_id.is_empty() {
+            if controller.queued.try_remove(0) is .Some(text) {
+                controller.next_request = .Some(InteractiveRequest { context: controller.snapshot.context.clone(), action: .Run(text.clone()) })
+                continue
+            }
+        }
+        let command = try { commands.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let _ = interactive_command(mut controller, command, false, output, waker)
+    }
+}
+
+pub fn interactive_terminal() -> u8
+needs { InteractiveWork, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let commands = std.sync.Channel.new<interactive.Command>(32)
+    let output = std.sync.Channel.new<interactive.Message>(128)
+    let wake = terminal.WakeChannel.open()
+    if !wake.is_open() {
+        terminal.WakeChannel.close(move wake)
+        commands.close()
+        output.close()
+        std.sync.Channel.release(move commands)
+        std.sync.Channel.release(move output)
+        return 4
+    }
+    let waker = wake.waker()
+    let state = interactive.State.new()
+    let result = 1i32
+    scope {
+        let worker = fork { interactive_worker(commands, output, waker) }
+        result = interactive.run(mut state, commands, output, wake, terminal.caps_from_env())
+        output.close()
+        commands.close()
+        let _ = std.tasks.Task.join(move worker)
+    }
+    terminal.WakeChannel.close(move wake)
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move output)
+    if result == 0 { 0u8 } else { 4u8 }
+}

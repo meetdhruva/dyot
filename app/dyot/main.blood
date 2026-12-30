@@ -13,9 +13,9 @@ priv fn read_reviewed() -> runtime.Proposal needs { std.sys.Stdio } fails { std.
 }
 
 priv fn approve(options: dyotcli.Options, proposal: runtime.Proposal, project_files: u64) -> bool
-    needs { std.sys.Stdio } fails { std.sys.IoError, terminal.Refused }
+    needs { std.sys.Stdio } fails { std.sys.IoError, reviewterminal.Refused }
 {
-    terminal.approve(terminal.Review {
+    reviewterminal.approve(reviewterminal.Review {
         file: std.path.join(options.root, options.file)
         output: std.path.join(options.scratch, options.output)
         tests: std.path.join(options.root, options.tests)
@@ -37,7 +37,7 @@ priv fn print_result(text: str) needs { std.sys.Stdio } fails { std.sys.IoError 
 
 priv fn review(options: dyotcli.Options, proposal: runtime.Proposal, prepared: PreparedReview) -> u8
     needs { std.sys.Stdio, std.os.Libc, std.sys.Process, runtime.Source }
-    fails { std.sys.IoError, runtime.Rejected, terminal.Refused }
+    fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused }
 {
     let approved = options.mode == .Verify || approve(options, proposal, prepared.context.project.files.len() + 2)?
     if !approved {
@@ -64,7 +64,7 @@ priv fn review(options: dyotcli.Options, proposal: runtime.Proposal, prepared: P
 
 priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedReview>) -> u8
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Clock, runtime.Source, runtime.Model }
-    fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot }
+    fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused, acpstdio.InvalidRoot }
 {
     if options.mode == .Acp {
         provide { Editor(options.root, options.file) } {
@@ -72,7 +72,7 @@ priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedRevi
         }
         return 0
     }
-    let instruction = if options.prompt.is_empty() { terminal.ask_task()? } else { options.prompt.clone() }
+    let instruction = if options.prompt.is_empty() { reviewterminal.ask_task()? } else { options.prompt.clone() }
     if prepared is .Some(inputs) {
         let proposal = runtime.suggest_matching(options.file, instruction, .Some(inputs.project.original()))?
         if proposal.status != "explanation" { return review(options, proposal, inputs)? }
@@ -84,8 +84,8 @@ priv fn request_proposal(options: dyotcli.Options, prepared: Option<PreparedRevi
 }
 
 priv fn run(move launch: dyotcli.Options) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
+    fails { std.sys.IoError, runtime.Rejected, reviewterminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
     if launch.mode == .Help {
         print_result(dyotcli.help(bundled_catalog(launch)?))?
@@ -111,6 +111,20 @@ priv fn run(move launch: dyotcli.Options) -> u8
     if !launch.session_dir.is_empty() {
         if launch.mode is .Solve | .Apply {
             return run_persistent(move launch)?
+        }
+        if launch.mode == .Tui {
+            if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) {
+                fail runtime.Rejected { message: "tui requires a terminal. Use sessions, show or run --json on a pipe." }
+            }
+            validate_paths(launch)?
+            let store = sessionstore.open(launch.session_dir)?
+            require_scope(store, launch)?
+            let session: Option<inferencehttp.Session> = if launch.key_fd == -1 {
+                .None
+            } else {
+                .Some(start_session(hosted.prepare(preferences(launch), false)?, launch)?)
+            }
+            return serve_persistent_interactive(launch, session)?
         }
         fail runtime.Rejected { message: "this client does not support a session directory" }
     }
@@ -164,7 +178,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup } {
         let args = std.os.args()
         let options = launch_options(args) catch {
             dyotcli.Invalid { message } => {
@@ -177,7 +191,7 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("dyot: $message")
                 2
             },
-            runtime.Rejected { message } | terminal.Refused { message } | hosted.CatalogError { message } | inferencehttp.CredentialError { message } => {
+            runtime.Rejected { message } | reviewterminal.Refused { message } | hosted.CatalogError { message } | inferencehttp.CredentialError { message } => {
                 std.sys.Stdio.eprintln("dyot: $message")
                 1
             },

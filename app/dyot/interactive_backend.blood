@@ -1,0 +1,196 @@
+namespace dyot
+
+priv fn backend_exact(text: str) -> str {
+    let out = "\""
+    for scalar in text.chars() {
+        if scalar == 34 { out.push("\\\"") }
+        else {
+            let character = ""
+            std.text.push_scalar(mut character, scalar)
+            out.push(dyotcli.plain(character))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn backend_context(state: runtime.SessionState, route: str) -> InteractiveContext {
+    InteractiveContext { session_id: state.session_id.clone(), objective_id: state.objective_id.clone(), revision: state.revision, sequence: state.sequence, route_id: route.clone() }
+}
+
+priv fn backend_route_id(choice: acp.ModelChoice) -> str { "${choice.model}|${choice.thinking}" }
+
+priv fn backend_selection(initial: hosted.Selection, route: str) -> hosted.Selection fails { InteractiveFailure } {
+    if route.is_empty() { return initial.clone() }
+    let menu = editor_models(initial) catch { hosted.InvalidSelection { message } => fail InteractiveFailure { message } }
+    for option in menu.options {
+        for effort in option.modes {
+            let choice = acp.ModelChoice { model: option.model.clone(), thinking: effort.clone() }
+            if backend_route_id(choice) == route {
+                return select_turn(initial, choice) catch { hosted.InvalidSelection { message } => fail InteractiveFailure { message } }
+            }
+        }
+    }
+    fail InteractiveFailure { message: "Select a displayed model and effort on the bound connection." }
+}
+
+priv fn backend_rows(store: sessionstore.Store) -> Vec<interactive.Choice>
+needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { InteractiveFailure } {
+    let rows: Vec<interactive.Choice> = []
+    let sessions = sessionstore.sessions(store, 0) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+    for state in sessions { rows.push(interactive.Choice { id: state.objective_id.clone(), label: dyotcli.session_row(state) }) }
+    rows
+}
+
+priv fn backend_snapshot(store: sessionstore.Store, state: runtime.SessionState, route: str, review: bool) -> InteractiveSnapshot
+needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { InteractiveFailure } {
+    let view = session_view(store, state, "show", false) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+    let snapshot = InteractiveSnapshot {
+        context: backend_context(state, route), task_text: state.task.clone()
+        messages: [.Sessions(backend_rows(store)?), .Activity(dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)),
+            .Usage("Tokens ${state.prompt_tokens} input / ${state.output_tokens} output. Complete ${state.usage_complete}"),
+            .Status { text: view.next_action.clone(), busy: false }]
+        accept_next: state.pending.is_empty() && !view.writer_present && (state.status == "verified" || state.status == "explanation" || state.status == "already_correct")
+    }
+    if review && state.status == "ready_for_review" && !state.stopped && state.pending.is_empty() && !view.writer_present && view.project_state == "baseline" && !state.read_only {
+        snapshot.review_id = state.approval_sha256.clone()
+        snapshot.context.binding_id = state.approval_sha256.clone()
+        if view.review is .Some(offer) {
+            if offer.review is .Some(plan) {
+                let diff = ""
+                for change in plan.changes { diff.push("File ${dyotcli.plain(change.path)}\nBefore ${backend_exact(change.before)}\nAfter ${backend_exact(change.after)}\n") }
+                snapshot.messages.push(.Review(interactive.Review { id: snapshot.review_id.clone(), title: "Proposed changes   ·   Compare the exact text before saving", diff }))
+            }
+        }
+    }
+    snapshot
+}
+
+priv fn backend_validate(state: runtime.SessionState, context: InteractiveContext) fails { InteractiveFailure } {
+    if state.session_id != context.session_id || state.objective_id != context.objective_id || state.revision != context.revision || state.sequence != context.sequence {
+        fail InteractiveFailure { message: "The selected session revision changed. Inspect and explicitly resume its current state." }
+    }
+}
+
+layer BackendProgress(progress: InteractiveProgress): SessionProgress needs { terminal.TermWakeSys } {
+    fn update(state: runtime.SessionState) fails { runtime.Rejected } {
+        let _ = progress.emit(.Activity("${state.objective_id} revision ${state.revision} ${state.activity} / ${state.status}"))
+        let _ = progress.emit(.Usage("Tokens ${state.prompt_tokens} input / ${state.output_tokens} output. Held ${state.held_tokens}. Complete ${state.usage_complete}"))
+    }
+}
+
+layer PersistentInteractive(options: dyotcli.Options, store: sessionstore.Store, initial: hosted.Selection, session: Option<inferencehttp.Session>, move last_request: std.sync.Mutex<str>): InteractiveWork
+needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys } {
+    fn initial() -> InteractiveSnapshot fails { InteractiveFailure } {
+        let menu = editor_models(initial) catch { hosted.InvalidSelection { message } => fail InteractiveFailure { message } }
+        let routes: Vec<interactive.Choice> = []
+        for option in menu.options {
+            for effort in option.modes { routes.push(interactive.Choice { id: backend_route_id(acp.ModelChoice { model: option.model.clone(), thinking: effort.clone() }), label: "${option.name} / $effort" }) }
+        }
+        let route = backend_route_id(menu.current)
+        let snapshot = InteractiveSnapshot {
+            context: InteractiveContext { route_id: route.clone() }
+            inspect_objective: options.objective.clone()
+            messages: [.RouteSelected(selection_label(initial)), .Routes(routes), .Sessions(backend_rows(store)?),
+                .Activity("Project ${store.scope.root}"),
+                .Activity(if session.is_none() { "Offline review. Inspect a session with Ctrl+S. No model calls are available." } else { "Inspect a session with Ctrl+S or describe a new task. No work has started." })]
+        }
+        snapshot
+    }
+
+    fn inspect(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure } {
+        let objective = if session_id == context.session_id && !context.objective_id.is_empty() { context.objective_id.clone() } else { session_id.clone() }
+        if objective.is_empty() {
+            let request_id = last_request.with() { value => value.clone() }
+            if request_id.is_empty() { return InteractiveSnapshot { context: context.clone(), messages: [.Sessions(backend_rows(store)?)] } }
+            let previous = sessionstore.by_request(store, request_id, "") catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            if previous is .Some(state) { objective = state.objective_id.clone() }
+            else { return InteractiveSnapshot { context: context.clone(), messages: [.Sessions(backend_rows(store)?)] } }
+        }
+        let state = sessionstore.show(store, objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        let snapshot = backend_snapshot(store, state, context.route_id, false)?
+        let preview = "Selecting this session makes no model call and saves nothing.\n\n"
+        for message in snapshot.messages {
+            if message is .Activity(text) { preview.push(text) }
+        }
+        snapshot.messages.push(.ResumePreview { id: state.session_id.clone(), text: move preview })
+        snapshot
+    }
+
+    fn accept(context: InteractiveContext, session_id: str) -> InteractiveSnapshot fails { InteractiveFailure } {
+        let state = sessionstore.show(store, context.objective_id) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        backend_validate(state, context)?
+        if session_id != state.session_id || !state.pending.is_empty() { fail InteractiveFailure { message: "An outstanding action requires reconciliation before this session can be selected." } }
+        if sessionstore.occupied(store) catch { runtime.Rejected { message } => fail InteractiveFailure { message } } { fail InteractiveFailure { message: "The project writer is still active." } }
+        if state.status == "ready_for_review" && !state.stopped {
+            let _ = current_review(store, project_paths(options), state, state.approval_sha256) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        }
+        backend_snapshot(store, state, context.route_id, true)?
+    }
+
+    fn select_route(context: InteractiveContext, route_id: str) -> InteractiveSnapshot fails { InteractiveFailure } {
+        let selected = backend_selection(initial, route_id)?
+        let snapshot = InteractiveSnapshot { context: context.clone(), messages: [.RouteSelected(selection_label(selected))] }
+        snapshot.context.route_id = route_id.clone()
+        snapshot.context.binding_id = ""
+        snapshot
+    }
+
+    fn reject(context: InteractiveContext, review_id: str) -> InteractiveSnapshot fails { InteractiveFailure } {
+        let writer = sessionstore.acquire(store) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        defer sessionstore.Writer.release(move writer)
+        let state = sessionstore.show(store, context.objective_id) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        backend_validate(state, context)?
+        if review_id != context.binding_id { fail InteractiveFailure { message: "The declined review does not match the displayed binding." } }
+        let next = sessionstore.record(store, state, .Decline(review_id.clone())) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        backend_snapshot(store, next, context.route_id, false)?
+    }
+
+    fn execute(request: InteractiveRequest, progress: InteractiveProgress) -> InteractiveSnapshot fails { InteractiveFailure } {
+        if !request.context.objective_id.is_empty() {
+            let state = sessionstore.show(store, request.context.objective_id) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            backend_validate(state, request.context)?
+        }
+        let turn = options.clone()
+        turn.objective = request.context.objective_id.clone()
+        turn.revision = request.context.revision
+        turn.scope = store.scope.scope.clone()
+        turn.request_id = sessionstore.random_id() catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        let selected = backend_selection(initial, request.context.route_id)?
+        turn.model = selected.model_id()
+        turn.thinking = inference.effort_name(selected.thinking_mode())
+        let action = match request.action {
+            .Run(text) => { turn.mode = .Solve; turn.prompt = text.clone(); turn.read_only = options.read_only; runtime.RequestKind.Investigate }
+            .Apply(digest) => {
+                if digest.is_empty() || digest != request.context.binding_id { fail InteractiveFailure { message: "Explicit approval does not match this task's saved proposal." } }
+                turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
+            }
+        }
+        last_request.with() { mut value => { value = turn.request_id.clone() } }
+        let command = runtime.SessionRequest { kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+        let admission = if action == .Apply {
+            let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            apply_session(store, state, project_paths(turn), command) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+        } else {
+            let .Some(account) = session else { fail InteractiveFailure { message: "No provider session was authorized at launch. History remains available. Restart with an approved credential descriptor to investigate." } }
+            let active = account.for_turn(selected) catch { inferencehttp.CredentialError { message } => fail InteractiveFailure { message } }
+            validate_private_task(active, command.task) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            provide { UseHostedSession(active), BackendProgress(progress) } {
+                investigate_session(store, project_paths(turn), command, selected.output_limit()) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            }
+        }
+        backend_snapshot(store, admission.state, request.context.route_id, true)?
+    }
+}
+
+pub fn serve_persistent_interactive(options: dyotcli.Options, session: Option<inferencehttp.Session>) -> u8
+needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
+fails { runtime.Rejected, hosted.InvalidSelection } {
+    if options.scope.is_empty() { fail runtime.Rejected { message: "Select an explicit session scope before opening the terminal." } }
+    let store = sessionstore.open(options.session_dir)?
+    require_scope(store, options)?
+    let initial = hosted.resolve(preferences(options))?
+    let last_request = std.sync.Mutex.new<str>("")
+    let result = provide { PersistentInteractive(options, store, initial, session, move last_request) } { interactive_terminal() }
+    result
+}

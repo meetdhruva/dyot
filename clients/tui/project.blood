@@ -1,4 +1,4 @@
-namespace terminal
+namespace reviewterminal
 
 pub fn approve_project(offer: runtime.ProjectOffer, compiler: str, scratch: str) -> bool
     needs { std.sys.Stdio } fails { std.sys.IoError, Refused }

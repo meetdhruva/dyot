@@ -1,0 +1,165 @@
+namespace interactive
+
+test "composer preserves Unicode draft through updates panels and resize" {
+    let state = State.new()
+    paste(mut state, "Repair 中 e\u{301}\nKeep note")
+    let draft = state.composer.text().clone()
+    let _ = update(mut state, .Activity("Read rules"))
+    let _ = update(mut state, .Status { text: "Checking", busy: true })
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    assert state.composer.text() == draft
+    let app = tui.TestApp.new_mono<Message>(80u16, 24u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("Checking")
+    assert app.contains("Repair")
+    app.rt.resize(40u16, 16u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert state.composer.text() == draft
+    assert app.contains("Ctrl+C")
+    assert !app.ansi_str().contains("38;")
+}
+
+test "review has no affirmative Enter and consumes exact review once" {
+    let state = State.new()
+    let _ = update(mut state, .Review(Review { id: "r1", title: "rules.blood", diff: "- due <= today\n+ due < today" }))
+    let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    let outgoing = std.sync.Channel.new<Command>(4)
+    let _ = event(mut state, .Key { code: 'y', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", outgoing)
+    assert outgoing.try_recv() == .Ok(.Approve("r1"))
+    assert state.review is .None
+    let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    outgoing.close()
+    std.sync.Channel.release(move outgoing)
+}
+
+test "decline releases review and full command queue preserves draft" {
+    let state = State.new()
+    paste(mut state, "hello")
+    let outgoing = std.sync.Channel.new<Command>(1)
+    let _ = outgoing.try_send(.Stop)
+    let _ = event(mut state, .Key { code: terminal.KEY_ENTER, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", outgoing)
+    assert state.composer.text() == "hello"
+    assert state.fault.contains("Nothing dispatched")
+    let _ = outgoing.try_recv()
+    let _ = update(mut state, .Review(Review { id: "r2", title: "Exact proposal", diff: "old\nnew" }))
+    let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = event(mut state, .Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS }, b"", outgoing)
+    assert outgoing.try_recv() == .Ok(.Decline("r2"))
+    assert state.review is .None
+    outgoing.close()
+    std.sync.Channel.release(move outgoing)
+}
+
+test "session inspection never resumes and stale preview clears explicitly" {
+    let state = State.new()
+    let _ = update(mut state, .Sessions([Choice { id: "s1", label: "Repair | interrupted | writer unresolved" }]))
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("s1"))
+    let _ = update(mut state, .ResumePreview { id: "s1", text: "Saved edit; check missing. Inspect ownership." })
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.Resume("s1"))
+}
+
+test "steer queue stop and multiline submission are distinct" {
+    let state = State.new()
+    paste(mut state, "Fix it")
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    assert state.composer.text().contains("\n")
+    assert key(mut state, 'g', terminal.MOD_CTRL, terminal.KEY_PRESS) is .Some(.Submit(_))
+    let _ = update(mut state, .Status { text: "Running", busy: true })
+    assert key(mut state, terminal.KEY_ENTER, terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    assert key(mut state, 's', terminal.MOD_ALT, terminal.KEY_PRESS) is .Some(.Steer(_))
+    assert key(mut state, 'q', terminal.MOD_ALT, terminal.KEY_PRESS) is .Some(.Queue(_))
+    assert key(mut state, 'c', terminal.MOD_CTRL, terminal.KEY_PRESS) == .Some(.Stop)
+    assert key(mut state, 'q', terminal.MOD_CTRL, terminal.KEY_RELEASE) is .None
+}
+
+test "history scroll remains anchored while progress arrives and diff opens" {
+    let state = State.new()
+    for index in 0..40u64 { let _ = update(mut state, .Activity("line $index")) }
+    let app = tui.TestApp.new<Message>(80u16, 24u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert state.activity_scroll > 0
+    let _ = key(mut state, terminal.KEY_PAGE_UP, 0, terminal.KEY_PRESS)
+    let position = state.activity_scroll
+    let _ = update(mut state, .Activity("new progress"))
+    let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    let _ = key(mut state, terminal.KEY_ESCAPE, 0, terminal.KEY_PRESS)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert state.activity_scroll == position
+}
+
+test "decoded bracketed paste does not dispatch a command" {
+    let state = State.new()
+    let app = tui.TestApp.new<Message>(80u16, 24u16)
+    let outgoing = std.sync.Channel.new<Command>(4)
+    let bytes = b"\x1b[200~Repair\nKeep note\x1b[201~"
+    let events = app.feed_bytes(bytes)
+    for ev in events { let _ = event(mut state, ev, bytes, outgoing) }
+    assert state.composer.text() == "Repair\nKeep note"
+    assert outgoing.len() == 0
+    outgoing.close()
+    std.sync.Channel.release(move outgoing)
+}
+
+test "diff and resume invalidation remove authority while preserving draft" {
+    let state = State.new()
+    paste(mut state, "pending draft")
+    let _ = update(mut state, .Review(Review { id: "r3", title: "rules.blood", diff: "- due <= today\n+ due < today" }))
+    let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let app = tui.TestApp.new<Message>(80u16, 24u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("- due <= today")
+    assert app.contains("+ due < today")
+    let _ = update(mut state, .ClearReview)
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    let _ = update(mut state, .ResumePreview { id: "s2", text: "Inspect before continuation" })
+    let _ = update(mut state, .ClearResume)
+    assert key(mut state, 'y', terminal.MOD_CTRL, terminal.KEY_PRESS) is .None
+    assert state.composer.text() == "pending draft"
+}
+
+
+test "rejected input restoration never overwrites a newer draft" {
+    let state = State.new()
+    let _ = update(mut state, .Draft("first task"))
+    assert state.composer.text() == "first task"
+    state.composer.set_text("newer draft")
+    let _ = update(mut state, .Draft("rejected queued task"))
+    assert state.composer.text() == "newer draft"
+    assert state.activity[state.activity.len() - 1] == "Retained unsent input · rejected queued task"
+}
+
+test "filtered choices dispatch only the visible identity and preserve an unsent prompt" {
+    let state = State.new()
+    paste(mut state, "keep this draft")
+    let _ = update(mut state, .Sessions([Choice { id: "first", label: "Rules" }, Choice { id: "second", label: "Résumé invoices" }]))
+    let _ = key(mut state, 's', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    paste(mut state, "INVOICE")
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.InspectSession("second"))
+    paste(mut state, "missing")
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) is .None
+    let _ = update(mut state, .Routes([Choice { id: "low", label: "Default" }, Choice { id: "high", label: "Max" }]))
+    let _ = key(mut state, 'r', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    assert state.filter.is_empty()
+    let _ = key(mut state, 'm', 0, terminal.KEY_PRESS)
+    assert key(mut state, terminal.KEY_ENTER, 0, terminal.KEY_PRESS) == .Some(.SelectRoute("high"))
+    assert state.composer.text() == "keep this draft"
+}
+
+test "a narrow terminal shows wrapped evidence and the end of a reviewed line" {
+    let state = State.new()
+    let text = "The current checkout matches the approved candidate with every expected observation included. END"
+    let _ = update(mut state, .Activity(text.clone()))
+    let app = tui.TestApp.new_mono<Message>(44u16, 24u16)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("END")
+    let _ = update(mut state, .Review(Review { id: "r", title: "Review", diff: text.clone() }))
+    let _ = key(mut state, 'd', terminal.MOD_CTRL, terminal.KEY_PRESS)
+    let _ = app.draw() { v => draw(mut state, mut v) }
+    assert app.contains("END")
+}
