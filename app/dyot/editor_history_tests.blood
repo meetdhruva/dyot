@@ -5,6 +5,7 @@ layer NoEditorAttachments: acpstdio.Attachments {
 }
 
 layer OfflineEditorRoute: EditorRoute needs { SessionInference } {
+    fn disclosure(choice: Option<acp.ModelChoice>) -> Option<runtime.DisclosureRoute> { assert choice.is_none(); .None }
     fn describe(choice: Option<acp.ModelChoice>) -> str { assert choice.is_none(); "fixture/selected" }
     fn output_limit(choice: Option<acp.ModelChoice>) -> u64 { assert choice.is_none(); 4096 }
     fn validate(task: str) fails { acpstdio.PromptError } {
@@ -106,12 +107,28 @@ test "an editor loses a reply without releasing its token hold or repeating the 
             let empty = acpstdio.History.create(root)?
             let blocks: Vec<acp.Block> = [.Text("Explain the boundary")]
             let context = acpstdio.History.admit(empty, blocks, .None)?
-            assert (try acpstdio.HistoryPrompt.run(context, blocks, .None, .None)).is_err()
+            let failed = acpstdio.HistoryPrompt.run(context, blocks, .None, .None) catch {
+                acpstdio.PromptError { message } => acpstdio.Answer { text: message.clone() }
+            }
+            assert failed.text.contains("Actual usage is incomplete") && failed.text.contains("use fork deliberately")
+            assert failed.text.contains("recover handles saves")
+            assert !failed.text.contains(root) && !failed.text.contains(records)
             let state = sessionstore.show(store, context.objective_id)?
+            assert failed.text.contains("${state.held_tokens} tokens remain reserved")
             assert state.status == "uncertain" && state.model_calls == 1 && state.held_tokens > 4096 && !state.usage_complete
-            assert (try acpstdio.HistoryPrompt.run(context, blocks, .None, .None)).is_err()
+            let retry = acpstdio.HistoryPrompt.run(context, blocks, .None, .None) catch {
+                acpstdio.PromptError { message } => acpstdio.Answer { text: message.clone() }
+            }
+            assert retry.text == describe_pending_model(state)
             assert sessionstore.show(store, context.objective_id)?.model_calls == 1
-            assert (try acpstdio.History.admit(context, [.Text("Try again")], .None)).is_err()
+            let refused = acpstdio.History.admit(context, [.Text("Try again")], .None) catch {
+                acpstdio.PromptError { message } => {
+                    assert message == describe_pending_model(state)
+                    context.clone()
+                }
+            }
+            assert refused == context
+            assert std.json.encode(sessionstore.show(store, context.objective_id)?) == std.json.encode(state)
             let replay = acpstdio.History.restore(context.session_id, root)?
             assert replay.complete && replay.updates.len() == 1 && replay.context == context
         }

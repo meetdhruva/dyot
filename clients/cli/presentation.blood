@@ -30,13 +30,22 @@ pub fn session_row(state: runtime.SessionState) -> str {
     "${plain(state.objective_id)}   r${state.revision}   ${plain(phase)}   $title"
 }
 
+pub fn describe_usage(state: runtime.SessionState) -> str {
+    let text = "Reported usage ${state.prompt_tokens} input / ${state.output_tokens} output tokens."
+    if !state.usage_complete || state.held_tokens > 0 {
+        text.push(" ${state.held_tokens} tokens remain reserved in this scope.")
+    }
+    if !state.usage_complete { text.push(" Actual usage is incomplete.") }
+    move text
+}
+
 pub fn describe_session(state: runtime.SessionState, project_state: str, next_action: str, replay: bool, review: Option<runtime.ProjectOffer>) -> str {
     let text = if replay { "Existing request\n" } else { "" }
     text.push("${session_row(state)}\n")
     text.push("Request ${plain(state.request_id)}   Project ${plain(project_state)}   ${state.changed_files.len()} paths\n")
     if !state.summary.is_empty() { text.push("${plain(state.summary)}\n") }
-    if !state.route.is_empty() { text.push("${plain(state.route)}   ${state.model_calls} calls   ${state.prompt_tokens} input   ${state.output_tokens} output\n") }
-    if !state.usage_complete { text.push("Usage incomplete. ${state.held_tokens} tokens remain reserved.\n") }
+    if !state.route.is_empty() { text.push("${plain(state.route)}   ${state.model_calls} calls\n") }
+    text.push("${describe_usage(state)}\n")
     if review is .Some(offer) { text.push("Context ${offer.context.requests} requests, ${offer.context.request_bytes} request bytes, ${offer.context.compacted_requests} compacted requests, ${offer.context.omitted_observations} omitted observations, ${offer.context.repeated_observations} repeated observations. Bytes exclude provider framing.\n") }
     if review is .Some(offer) && offer.review is .Some(plan) {
         for change in plan.changes {

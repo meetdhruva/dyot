@@ -106,6 +106,10 @@ priv fn investigate_session(store: sessionstore.Store, paths: ProjectPaths, requ
     runtime.Admission { state: move result, replay: false }
 }
 
+priv fn identify_disclosure_route(selection: hosted.Selection) -> Option<runtime.DisclosureRoute> {
+    .Some(runtime.DisclosureRoute { connection: selection.connection().name.clone(), provider: selection.provider_id() })
+}
+
 priv fn selection_label(selection: hosted.Selection) -> str {
     let account = selection.connection()
     let label = if account.name.is_empty() { selection.provider_id() } else { "${account.name}/${selection.provider_id()}" }
@@ -172,6 +176,7 @@ priv fn run_persistent(move options: dyotcli.Options) -> u8
     let session = start_session(plan, options)?
     validate_private_task(session, request.task)?
     let selection = session.selection()
+    request.disclosure = identify_disclosure_route(selection)
     request.route = selection_label(selection)
     let result = if options.json {
         provide { StreamProgress, PrintTransfers } {

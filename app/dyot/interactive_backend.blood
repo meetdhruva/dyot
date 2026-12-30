@@ -48,7 +48,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Interac
     let snapshot = InteractiveSnapshot {
         context: backend_context(state, route), task_text: state.task.clone()
         messages: [.Sessions(backend_rows(store)?), .Activity(dyotcli.describe_session(state, view.project_state, view.next_action, false, view.review)),
-            .Usage("Tokens ${state.prompt_tokens} input / ${state.output_tokens} output. Complete ${state.usage_complete}"),
+            .Usage(dyotcli.describe_usage(state)),
             .Status { text: view.next_action.clone(), busy: false }]
         accept_next: state.pending.is_empty() && !view.writer_present && (state.status == "verified" || state.status == "explanation" || state.status == "already_correct")
     }
@@ -76,7 +76,7 @@ priv fn backend_validate(state: runtime.SessionState, context: InteractiveContex
 layer BackendProgress(progress: InteractiveProgress): SessionProgress needs { terminal.TermWakeSys } {
     fn update(state: runtime.SessionState) fails { runtime.Rejected } {
         let _ = progress.emit(.Activity("${state.objective_id} revision ${state.revision} ${state.activity} / ${state.status}"))
-        let _ = progress.emit(.Usage("Tokens ${state.prompt_tokens} input / ${state.output_tokens} output. Held ${state.held_tokens}. Complete ${state.usage_complete}"))
+        let _ = progress.emit(.Usage(dyotcli.describe_usage(state)))
     }
 }
 
@@ -190,7 +190,7 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
                 turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
             }
         }
-        let command = runtime.SessionRequest { verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+        let command = runtime.SessionRequest { disclosure: identify_disclosure_route(selected), verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, input_sha256: request_digest(turn), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
         last_request.with() { mut value => { value = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() } } }
         let admission = if action == .Apply {
             let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }

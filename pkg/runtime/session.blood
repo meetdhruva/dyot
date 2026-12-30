@@ -18,6 +18,7 @@ pub struct SessionScope {
 pub enum RequestKind { Investigate, Apply, Fork }
 
 pub struct SessionRequest {
+    disclosure: Option<DisclosureRoute> = .None
     verifier: VerifierBinding = VerifierBinding {}
     kind: RequestKind
     scope: str
@@ -34,6 +35,8 @@ pub struct SessionRequest {
 
 @derive(std.Json)
 pub struct SessionState {
+    disclosure: Option<DisclosureRoute> = .None
+    goal_disclosure: Option<DisclosureRoute> = .None
     verifier: VerifierBinding = VerifierBinding {}
     session_id: str
     objective_id: str
@@ -70,6 +73,7 @@ pub struct SessionState {
 
 @derive(std.Json)
 pub struct SessionEntry {
+    disclosure: Option<DisclosureRoute> = .None
     request_id: str
     attempt_id: str
     revision: u64
@@ -91,6 +95,7 @@ pub struct SessionEntry {
 
 pub fn session_entry(state: SessionState, admission: bool) -> SessionEntry {
     SessionEntry {
+        disclosure: state.disclosure.clone()
         request_id: state.request_id.clone(), attempt_id: state.attempt_id.clone()
         revision: state.revision, sequence: state.sequence, updated_ms: state.updated_ms
         instruction: if admission { state.instruction.clone() } else { "" }
@@ -131,6 +136,7 @@ pub fn valid_request_key(key: str) -> bool {
 
 pub fn check_request(scope: SessionScope, input: SessionRequest) fails { Rejected } {
     if input.scope != scope.scope || scope.scope.is_empty() { reject("the request belongs to another scope")? }
+    if input.disclosure is .Some(route) { if !route.valid() { reject("invalid owner disclosure route")? } }
     if !input.verifier.valid() { reject("invalid verifier selection")? }
     if !valid_request_key(input.request_id) || !identity.is_sha256(input.input_sha256) { reject("invalid request identity")? }
     if input.objective_id.is_empty() != (input.expected_revision == 0) || input.expected_revision > MAX_SESSION_REVISION {
@@ -147,6 +153,7 @@ pub fn check_request(scope: SessionScope, input: SessionRequest) fails { Rejecte
 pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<SessionState>, fresh: SessionIdentity) -> SessionState fails { Rejected } {
     check_request(scope, input)?
     let start = SessionState {
+        disclosure: input.disclosure.clone(), goal_disclosure: input.disclosure.clone()
         session_id: fresh.session_id.clone(), objective_id: fresh.objective_id.clone()
         attempt_id: fresh.attempt_id.clone(), request_id: input.request_id.clone()
         task: input.task.clone(), instruction: input.task.clone(), route: input.route.clone()
@@ -160,6 +167,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         reject("the objective changed. Inspect its current revision")?
     }
     if input.kind == .Fork {
+        start.goal_disclosure = previous.goal_disclosure.clone()
         start.verifier = previous.verifier.clone()
         start.parent_id = previous.objective_id.clone()
         start.parent_revision = previous.revision
@@ -172,6 +180,9 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         start.baseline_sha256 = ""
         return move start
     }
+    if input.kind == .Investigate && previous.goal_disclosure != input.disclosure {
+        reject("this objective belongs to another connection or provider. Start a new objective with the text you explicitly authorize for that route")?
+    }
     if previous.verifier != input.verifier { reject("use this objective's original verifier selection or start a new task")? }
     if !previous.pending.is_empty() { reject("an earlier action is unresolved. Inspect it before continuing")? }
     if previous.status == "saved_unverified" { reject("verify the saved candidate before continuing this objective")? }
@@ -183,6 +194,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
     start.revision = previous.revision + 1
     start.sequence = previous.sequence + 1
     start.task = previous.task.clone()
+    start.goal_disclosure = previous.goal_disclosure.clone()
     start.model_calls = previous.model_calls
     start.prompt_tokens = previous.prompt_tokens
     start.output_tokens = previous.output_tokens
@@ -194,6 +206,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         start.status = "approved"
         start.activity = "approval"
         start.route = previous.route.clone()
+        start.disclosure = previous.disclosure.clone()
         start.baseline_sha256 = previous.baseline_sha256.clone()
         start.candidate_sha256 = previous.candidate_sha256.clone()
         start.approval_sha256 = previous.approval_sha256.clone()

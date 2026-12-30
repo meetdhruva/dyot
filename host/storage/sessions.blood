@@ -184,6 +184,7 @@ priv fn admit_rows(mut db: bsqlite.Database, store: Store, request: runtime.Sess
     let prior: Option<runtime.SessionState> = if request.objective_id.is_empty() { .None } else { .Some(load(mut db, request.objective_id)?) }
     let state = runtime.admit_request(store.scope, request, prior, fresh)?
     stamp(mut state)?
+    if request.kind == .Investigate { validate_owner_admission(mut db, prior, state)? }
     save_state(mut db, state)?
     write_row(mut db, "INSERT INTO requests(id,digest,objective) VALUES(?,?,?)", [string(request.request_id), string(request.input_sha256), string(state.objective_id)])?
     move state

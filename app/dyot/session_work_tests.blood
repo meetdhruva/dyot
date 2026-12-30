@@ -1,6 +1,7 @@
 namespace dyot
 
 layer ReadThenExplain: SessionInference {
+    fn validate(instruction: str) {}
     let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
 
     fn exchange(request: str) -> SessionReply {
@@ -20,6 +21,7 @@ layer ReadThenExplain: SessionInference {
 }
 
 layer LostReply: SessionInference {
+    fn validate(instruction: str) {}
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
         fail runtime.Rejected { message: "lost reply" }
     }
@@ -73,10 +75,36 @@ test "a completed turn can be inspected reopened and delivered twice without rep
         assert lost.state.task == input.task && lost.state.instruction == correction.task
         let retry = investigate_session(reopened, paths, correction, 4096)?
         assert retry.replay && retry.state.held_tokens == lost.state.held_tokens
+        let uncertain_view = session_view(reopened, retry.state, "show", false)?
+        assert uncertain_view.next_action.contains("use fork deliberately")
+        assert uncertain_view.next_action.contains("leaves the reservation on the original objective")
+        let description = dyotcli.describe_session(uncertain_view.state, uncertain_view.project_state, uncertain_view.next_action, false, .None)
+        assert description.contains("${lost.state.held_tokens} tokens remain reserved")
+        assert description.contains("Actual usage is incomplete")
+        assert description.contains("recover handles saves")
+        let forked = {
+            let writer = sessionstore.acquire(reopened)?
+            defer sessionstore.Writer.release(move writer)
+            sessionstore.admit(reopened, writer, runtime.SessionRequest {
+                kind: .Fork, scope: reopened.scope.scope.clone(), request_id: "separate-objective"
+                objective_id: lost.state.objective_id.clone(), expected_revision: lost.state.revision
+                input_sha256: identity.sha256("explicit fork")
+            })?
+        }
+        assert !forked.replay && forked.state.pending.is_empty() && forked.state.held_tokens == 0
+        assert forked.state.status == "idle" && forked.state.parent_id == lost.state.objective_id
+        assert forked.state.approval_sha256.is_empty() && forked.state.review_sha256.is_empty() && forked.state.save_sha256.is_empty()
+        assert forked.state.task == lost.state.task && forked.state.read_only == lost.state.read_only
+        let final_store = sessionstore.open(records)?
+        let original = sessionstore.show(final_store, lost.state.objective_id)?
+        assert std.json.encode(original) == std.json.encode(lost.state)
+        let copy = sessionstore.show(final_store, forked.state.objective_id)?
+        assert runtime.session_charge(original)? + runtime.session_charge(copy)? == runtime.session_charge(lost.state)?
     }
 }
 
 layer ChargedRefusal: SessionInference {
+    fn validate(instruction: str) {}
     fn exchange(request: str) -> SessionReply {
         refused_reply(inference.TokenUsage { input_tokens: 32, cached_input_tokens: .Some(8), output_tokens: 9, reasoning_tokens: .Some(3) }, "refused")
     }

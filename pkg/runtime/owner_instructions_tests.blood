@@ -1,0 +1,111 @@
+namespace runtime
+
+priv fn instruction_state() -> SessionState {
+    SessionState { session_id: "session", objective_id: "objective", attempt_id: "third", request_id: "three", task: "Repair the report", instruction: "Use clearer labels", revision: 3, route: "display", read_only: false }
+}
+
+priv fn owner_messages() -> Vec<OwnerInstruction> {
+    [
+        OwnerInstruction { revision: 1, request_id: "one", text: "Repair the report" },
+        OwnerInstruction { revision: 2, request_id: "two", text: "Export every matching row on every page" },
+        OwnerInstruction { revision: 3, request_id: "three", text: "Use clearer labels" }
+    ]
+}
+
+test "owner instructions preserve intermediate decisions and explicit later corrections" {
+    let state = instruction_state()
+    let messages = owner_messages()
+    let prompt = assemble_owner_prompt(state, messages)?
+    assert prompt.contains("Repair the report") && prompt.contains("Export every matching row on every page") && prompt.contains("Use clearer labels")
+    let order = prompt.split("Revision ")
+    assert order.len() == 3 && order[1].starts_with("2:") && order[2].starts_with("3:")
+    state.request_id = "four"
+    state.revision = 4
+    state.instruction = "Replace the export rule with visible-page rows only"
+    messages.push(OwnerInstruction { revision: 4, request_id: "four", text: state.instruction.clone() })
+    let corrected = assemble_owner_prompt(state, messages)?
+    assert corrected.contains("Export every matching row") && corrected.contains(state.instruction)
+    assert corrected.split("Revision ")[3].starts_with("4:")
+    state.read_only = true
+    assert assemble_owner_prompt(state, messages)?.starts_with("Read-only investigation.")
+}
+
+test "owner instructions refuse missing reordered unrelated and oversized reconstruction" {
+    let state = instruction_state()
+    assert (try assemble_owner_prompt(state, [])).is_err()
+    let missing = owner_messages()
+    missing.remove(2)?
+    assert (try assemble_owner_prompt(state, missing)).is_err()
+    let wrong = owner_messages()
+    wrong[2].request_id = "other"
+    assert (try assemble_owner_prompt(state, wrong)).is_err()
+    wrong = owner_messages()
+    wrong[1].revision = 3
+    assert (try assemble_owner_prompt(state, wrong)).is_err()
+    wrong = owner_messages()
+    wrong[1].request_id = "one"
+    assert (try assemble_owner_prompt(state, wrong)).is_err()
+    wrong = owner_messages()
+    wrong[1].text = ""
+    assert (try assemble_owner_prompt(state, wrong)).is_err()
+    wrong = owner_messages()
+    while wrong[1].text.len() < MAX_TASK_BYTES { wrong[1].text.push("x") }
+    assert (try assemble_owner_prompt(state, wrong)).is_err()
+    wrong = owner_messages()
+    state.goal_disclosure = .Some(DisclosureRoute { connection: "work", provider: "anthropic" })
+    assert (try assemble_owner_prompt(state, wrong)).is_err()
+}
+
+test "owner goal attribution follows forks while another account cannot inherit it" {
+    let route = DisclosureRoute { connection: "work", provider: "anthropic" }
+    assert route.valid()
+    assert !DisclosureRoute { connection: "Work", provider: "anthropic" }.valid()
+    assert !DisclosureRoute { connection: "work", provider: "" }.valid()
+    let state = session_fixture()
+    state.disclosure = .Some(route.clone())
+    state.goal_disclosure = .Some(route.clone())
+    let fresh = SessionIdentity { session_id: "new", objective_id: "child", attempt_id: "next" }
+    let request = SessionRequest {
+        kind: .Investigate, scope: "scope", request_id: "new", input_sha256: identity.sha256("new")
+        objective_id: state.objective_id.clone(), expected_revision: state.revision, task: "Use clearer labels"
+        project_sha256: state.baseline_sha256.clone(), route: "arbitrary/model [effort]", disclosure: .Some(route.clone())
+    }
+    let same = admit_request(scope_fixture(), request, .Some(state.clone()), fresh)?
+    assert same.goal_disclosure == state.goal_disclosure && same.disclosure == state.disclosure
+    for destination in [DisclosureRoute { connection: "personal", provider: "anthropic" }, DisclosureRoute { connection: "work", provider: "openai" }] {
+        request.disclosure = .Some(destination.clone())
+        assert (try admit_request(scope_fixture(), request, .Some(state.clone()), fresh)).is_err()
+    }
+    request.disclosure = .None
+    assert (try admit_request(scope_fixture(), request, .Some(state.clone()), fresh)).is_err()
+    request.kind = .Fork
+    let branch = admit_request(scope_fixture(), request, .Some(state.clone()), fresh)?
+    assert branch.goal_disclosure == state.goal_disclosure && branch.disclosure.is_none()
+    assert branch.task == state.task && branch.review_sha256.is_empty() && branch.approval_sha256.is_empty()
+    request.kind = .Investigate
+    request.objective_id = branch.objective_id.clone()
+    request.expected_revision = branch.revision
+    assert (try admit_request(scope_fixture(), request, .Some(branch.clone()), fresh)).is_err()
+    request.disclosure = .Some(route.clone())
+    assert admit_request(scope_fixture(), request, .Some(branch.clone()), fresh)?.goal_disclosure == state.goal_disclosure
+    let local = session_fixture()
+    request.objective_id = local.objective_id.clone()
+    request.expected_revision = local.revision
+    assert (try admit_request(scope_fixture(), request, .Some(local.clone()), fresh)).is_err()
+}
+
+test "the exact owner instruction bound succeeds and the first excess fails" {
+    let state = instruction_state()
+    state.task = "x"
+    state.revision = 64
+    state.request_id = "request-64"
+    state.instruction = "x"
+    let messages: Vec<OwnerInstruction> = []
+    for revision in 1..65 { messages.push(OwnerInstruction { revision, request_id: "request-$revision", text: "x" }) }
+    let prompt = assemble_owner_prompt(state, messages)?
+    assert prompt.contains("Revision 64:") && prompt.len() < MAX_TASK_BYTES
+    state.revision = 65
+    state.request_id = "request-65"
+    messages.push(OwnerInstruction { revision: 65, request_id: "request-65", text: "x" })
+    assert (try assemble_owner_prompt(state, messages)).is_err()
+}

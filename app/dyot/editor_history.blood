@@ -14,6 +14,7 @@ priv fn decode_editor_choice(text: str) -> Option<acp.ModelChoice> fails { acpst
 }
 
 pub shareable service EditorRoute {
+    fn disclosure(choice: Option<acp.ModelChoice>) -> Option<runtime.DisclosureRoute> fails { acpstdio.PromptError }
     fn describe(choice: Option<acp.ModelChoice>) -> str fails { acpstdio.PromptError }
     fn output_limit(choice: Option<acp.ModelChoice>) -> u64 fails { acpstdio.PromptError }
     fn validate(task: str) fails { acpstdio.PromptError }
@@ -34,6 +35,7 @@ priv fn select_editor_turn(connection: Option<inferencehttp.Session>, selectable
 layer HostedEditorRoute(connection: Option<inferencehttp.Session>, selectable: bool): EditorRoute
     needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 {
+    fn disclosure(choice: Option<acp.ModelChoice>) -> Option<runtime.DisclosureRoute> fails { acpstdio.PromptError } { identify_disclosure_route(select_editor_turn(connection, selectable, choice)?.selection()) }
     fn describe(choice: Option<acp.ModelChoice>) -> str fails { acpstdio.PromptError } {
         selection_label(select_editor_turn(connection, selectable, choice)?.selection())
     }
@@ -131,10 +133,15 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
         let current = editor_expected(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
         authorize_editor_attachment(attachment)?
         if current.attachment != attachment { fail acpstdio.PromptError { message: "The required verifier attachment changed." } }
+        if !context.objective_id.is_empty() {
+            let previous = editor_state(store, context) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
+            if previous.pending == "model" { fail acpstdio.PromptError { message: describe_pending_model(previous) } }
+        }
         let input = capture_inputs(paths) catch { runtime.Rejected { message } => fail acpstdio.PromptError { message } }
         let task = editor_task(blocks, paths.root, input.files.manifest())?
         EditorRoute.validate(task)?
         let route = EditorRoute.describe(choice)?
+        let disclosure = EditorRoute.disclosure(choice)?
         let updates: Vec<str> = []
         for item in acpstdio.user_history(blocks) { updates.push(item.session_update.clone()) }
         EditorRoute.validate(std.json.encode(updates))?
@@ -142,9 +149,10 @@ layer StoredEditorHistory(store: sessionstore.Store, paths: ProjectPaths, read_o
             let writer = sessionstore.acquire(store)?
             defer sessionstore.Writer.release(move writer)
             let request = runtime.SessionRequest {
+                disclosure: disclosure.clone()
                 kind: .Investigate, scope: store.scope.scope.clone(), request_id: sessionstore.random_id()?
                 objective_id: current.objective_id.clone(), expected_revision: current.revision
-                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${std.json.encode(attachment)}\n${encode_editor_choice(choice)}")
+                input_sha256: identity.sha256("${store.scope.scope}\n${context.session_id}\n${std.json.encode(updates)}\n$task\n$route\n${std.json.encode(attachment)}\n${std.json.encode(disclosure)}\n${encode_editor_choice(choice)}")
                 verifier: attachment.clone(), task, route, read_only, project_sha256: input.files.manifest().digest()
             }
             let admitted = sessionstore.editor_admit(store, writer, current, request, updates, encode_editor_choice(choice))?

@@ -1,6 +1,7 @@
 namespace dyot
 
 layer StoredEditorInference(choice: Option<acp.ModelChoice>): SessionInference needs { EditorRoute } {
+    fn validate(instruction: str) fails { runtime.Rejected } { EditorRoute.validate(instruction) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } } }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } { EditorRoute.exchange(choice, request)? }
 }
 
@@ -36,6 +37,7 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio
             let current = editor_expected(store, context)?
             if current.model_json != encode_editor_choice(choice) { fail runtime.Rejected { message: "The selected model differs from the admitted turn." } }
             let state = editor_state(store, context)?
+            if state.pending == "model" { fail runtime.Rejected { message: describe_pending_model(state) } }
             if state.status != "running" || !state.pending.is_empty() || state.stopped { fail runtime.Rejected { message: "This turn cannot dispatch another request. Inspect its recorded outcome." } }
             defer abandon_editor_attempt(store, context)
             let input = capture_inputs(paths)?
@@ -44,13 +46,18 @@ layer StoredEditorWork(store: sessionstore.Store, paths: ProjectPaths): acpstdio
                 fail runtime.Rejected { message: "The task or saved project changed after admission." }
             }
             let route = EditorRoute.describe(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
-            if route != state.route { fail runtime.Rejected { message: "The provider route changed after admission." } }
+            if route != state.route || (EditorRoute.disclosure(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }) != state.disclosure { fail runtime.Rejected { message: "The provider route changed after admission." } }
             let limit = EditorRoute.output_limit(choice) catch { acpstdio.PromptError { message } => fail runtime.Rejected { message } }
             let attempt = RecordedAttempt { store: store.clone(), state: state.clone() }
             let result = provide { StoredEditorInference(choice), QuietProgress } {
                 run_attempt(input, attempt, limit) catch { runtime.Rejected { message } => failed_attempt(attempt, message)? }
             }
-            if result.review_sha256.is_empty() { fail runtime.Rejected { message: result.summary.clone() } }
+            if result.review_sha256.is_empty() {
+                if result.pending == "model" {
+                    fail runtime.Rejected { message: "${result.summary}\n${describe_pending_model(result)}" }
+                }
+                fail runtime.Rejected { message: result.summary.clone() }
+            }
             let record = sessionstore.artifact(store, result.review_sha256)?
             let offer = std.json.decode<runtime.ProjectOffer>(record) catch { std.json.Bad { .. } => fail runtime.Rejected { message: "The retained result is unavailable." } }
             project_answer(offer)

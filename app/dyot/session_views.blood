@@ -65,8 +65,20 @@ priv fn session_project_state(store: sessionstore.Store, state: runtime.SessionS
     "changed"
 }
 
+priv fn describe_model_delivery(occupied: bool) -> str {
+    if occupied {
+        return "A model request may still be active. Use stop with its scope, objective and revision, then inspect with show or resume. Wait for the writer to exit before considering a fork. The token reservation stays held."
+    }
+    "Delivery and actual usage are unknown. Inspect with show or resume. Once no writer is active, use fork deliberately with this scope, objective, current revision and a new request ID. A fork copies the original goal and read-only restriction. It transfers no approval, result or files and leaves the reservation on the original objective. The fork shares the remaining scope allowance. This build cannot settle unknown provider usage. recover handles saves."
+}
+
+priv fn describe_pending_model(state: runtime.SessionState) -> str {
+    "${dyotcli.describe_usage(state)}\n${describe_model_delivery(false)}"
+}
+
 priv fn recommend(state: runtime.SessionState, project: str, occupied: bool) -> str {
     if !state.pending.is_empty() {
+        if state.pending == "model" { return describe_model_delivery(occupied) }
         if occupied && !state.stopped && state.status != "uncertain" { return "An action may be running. Inspect before attempting other work." }
         if state.pending == "save" { return "Inspect the interrupted save. Use recover with this scope, revision and approval to reconcile it." }
         return "Reconcile the outstanding action. Its result is unknown. Do not repeat it."

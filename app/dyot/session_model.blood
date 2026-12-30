@@ -41,12 +41,15 @@ pub struct SessionReply {
 }
 
 pub shareable service SessionInference {
+    fn validate(instruction: str) fails { runtime.Rejected }
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected }
 }
 
 layer UseHostedSession(session: inferencehttp.Session): SessionInference
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, inferencehttp.StreamEvents }
 {
+    fn validate(instruction: str) fails { runtime.Rejected } { validate_private_task(session, instruction)? }
+
     fn exchange(request: str) -> SessionReply fails { runtime.Rejected } {
         let result = session.stream(runtime.agent_system_prompt(), request, runtime.ACTION_SCHEMA) catch {
             hosted.Error.InvalidRequest | inferencehttp.Error.InvalidInput | inferencehttp.Error.SpawnFailed => {
@@ -108,26 +111,24 @@ layer RecordedModel(attempt: RecordedAttempt, max_output_tokens: u64): runtime.M
     }
 }
 
-priv fn session_instruction(state: runtime.SessionState) -> str fails { runtime.Rejected } {
-    let prompt = ""
-    if state.read_only { prompt.push("Read-only investigation. Use list, search, read and finish. Do not patch or check.\n") }
-    if state.task != state.instruction {
-        prompt.push("Original objective: ${std.json.encode(state.task)}\nCurrent instruction: ")
-    }
-    prompt.push(state.instruction)
-    if prompt.len() > runtime.MAX_TASK_BYTES { fail runtime.Rejected { message: "combined objective and new instruction exceed the task limit" } }
-    move prompt
+priv fn session_instruction(attempt: RecordedAttempt) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    runtime.assemble_owner_prompt(attempt.state, sessionstore.read_owner_instructions(attempt.store, attempt.state)?)?
 }
 
 priv fn run_attempt(input: CapturedProject, attempt: RecordedAttempt, max_output_tokens: u64) -> runtime.SessionState
     needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, SessionInference, SessionProgress }
     fails { runtime.Rejected }
 {
+    let instruction = session_instruction(attempt)?
+    SessionInference.validate(instruction)?
+    check_cancellation()?
     SessionProgress.update(attempt.state)?
     let project = input.files.manifest()
     let result = provide { FrozenSources(input.files), ProjectTrials(input), RecordedModel(attempt, max_output_tokens), RecordedActivity(attempt) } {
         provide { ProjectChecks(project) } {
-            runtime.investigate(session_instruction(attempt.state)?, project)?
+            runtime.investigate(instruction, project)?
         }
     }
     confirm_inputs(input)?
