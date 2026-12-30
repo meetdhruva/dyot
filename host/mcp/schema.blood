@@ -1,10 +1,68 @@
 namespace mcptools
 
-priv fn schema_type(schema: std.json.DocNode) -> str fails { Failure } {
+priv struct SchemaType {
+    kind: str
+    nullable: bool
+}
+
+priv fn supported_type(name: str) -> bool {
+    name == "object" || name == "array" || name == "string" || name == "integer" || name == "number" || name == "boolean" || name == "null"
+}
+
+priv fn nullable_type(name: str) -> bool {
+    name == "string" || name == "integer" || name == "number" || name == "boolean"
+}
+
+priv fn schema_type(schema: std.json.DocNode) -> SchemaType fails { Failure } {
     let .Some(value) = schema.get("type") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "schema requires one explicit supported type" } }
-    let .Some(name) = value.as_str() else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "schema type unions are unsupported" } }
-    if !(name == "object" || name == "array" || name == "string" || name == "integer" || name == "number" || name == "boolean" || name == "null") { refuse(.UnsupportedSchema, "unsupported schema type")? }
-    name
+    if value.as_str() is .Some(name) {
+        if !supported_type(name) { refuse(.UnsupportedSchema, "unsupported schema type")? }
+        return SchemaType { kind: name.clone(), nullable: false }
+    }
+    if value.is_array() && value.len() == 2 {
+        let elements = value.elems()
+        let .Some(first) = elements.next(value) else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "nullable type pair is incomplete" } }
+        let .Some(second) = elements.next(value) else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "nullable type pair is incomplete" } }
+        if first.as_str() == .Some("null") && second.as_str() is .Some(name) && nullable_type(name) {
+            return SchemaType { kind: name.clone(), nullable: true }
+        }
+        if second.as_str() == .Some("null") && first.as_str() is .Some(name) && nullable_type(name) {
+            return SchemaType { kind: name.clone(), nullable: true }
+        }
+    }
+    fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "type arrays require one primitive type and null" }
+}
+
+priv fn reference_name(reference: std.json.DocNode) -> str fails { Failure } {
+    let .Some(pointer) = reference.as_str() else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "local reference must be text" } }
+    if pointer.len() > 1024 { refuse(.UnsupportedSchema, "local reference exceeds its byte limit")? }
+    let parts = pointer.split("/")
+    if parts.len() != 3 || parts[0] != "#" || parts[1] != "\u{24}defs" || parts[2].is_empty() {
+        refuse(.UnsupportedSchema, "references must name one root definition with #/\u{24}defs/name")?
+    }
+    let escaped = false
+    for character in parts[2].chars() {
+        if escaped {
+            if character != '0' && character != '1' { refuse(.UnsupportedSchema, "invalid local reference escape")? }
+            escaped = false
+        } else if character == '~' { escaped = true }
+        else if character == '%' { refuse(.UnsupportedSchema, "percent encoded local references are unsupported")? }
+    }
+    if escaped { refuse(.UnsupportedSchema, "incomplete local reference escape")? }
+    parts[2].replace("~1", "/").replace("~0", "~")
+}
+
+priv fn check_choices(schema: std.json.DocNode) fails { Failure } {
+    if schema.get("enum") is .Some(choices) {
+        if !choices.is_array() || choices.len() == 0 || choices.len() > 128 { refuse(.UnsupportedSchema, "string enum requires one to 128 choices")? }
+        let names: Set<str> = Set.new()
+        let elements = choices.elems()
+        loop {
+            let .Some(choice) = elements.next(choices) else { break }
+            let .Some(name) = choice.as_str() else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "enum choices must be strings" } }
+            if !names.insert(name.clone()) { refuse(.UnsupportedSchema, "enum choices must be distinct")? }
+        }
+    }
 }
 
 priv fn integer_order(left: std.json.DocNode, right: std.json.DocNode) -> std.Ordering fails { Failure } {
@@ -18,15 +76,19 @@ priv fn integer_order(left: std.json.DocNode, right: std.json.DocNode) -> std.Or
     fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "numeric limits require exact 64-bit integer values" }
 }
 
-priv fn check_schema(schema: std.json.DocNode, depth: u64, mut visited: u64) fails { Failure } {
+priv fn check_schema(root: std.json.DocNode, schema: std.json.DocNode, depth: u64, mut visited: u64, mut active: Set<str>) fails { Failure } {
     visited += 1
     if !schema.is_object() || depth > 12 || visited > 1024 { refuse(.UnsupportedSchema, "schema exceeds the supported structure limits")? }
-    let kind = schema_type(schema)?
+    let reference = schema.get("\u{24}ref")
+    let kind = if reference.is_some() { "reference" } else { schema_type(schema)?.kind }
     let fields = schema.fields()
     loop {
         let .Some(field) = fields.next(schema) else { break }
         let key = field.key_str()
-        let supported = key == "type" || key == "title" || key == "description" || key == "\u{24}schema"
+        let supported = (key == "type" && kind != "reference") || key == "title" || key == "description" || key == "\u{24}schema"
+            || (depth == 0 && key == "\u{24}defs")
+            || (kind == "reference" && key == "\u{24}ref")
+            || (kind == "string" && key == "enum")
             || (kind == "object" && (key == "properties" || key == "required" || key == "additionalProperties"))
             || (kind == "array" && (key == "items" || key == "minItems" || key == "maxItems"))
             || (kind == "integer" && (key == "minimum" || key == "maximum"))
@@ -34,6 +96,16 @@ priv fn check_schema(schema: std.json.DocNode, depth: u64, mut visited: u64) fai
         if (key == "title" || key == "description") && !field.value.is_str() { refuse(.UnsupportedSchema, "schema annotation must be text")? }
         if key == "\u{24}schema" && field.value.as_str() != .Some("https://json-schema.org/draft/2020-12/schema") { refuse(.UnsupportedSchema, "unsupported JSON Schema dialect")? }
     }
+    if reference is .Some(pointer) {
+        let name = reference_name(pointer)?
+        if !active.insert(name.clone()) { refuse(.UnsupportedSchema, "local schema reference cycle")? }
+        let .Some(definitions) = root.get("\u{24}defs") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "local reference requires root definitions" } }
+        let .Some(definition) = definitions.get(name) else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "local reference names a missing definition" } }
+        check_schema(root, definition, depth + 1, mut visited, mut active)?
+        let _ = active.remove(name)
+        return
+    }
+    if kind == "string" { check_choices(schema)? }
     if kind == "integer" {
         for key in ["minimum", "maximum"] {
             if schema.get(key) is .Some(bound) { let _ = integer_order(bound, bound)? }
@@ -48,7 +120,7 @@ priv fn check_schema(schema: std.json.DocNode, depth: u64, mut visited: u64) fai
         let .Some(additional) = schema.get("additionalProperties") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "object schema requires an explicit additionalProperties rule" } }
         if additional.as_bool() != .Some(false) { refuse(.UnsupportedSchema, "this profile requires additionalProperties false")? }
         let props = properties.fields()
-        loop { let .Some(prop) = props.next(properties) else { break }; check_schema(prop.value, depth + 1, mut visited)? }
+        loop { let .Some(prop) = props.next(properties) else { break }; check_schema(root, prop.value, depth + 1, mut visited, mut active)? }
         if schema.get("required") is .Some(required) {
             if !required.is_array() || required.len() > properties.len() { refuse(.UnsupportedSchema, "invalid required property list")? }
             let names: Set<str> = Set.new()
@@ -61,7 +133,7 @@ priv fn check_schema(schema: std.json.DocNode, depth: u64, mut visited: u64) fai
         }
     } else if kind == "array" {
         let .Some(items) = schema.get("items") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "array schema requires items" } }
-        check_schema(items, depth + 1, mut visited)?
+        check_schema(root, items, depth + 1, mut visited, mut active)?
         for key in ["minItems", "maxItems"] {
             if schema.get(key) is .Some(value) && (!value.as_u64().is_some() || (value.as_u64() ?? 0) > 4096) { refuse(.UnsupportedSchema, "unsupported array length limit")? }
         }
@@ -69,10 +141,28 @@ priv fn check_schema(schema: std.json.DocNode, depth: u64, mut visited: u64) fai
     }
 }
 
-priv fn match_schema(schema: std.json.DocNode, value: std.json.DocNode, depth: u64, mut visited: u64, failure_kind: FailureKind) fails { Failure } {
+priv fn match_schema(root: std.json.DocNode, schema: std.json.DocNode, value: std.json.DocNode, depth: u64, mut visited: u64, failure_kind: FailureKind) fails { Failure } {
     visited += 1
     if depth > 12 || visited > 8192 { refuse(failure_kind, "schema validation exceeds its effort limit")? }
-    let kind = schema_type(schema)?
+    if schema.get("\u{24}ref") is .Some(pointer) {
+        let name = reference_name(pointer)?
+        let .Some(definitions) = root.get("\u{24}defs") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "local reference requires root definitions" } }
+        let .Some(definition) = definitions.get(name) else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "local reference names a missing definition" } }
+        match_schema(root, definition, value, depth + 1, mut visited, failure_kind)?
+        return
+    }
+    let shape = schema_type(schema)?
+    let kind = shape.kind
+    if schema.get("enum") is .Some(choices) {
+        let found = false
+        let elements = choices.elems()
+        loop {
+            let .Some(choice) = elements.next(choices) else { break }
+            if choice.as_str() == value.as_str() { found = true }
+        }
+        if !found { refuse(failure_kind, "string is not an enumerated choice")? }
+    }
+    if shape.nullable && value.is_null() { return }
     let matches = match kind {
         "object" => value.is_object(), "array" => value.is_array(), "string" => value.is_str(),
         "integer" => value.as_i64().is_some() || value.as_u64().is_some(), "number" => value.as_f64().is_some(),
@@ -89,7 +179,7 @@ priv fn match_schema(schema: std.json.DocNode, value: std.json.DocNode, depth: u
         loop {
             let .Some(field) = fields.next(value) else { break }
             let .Some(property) = properties.get(field.key_str()) else { fail Failure { kind: failure_kind, execution: .NotStarted, message: "object contains an unlisted property" } }
-            match_schema(property, field.value, depth + 1, mut visited, failure_kind)?
+            match_schema(root, property, field.value, depth + 1, mut visited, failure_kind)?
         }
         if schema.get("required") is .Some(required) {
             let names = required.elems()
@@ -104,20 +194,36 @@ priv fn match_schema(schema: std.json.DocNode, value: std.json.DocNode, depth: u
         if schema.get("maxItems") is .Some(maximum) && value.len() > (maximum.as_u64() ?? 0) { refuse(failure_kind, "array has too many elements")? }
         let .Some(items) = schema.get("items") else { fail Failure { kind: .UnsupportedSchema, execution: .NotStarted, message: "array schema requires items" } }
         let elems = value.elems()
-        loop { let .Some(item) = elems.next(value) else { break }; match_schema(items, item, depth + 1, mut visited, failure_kind)? }
+        loop { let .Some(item) = elems.next(value) else { break }; match_schema(root, items, item, depth + 1, mut visited, failure_kind)? }
     }
 }
 
-pub fn validate_schema(schema: str) fails { Failure } {
+priv fn validated_schema(schema: str) -> std.json.Doc fails { Failure } {
     let document = checked_document(schema, .UnsupportedSchema, MAX_RESULT_BYTES)?
     let visited = 0u64
-    check_schema(document.root(), 0, mut visited)?
+    let root = document.root()
+    let active: Set<str> = Set.new()
+    if root.get("\u{24}defs") is .Some(definitions) {
+        if !definitions.is_object() || definitions.len() > 128 { refuse(.UnsupportedSchema, "root definitions require an object with at most 128 entries")? }
+        let fields = definitions.fields()
+        loop {
+            let .Some(definition) = fields.next(definitions) else { break }
+            let _ = active.insert(definition.key_str().clone())
+            check_schema(root, definition.value, 1, mut visited, mut active)?
+            let _ = active.remove(definition.key_str())
+        }
+    }
+    check_schema(root, root, 0, mut visited, mut active)?
+    move document
+}
+
+pub fn validate_schema(schema: str) fails { Failure } {
+    let _ = validated_schema(schema)?
 }
 
 pub fn validate_arguments(schema: str, arguments: str) fails { Failure } {
-    validate_schema(schema)?
-    let schema_doc = checked_document(schema, .UnsupportedSchema, MAX_RESULT_BYTES)?
+    let schema_doc = validated_schema(schema)?
     let arguments_doc = checked_document(arguments, .InvalidArguments, MAX_RESULT_BYTES)?
     let visited = 0u64
-    match_schema(schema_doc.root(), arguments_doc.root(), 0, mut visited, .InvalidArguments)?
+    match_schema(schema_doc.root(), schema_doc.root(), arguments_doc.root(), 0, mut visited, .InvalidArguments)?
 }

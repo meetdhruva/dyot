@@ -132,3 +132,91 @@ test "child diagnostics are bounded while the tool response still drains" {
         assert observation.omitted_stderr_bytes == 70000 - MAX_DIAGNOSTIC_BYTES
     }
 }
+
+priv const PROFILE_INPUT_SCHEMA: str = r##"{"$defs":{"State":{"type":"string","enum":["ready"]},"Entry":{"type":"object","properties":{"state":{"$ref":"#/$defs/State"},"count":{"type":["integer","null"],"minimum":1}},"required":["state","count"],"additionalProperties":false}},"type":"object","properties":{"entries":{"type":"array","items":{"$ref":"#/$defs/Entry"},"minItems":1}},"required":["entries"],"additionalProperties":false}"##
+priv const PROFILE_OUTPUT_SCHEMA: str = r##"{"$defs":{"State":{"type":"string","enum":["done"]}},"type":"object","properties":{"state":{"$ref":"#/$defs/State"},"count":{"type":["integer","null"]}},"required":["state","count"],"additionalProperties":false}"##
+
+priv fn profile_page() -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"observe\",\"inputSchema\":$PROFILE_INPUT_SCHEMA,\"outputSchema\":$PROFILE_OUTPUT_SCHEMA},{\"name\":\"existing\",\"inputSchema\":$FIXTURE_SCHEMA}]}}"
+}
+
+priv fn profile_invocation(installation: Installation) -> Invocation {
+    let invocation = fixture_invocation(installation)
+    invocation.tool.input_schema_sha256 = identity.sha256(PROFILE_INPUT_SCHEMA)
+    invocation.tool.output_schema_sha256 = identity.sha256(PROFILE_OUTPUT_SCHEMA)
+    invocation.arguments = r#"{"entries":[{"state":"ready","count":null}]}"#
+    move invocation
+}
+
+test "local profile runs beside existing tools and checks the approved output definitions" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let reply = r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"state":"done","count":null}}}"#
+        let installation = fixture_installation(profile_page(), reply)?
+        let .Discovered { catalog } = inspect(installation) else { assert false; return }
+        assert catalog.tools.len() == 2
+        let invocation = profile_invocation(installation)
+        assert catalog.tools[0].identity == invocation.tool
+        let .Observed { observation } = invoke(installation, invocation) else { assert false; return }
+        assert observation.result.contains("done")
+        for invalid in [
+            r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"state":"ready","count":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"state":"done"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"state":"done","count":"wrong"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"content":[]}}"#
+        ] {
+            let installation = fixture_installation(profile_page(), invalid)?
+            let .Blocked { failure } = invoke(installation, profile_invocation(installation)) else { assert false; return }
+            assert failure.kind == .InvalidResult && failure.execution == .MayHaveRun
+        }
+    }
+}
+
+test "invalid input through a named definition stops before tool dispatch" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let installation = fixture_installation(profile_page(), FIXTURE_SUCCESS)?
+        let invocation = profile_invocation(installation)
+        invocation.arguments = r#"{"entries":[{"state":"other","count":null}]}"#
+        let .Blocked { failure } = invoke(installation, invocation) else { assert false; return }
+        assert failure.kind == .InvalidArguments && failure.execution == .NotStarted
+    }
+}
+
+test "structured results stop at the cumulative reference validation limit after dispatch" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let definitions = r#""n0":{"type":"integer"}"#
+        for n in 1..8 { definitions.push(",\"n$n\":{\"\\u0024ref\":\"#/\\u0024defs/n${n - 1}\"}") }
+        let schema = "{\"\\u0024defs\":{$definitions},\"type\":\"object\",\"properties\":{\"values\":{\"type\":\"array\",\"items\":{\"\\u0024ref\":\"#/\\u0024defs/n7\"}}},\"additionalProperties\":false}"
+        let page = profile_page().replace(PROFILE_OUTPUT_SCHEMA, schema)
+        let values = "0"
+        for _ in 1..910 { values.push(",0") }
+        for extra in ["", ",0"] {
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[],\"structuredContent\":{\"values\":[$values$extra]}}}"
+            let installation = fixture_installation(page, reply)?
+            let invocation = profile_invocation(installation)
+            invocation.tool.output_schema_sha256 = identity.sha256(schema)
+            let outcome = invoke(installation, invocation)
+            if extra.is_empty() {
+                assert outcome is .Observed { .. }
+            } else {
+                let .Blocked { failure } = outcome else { assert false; return }
+                assert failure.kind == .InvalidResult && failure.execution == .MayHaveRun
+                assert failure.message.contains("effort limit")
+            }
+        }
+    }
+}
+
+test "unsupported local profile entry discards a mixed catalog" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for unsupported in [
+            r##"{"$defs":{"unused":{"$ref":"#/$defs/unused"}},"type":"string"}"##,
+            r##"{"$defs":{"Choice":{"type":"string","enum":["ok",1]}},"$ref":"#/$defs/Choice"}"##,
+            r##"{"$ref":"https://example.invalid/schema"}"##
+        ] {
+            let page = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"existing\",\"inputSchema\":$FIXTURE_SCHEMA},{\"name\":\"unsupported\",\"inputSchema\":$unsupported}]}}"
+            let installation = fixture_installation(page, FIXTURE_SUCCESS)?
+            let .Blocked { failure } = inspect(installation) else { assert false; return }
+            assert failure.kind == .UnsupportedSchema && failure.execution == .NotStarted
+        }
+    }
+}
