@@ -181,7 +181,7 @@ priv fn application_journal(project: ProjectFiles, root: str, recovery: str, cha
     }
 }
 
-priv fn apply_project_changes(project: ProjectFiles, root: str, recovery: str, changes: Vec<domain.Change>, record: str)
+priv fn prepare_recovery(project: ProjectFiles, recovery: str, changes: Vec<domain.Change>, record: str)
     needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
     if !record.is_empty() {
@@ -199,9 +199,33 @@ priv fn apply_project_changes(project: ProjectFiles, root: str, recovery: str, c
     let after = project.stage_trial(recovery, changes)?
     let dir = open_root(recovery)?
     defer std.os.DirFd.close_quiet(move dir)
-    create_at(dir, "copies.json", std.json.encode(CopyLocations { before, after }))?
+    let copies = std.json.encode(CopyLocations { before, after })
+    create_at(dir, "copies.json", copies)?
     dir.sync()?
+    if read_application_file(dir, "copies.json")? != copies { refuse("recovery copy locations changed during preparation")? }
+}
+
+priv fn begin_application(dir: std.os.DirFd, project: ProjectFiles, journal: ApplyJournal, changes: Vec<domain.Change>, record: str)
+    -> std.os.Fd needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    prepare_recovery(project, journal.recovery, changes, record) catch {
+        std.os.Errno { code } => fail Refused { message: "cannot prepare recovery copies ($code). No project changes were made" },
+        _ => ?
+    }
+    project.confirm_changes(journal.root, changes)?
+    create_application_marker(dir, std.json.encode(journal)) catch {
+        std.os.Errno { code } => {
+            fail Refused { message: "cannot acquire the save marker ($code). Inspect ${journal.root}/$APPLY_MARKER before retrying" }
+        },
+        _ => ?
+    }
+}
+
+priv fn apply_project_changes(project: ProjectFiles, root: str, recovery: str, changes: Vec<domain.Change>)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
     project.confirm_changes(root, changes)?
+    preflight_destinations(root, changes)?
     for change in changes {
         confirm_application_marker(project, root, recovery, changes)?
         guarded_replace(root, change)?
@@ -238,18 +262,12 @@ pub fn ProjectFiles.apply_reviewed_with_record(project: ProjectFiles, root: str,
     }
     let recovery = fresh_directory(scratch)?
     let journal = application_journal(project, root, recovery, changes)?
-    let lock = create_application_marker(dir, std.json.encode(journal)) catch {
-        std.os.Errno { code } => {
-            fail Refused { message: "cannot acquire the save marker ($code). Inspect $root/$APPLY_MARKER before retrying" }
-        }
-    }
+    let lock = begin_application(dir, project, journal, changes, record)?
     defer std.os.close_quiet(move lock)
     try {
         dir.sync()?
-        apply_project_changes(project, root, recovery, changes, record)?
-        if read_application_file(dir, APPLY_MARKER)? != std.json.encode(journal) { refuse("application marker changed before completion")? }
-        dir.unlink_at(APPLY_MARKER, 0)?
-        dir.sync()?
+        apply_project_changes(project, root, recovery, changes)?
+        finish_application(dir, lock, std.json.encode(journal))?
     } catch {
         Refused { message } => fail Refused { message: "$message. Save unresolved. Inspect $recovery before retrying" },
         std.os.Errno { code } => fail Refused { message: "save I/O failure ($code). Save unresolved. Inspect $recovery before retrying" }
@@ -283,21 +301,62 @@ pub fn ProjectFiles.rollback_reviewed(project: ProjectFiles, root: str, changes:
         guarded_replace(root, domain.Change { path: change.path.clone(), before: change.after.clone(), after: change.before.clone() })?
     }
     project.confirm_current(root)?
-    if read_application_file(dir, APPLY_MARKER)? != text { refuse("application recovery marker changed")? }
+    finish_application(dir, lock, text)?
+}
+
+priv fn marker_stage(text: str) -> str { ".dyot-marker-${identity.sha256(text)}" }
+
+priv fn confirm_marker_links(dir: std.os.DirFd, stat: std.sys.CStat, text: str)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    if (std.sys.stat_mode(stat).to_u32() & 61440) != 32768 { refuse("application marker must be a regular file")? }
+    if std.sys.stat_meta(stat) != std.sys.stat_meta(dir.fstatat(APPLY_MARKER, std.os.AT_SYMLINK_NOFOLLOW)?) {
+        refuse("application marker identity changed")?
+    }
+    if std.sys.stat_nlink(stat) == 1 { return }
+    let stage = marker_stage(text)
+    if std.sys.stat_nlink(stat) != 2 || !has_entry(dir, stage)? ||
+        std.sys.stat_meta(stat) != std.sys.stat_meta(dir.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?) {
+        refuse("application marker has an unrelated hard link")?
+    }
+}
+
+priv fn finish_application(dir: std.os.DirFd, lock: std.os.Fd, text: str)
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
+{
+    if read_application_file(dir, APPLY_MARKER)? != text { refuse("application marker changed before completion")? }
+    let stat = lock.fstat()?
+    confirm_marker_links(dir, stat, text)?
+    if std.sys.stat_nlink(stat) == 2 { dir.unlink_at(marker_stage(text), 0)? }
     dir.unlink_at(APPLY_MARKER, 0)?
     dir.sync()?
 }
 
 priv fn create_application_marker(dir: std.os.DirFd, text: str) -> std.os.Fd
-    needs { std.os.Libc } fails { std.os.Errno }
+    needs { std.os.Libc } fails { Refused, std.os.Errno }
 {
+    let stage = marker_stage(text)
     let flags = std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
-    let fd = dir.open_at_bytes(std.bytes.of_str(APPLY_MARKER), flags, 384)?
+    let fd = dir.open_at_bytes(std.bytes.of_str(stage), flags, 384)?
     try {
         std.os.flock(fd, .ExclusiveNonBlocking)?
         std.os.write_all(fd, std.bytes.of_str(text))?
         std.os.sync(fd)?
-    } catch { error => { std.os.close_quiet(move fd); fail error } }
+        if read_application_file(dir, stage)? != text { refuse("prepared save marker differs from the journal")? }
+        dir.link_at_bytes(std.bytes.of_str(stage), dir, std.bytes.of_str(APPLY_MARKER), 0)?
+        confirm_marker_links(dir, fd.fstat()?, text)?
+        dir.unlink_at(stage, 0)?
+    } catch { error => {
+        let removed: Option<()> = try {
+            if std.sys.stat_meta(fd.fstat()?) != std.sys.stat_meta(dir.fstatat(stage, std.os.AT_SYMLINK_NOFOLLOW)?) {
+                refuse("save marker stage identity changed")?
+            }
+            dir.unlink_at(stage, 0)?
+        }
+        std.os.close_quiet(move fd)
+        if removed.is_none() { refuse("cannot confirm save marker cleanup. Inspect $stage and $APPLY_MARKER before retrying")? }
+        fail error
+    } }
     move fd
 }
 
@@ -306,14 +365,8 @@ priv fn lock_application_marker(dir: std.os.DirFd) -> std.os.Fd
 {
     let fd = dir.open_at_bytes(std.bytes.of_str(APPLY_MARKER), std.os.O_RDWR | std.os.O_CLOEXEC | std.os.O_NONBLOCK | std.os.o_nofollow(), 0)?
     try {
-        let stat = fd.fstat()?
-        if (std.sys.stat_mode(stat).to_u32() & 61440) != 32768 || std.sys.stat_nlink(stat) != 1 {
-            refuse("application marker must be a regular file without hard links")?
-        }
         std.os.flock(fd, .ExclusiveNonBlocking)?
-        if std.sys.stat_meta(fd.fstat()?) != std.sys.stat_meta(dir.fstatat(APPLY_MARKER, std.os.AT_SYMLINK_NOFOLLOW)?) {
-            refuse("application marker identity changed while acquiring the lock")?
-        }
+        confirm_marker_links(dir, fd.fstat()?, read_application_file(dir, APPLY_MARKER)?)?
     } catch { error => { std.os.close_quiet(move fd); fail error } }
     move fd
 }

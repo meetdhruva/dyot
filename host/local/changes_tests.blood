@@ -164,11 +164,11 @@ test "restart recovery validates the approved digest copies and active writer lo
         let dir = open_root(root)?
         defer std.os.DirFd.close_quiet(move dir)
         {
-        let lock = create_application_marker(dir, std.json.encode(journal))?
+        let lock = begin_application(dir, project, journal, changes, "{\"approved\":true}")?
         defer std.os.close_quiet(move lock)
         let inactive: Option<()> = try require_idle_project(root)
         assert inactive.is_none()
-        apply_project_changes(project, root, recovery, changes, "{\"approved\":true}")?
+        apply_project_changes(project, root, recovery, changes)?
         let blocked: Option<()> = try project.rollback_reviewed(root, changes)
         assert blocked.is_none()
         assert read_source(root, "rule.blood", 1024)? == changes[0].after
@@ -249,6 +249,81 @@ test "trial confirmation refuses a source replaced by a hard link" {
         let refused: Option<()> = try project.confirm_trial(copy, [])
         assert refused.is_none()
         project.confirm_current(root)?
+    }
+}
+
+test "incomplete recovery materials never mark an unchanged project as pending" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-incomplete")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-incomplete-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project)]
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        for name in ["review.json", "copies.json"] {
+            let recovery = fresh_directory(scratch)?
+            let retained = open_root(recovery)?
+            defer std.os.DirFd.close_quiet(move retained)
+            create_at(retained, name, "unavailable")?
+            let journal = application_journal(project, root, recovery, changes)?
+            let refused: Option<()> = try {
+                let lock = begin_application(dir, project, journal, changes, "{\"approved\":true}")?
+                std.os.close_quiet(move lock)
+            }
+            assert refused.is_none()
+            assert read_application_file(retained, name)? == "unavailable"
+            require_idle_project(root)?
+            project.confirm_current(root)?
+        }
+    }
+}
+
+test "an interrupted marker publication accepts only its own staging link" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-publish")?
+        defer std.os.remove_all(root)?
+        let scratch = std.os.temp_dir(changes_test_parent()?, "change-publish-scratch")?
+        defer std.os.remove_all(scratch)?
+        let project = changes_project(root)?
+        let changes: Vec<domain.Change> = [changed_rule(project)]
+        let recovery = fresh_directory(scratch)?
+        let text = std.json.encode(application_journal(project, root, recovery, changes)?)
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        create_at(dir, APPLY_MARKER, text)?
+        dir.link_at_bytes(std.bytes.of_str(APPLY_MARKER), dir, std.bytes.of_str("other.json"), 0)?
+        let blocked: Option<str> = try recover_reviewed(root, changes, project.manifest().digest())
+        assert blocked.is_none()
+        assert read_application_file(dir, "other.json")? == text
+        assert has_entry(dir, APPLY_MARKER)?
+        dir.unlink_at("other.json", 0)?
+        let stage = marker_stage(text)
+        dir.link_at_bytes(std.bytes.of_str(APPLY_MARKER), dir, std.bytes.of_str(stage), 0)?
+        assert recover_reviewed(root, changes, project.manifest().digest())? == recovery
+        assert !has_entry(dir, APPLY_MARKER)?
+        assert !has_entry(dir, stage)?
+        project.confirm_current(root)?
+    }
+}
+
+test "a second marker publisher cannot overwrite the first save" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(changes_test_parent()?, "change-publisher")?
+        defer std.os.remove_all(root)?
+        let dir = open_root(root)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let first = create_application_marker(dir, "first")?
+        defer std.os.close_quiet(move first)
+        let second: Option<()> = try {
+            let lock = create_application_marker(dir, "second")?
+            std.os.close_quiet(move lock)
+        }
+        assert second.is_none()
+        assert read_application_file(dir, APPLY_MARKER)? == "first"
+        let stage = marker_stage("second")
+        assert !has_entry(dir, stage)?
     }
 }
 
