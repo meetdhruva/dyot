@@ -136,3 +136,19 @@ test "standard input accepts one reviewed proposal across several reads" {
         assert invalid.is_none()
     }
 }
+
+test "headless failed replies distinguish unknown usage from reported output overflow" {
+    let selection = hosted.resolve(hosted.Preferences { provider: "opencode-go" })?
+    let unknown = rejected_hosted_completion(selection, .MalformedReply, true)?
+    let .Some(missing) = unknown.interruption else { assert false; return }
+    assert missing.kind == .UnknownUsage && missing.diagnostic.contains("Incomplete provider reply") && unknown.content.is_empty()
+    assert unknown.prompt_tokens == 0 && unknown.output_tokens == 0
+    assert unknown.model == selection.model_id() && unknown.route.is_some()
+    let known = rejected_hosted_completion(selection, .OutputLimitExceeded { limit: 16, prompt_tokens: 9, output_tokens: 17 }, true)?
+    let .Some(excess) = known.interruption else { assert false; return }
+    assert excess.kind == .OutputLimit && excess.diagnostic.contains("16 token") && known.content.is_empty()
+    assert known.prompt_tokens == 9 && known.output_tokens == 17
+    for reason in [hosted.Error.MalformedReply, .OutputLimitExceeded { limit: 16, prompt_tokens: 9, output_tokens: 17 }] {
+        assert (try rejected_hosted_completion(selection, reason, false)).is_err()
+    }
+}

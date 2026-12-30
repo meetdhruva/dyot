@@ -18,9 +18,15 @@ pub struct Task {
     source: str
 }
 
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModelFailure { UnknownUsage, OutputLimit }
+
+pub struct ModelInterruption { kind: ModelFailure, diagnostic: str }
+
 pub struct Completion {
     model: str
     content: str
+    interruption: Option<ModelInterruption> = .None
     prompt_tokens: u64
     output_tokens: u64
     route: Option<Attribution> = .None

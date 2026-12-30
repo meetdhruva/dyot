@@ -208,7 +208,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
             serve_model_options(options, session)?
             return 0
         }
-        provide { HostedModel(session, .SingleFile, false) } {
+        provide { HostedModel(session, .SingleFile) } {
             request_proposal(options, prepared)?
         }
     }

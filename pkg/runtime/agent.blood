@@ -28,6 +28,8 @@ pub struct AgentResult {
     output_tokens: u64
     @std.Json(omit_empty)
     route: Option<Attribution> = .None
+    @std.Json(omit_empty)
+    model_failure: Option<ModelFailure> = .None
     context: ContextAccounting = ContextAccounting {}
     @std.Json(omit_empty)
     diagnosis: Option<Diagnosis> = .None
@@ -141,6 +143,20 @@ priv fn investigate_context(instruction: str, project: identity.ProjectInputs, r
         result.route = completion.route.clone()
         result.prompt_tokens = result.prompt_tokens.checked_add(completion.prompt_tokens) catch { std.Overflow { .. } => fail Rejected { message: "prompt token counts overflow" } }
         result.output_tokens = result.output_tokens.checked_add(completion.output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "output token counts overflow" } }
+        if completion.interruption is .Some(issue) {
+            result.status = "blocked"
+            let accounting = match issue.kind {
+                .UnknownUsage => "Token counters cover known replies only. Final usage is unknown.",
+                .OutputLimit => "Token counters include its reported usage."
+            }
+            result.summary = "${issue.diagnostic} $accounting"
+            result.model_failure = .Some(issue.kind)
+            result.changes = []
+            result.tests = ""
+            result.evidence = ""
+            result.context = context.accounting
+            return move result
+        }
         let total = result.prompt_tokens.checked_add(result.output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "total token counts overflow" } }
         if total > MAX_AGENT_TOKENS { result.status = "blocked"; result.evidence = ""; result.summary = "Reported token limit exceeded. No action dispatched"; break }
         let prepared = prepare_agent_action(completion.content) catch {

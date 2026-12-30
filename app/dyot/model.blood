@@ -80,7 +80,7 @@ priv fn transport_error(reason: inferencehttp.Error) -> str {
 }
 
 @derive(Copy)
-priv enum TaskMode { SingleFile, Investigation }
+priv enum TaskMode { SingleFile, Investigation { observe: bool, report_failure: bool } }
 
 priv fn model_attribution(selection: hosted.Selection) -> runtime.Attribution {
     runtime.Attribution {
@@ -104,20 +104,49 @@ priv fn model_completion(selection: hosted.Selection, reply: hosted.Reply) -> ru
     }
 }
 
-layer HostedModel(session: inferencehttp.Session, mode: TaskMode, observe: bool): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
+priv fn hosted_request_error(reason: hosted.Error) -> str {
+    match reason {
+        .InvalidRequest => "Cannot prepare the provider request.",
+        .MalformedReply => "Incomplete provider reply. Check the requested model, stop reason and usage.",
+        .Limit => "Provider input or response exceeded its size limit.",
+        .Upstream => "Provider returned an error. No retry was made.",
+        .UsageOverflow => "Reported token counts exceed the supported limit.",
+        .OutputLimitExceeded { limit, prompt_tokens, output_tokens } => "Reply exceeded the $limit token output limit. Model reported $prompt_tokens input and $output_tokens output tokens.",
+    }
+}
+
+priv fn failed_model_completion(selection: hosted.Selection, kind: runtime.ModelFailure, diagnostic: str, prompt_tokens: u64 = 0, output_tokens: u64 = 0) -> runtime.Completion {
+    runtime.Completion {
+        model: selection.model_id(), content: "", prompt_tokens, output_tokens
+        route: .Some(model_attribution(selection)), interruption: .Some(runtime.ModelInterruption { kind, diagnostic: diagnostic.clone() })
+    }
+}
+
+priv fn rejected_hosted_completion(selection: hosted.Selection, reason: hosted.Error, report_failure: bool) -> runtime.Completion fails { runtime.Rejected } {
+    if !report_failure { fail runtime.Rejected { message: hosted_request_error(reason) } }
+    if reason is .OutputLimitExceeded { prompt_tokens, output_tokens, .. } {
+        return failed_model_completion(selection, .OutputLimit, hosted_request_error(reason), prompt_tokens, output_tokens)
+    }
+    failed_model_completion(selection, .UnknownUsage, hosted_request_error(reason))
+}
+
+layer HostedModel(session: inferencehttp.Session, mode: TaskMode): runtime.Model needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock } {
     fn complete(request: str) -> runtime.Completion fails { runtime.Rejected } {
-        let prompt = match mode { .SingleFile => runtime.system_prompt(), .Investigation => runtime.observation_system_prompt(observe) }
-        let schema = match mode { .SingleFile => runtime.EDIT_SCHEMA, .Investigation => runtime.observation_action_schema(observe) }
+        let (prompt, schema, report_failure) = match mode {
+            .SingleFile => (runtime.system_prompt(), runtime.EDIT_SCHEMA, false),
+            .Investigation { observe, report_failure } => (runtime.observation_system_prompt(observe), runtime.observation_action_schema(observe), report_failure)
+        }
         let reply = session.complete(prompt, request, schema) catch {
-            hosted.Error.InvalidRequest => fail runtime.Rejected { message: "Cannot prepare the provider request." },
-            hosted.Error.MalformedReply => fail runtime.Rejected { message: "Incomplete provider reply. Check the requested model, stop reason and usage." },
-            hosted.Error.Limit => fail runtime.Rejected { message: "Provider input or response exceeded its size limit." },
-            hosted.Error.Upstream => fail runtime.Rejected { message: "Provider returned an error. No retry was made." },
-            hosted.Error.UsageOverflow => fail runtime.Rejected { message: "Reported token counts exceed the supported limit." },
-            hosted.Error.OutputLimitExceeded { limit, prompt_tokens, output_tokens } => fail runtime.Rejected {
-                message: "Reply exceeded the $limit token output limit. Model reported $prompt_tokens input and $output_tokens output tokens."
-            },
-            reason => fail runtime.Rejected { message: transport_error(reason) }
+            hosted.Error.InvalidRequest => return rejected_hosted_completion(session.selection(), .InvalidRequest, report_failure)?,
+            hosted.Error.MalformedReply => return rejected_hosted_completion(session.selection(), .MalformedReply, report_failure)?,
+            hosted.Error.Limit => return rejected_hosted_completion(session.selection(), .Limit, report_failure)?,
+            hosted.Error.Upstream => return rejected_hosted_completion(session.selection(), .Upstream, report_failure)?,
+            hosted.Error.UsageOverflow => return rejected_hosted_completion(session.selection(), .UsageOverflow, report_failure)?,
+            hosted.Error.OutputLimitExceeded { limit, prompt_tokens, output_tokens } => return rejected_hosted_completion(session.selection(), .OutputLimitExceeded { limit, prompt_tokens, output_tokens }, report_failure)?,
+            reason => {
+                if report_failure { return failed_model_completion(session.selection(), .UnknownUsage, transport_error(reason)) }
+                fail runtime.Rejected { message: transport_error(reason) }
+            }
         }
         model_completion(session.selection(), reply)
     }
