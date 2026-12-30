@@ -1,5 +1,20 @@
 namespace acp
 
+pub const PREVIEW_TITLE: str = "Preview proposed changes to saved files"
+
+priv fn Adapter.next_tool_id(mut adapter: Adapter) -> str {
+    adapter.read_sequence += 1
+    "dyot-${adapter.tool_stream}${adapter.read_sequence}"
+}
+
+pub fn Adapter.preview_changes(mut adapter: Adapter, content_json: str) -> Option<str> {
+    if adapter.phase != .Prompting || adapter.reads_enabled || adapter.pending_permission.is_some() || adapter.pending_read.is_some() || adapter.active_tool.is_some() { return .None }
+    let tool_id = adapter.next_tool_id()
+    let update = encode_session_update(adapter.session_id, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":${std.json.encode(tool_id)},\"title\":${std.json.encode(PREVIEW_TITLE)},\"kind\":\"other\",\"status\":\"completed\",\"content\":$content_json}")
+    if update.len() > MAX_FRAME_BYTES { return .None }
+    .Some(move update)
+}
+
 pub struct PermissionRequest { update: str, request: str }
 
 @derive(Copy)
@@ -15,9 +30,8 @@ pub fn Adapter.request_observation_permission(mut adapter: Adapter, content_json
 
 priv fn Adapter.request_named_permission(mut adapter: Adapter, content_json: str, title: str, kind: str) -> Option<PermissionRequest> {
     if adapter.phase != .Prompting || adapter.pending_permission.is_some() || adapter.pending_read.is_some() || adapter.active_tool.is_some() { return .None }
-    adapter.read_sequence += 1
+    let tool_id = adapter.next_tool_id()
     let id = Id.Text("dyot-permission-${adapter.read_sequence}")
-    let tool_id = "dyot-${adapter.tool_stream}${adapter.read_sequence}"
     let fields = "\"toolCallId\":${std.json.encode(tool_id)},\"title\":${std.json.encode(title)},\"kind\":${std.json.encode(kind)},\"status\":\"pending\",\"content\":$content_json"
     let update = encode_session_update(adapter.session_id, "{\"sessionUpdate\":\"tool_call\",$fields}")
     let request = "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${std.json.encode(adapter.session_id)},\"toolCall\":{$fields},\"options\":[{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"reject_once\",\"name\":\"Decline\",\"kind\":\"reject_once\"}]}}"

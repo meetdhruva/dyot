@@ -187,6 +187,13 @@ test "missing editor reads and invalid reviews withhold writes" {
         assert !approve_answer("/tmp/project", mut adapter, "session-1", review_answer(), mut reader, mut poller)?
         let output = std.sys.Stdio.Capture.stdout_text()?
         assert output.contains("must support fs/read_text_file")
+        assert output.contains("Preview only") && output.contains("No saved changes were applied")
+        assert output.contains(acp.PREVIEW_TITLE) && output.contains("\"kind\":\"other\"")
+        assert output.contains("\"oldText\":\"first saved\",\"newText\":\"first changed\"")
+        assert output.contains("\"oldText\":\"second saved\",\"newText\":\"second changed\"")
+        assert output.contains("\"status\":\"completed\"") && !output.contains("\"status\":\"pending\"")
+        assert !output.contains("\"method\":\"fs/read_text_file\"") && !output.contains("opaque-private-payload")
+        assert adapter.phase == .Idle && adapter.active_tool.is_none()
         assert !output.contains("session/request_permission")
     }
 }

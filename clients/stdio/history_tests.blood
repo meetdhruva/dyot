@@ -283,3 +283,29 @@ test "history rejects missing duplicate and unrelated tool outcomes before repla
         assert (try preflight(record, "saved", "/tmp/project")).is_err()
     }
 }
+
+test "a read only preview replays its exact diff without a permission or a save" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, std.sys.Clock.Test, std.tasks.PoolTasks, FixtureHistory("complete"), NeverApply } {
+        let context = fixture_context()
+        provide { RecordedDelivery(context) } {
+            let adapter = review_adapter()
+            adapter.session_id = "saved"
+            adapter.reads_enabled = false
+            let reader = Reader.new()
+            let poller = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poller)?
+            assert !approve_answer("/tmp/project", mut adapter, "saved", review_answer(), mut reader, mut poller)?
+            let record = HistoryRecord { context, complete: true, updates: [] }
+            let prefix = "recorded "
+            for line in std.sys.Stdio.Capture.stderr_text()?.lines() {
+                if line.starts_with(prefix) { record.updates.push(HistoryItem { session_update: line[prefix.len()..].clone() }) }
+            }
+            assert record.updates.len() == 3
+            assert record.updates[1].session_update.contains(acp.PREVIEW_TITLE)
+            assert record.updates[1].session_update.contains("first changed")
+            assert record.updates[2].session_update.contains("No saved changes were applied")
+            preflight(record, "saved", "/tmp/project")?
+            assert !std.sys.Stdio.Capture.stdout_text()?.contains("session/request_permission")
+        }
+    }
+}

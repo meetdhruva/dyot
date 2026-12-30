@@ -87,10 +87,6 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
         stop_review(mut adapter, session_id, "The proposed review is invalid.", answer.usage)?
         return false
     }
-    if !adapter.reads_enabled {
-        stop_review(mut adapter, session_id, "The editor must support fs/read_text_file to review saved-file changes.", answer.usage)?
-        return false
-    }
     let shown: Vec<domain.Change> = []
     for change in review.changes { shown.push(domain.Change { path: change.path.clone(), before: change.before.clone(), after: change.after.clone() }) }
     runtime.validate_publication_changes(review.payload, root, shown) catch {
@@ -104,6 +100,16 @@ priv fn approve_project_answer(root: str, mut adapter: acp.Adapter, session_id: 
             stop_review(mut adapter, session_id, "The publication review is invalid.", answer.usage)?
             return false
         }
+    }
+    if !adapter.reads_enabled {
+        let .Some(preview) = adapter.preview_changes(content) else {
+            stop_review(mut adapter, session_id, "The saved-file preview is unavailable. Inspect the local review.", answer.usage)?
+            return false
+        }
+        if !answer.text.is_empty() { Delivery.write(acp.encode_text_update(session_id, answer.text))? }
+        Delivery.write(preview)?
+        stop_review(mut adapter, session_id, "Preview only. The editor must support fs/read_text_file to compare unsaved buffers before a save.", answer.usage)?
+        return false
     }
     let .Ok(owner) = domain.Publication.new(binding, true) else {
         stop_review(mut adapter, session_id, "The publication binding is invalid.", answer.usage)?

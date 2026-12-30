@@ -107,7 +107,9 @@ priv fn valid_replay(item: HistoryItem, mut tools: ReplayTools) -> bool {
         if id.is_empty() || id.len() > 255 || node.get("options").is_some() { return false }
         let status = acp.get_string(node, "status")
         if kind == .Some("tool_call") {
-            return status == .Some("pending") && tools.started.insert(id.clone())
+            if !tools.started.insert(id.clone()) { return false }
+            if status == .Some("pending") { return true }
+            return status == .Some("completed") && acp.get_string(node, "kind") == .Some("other") && acp.get_string(node, "title") == .Some(acp.PREVIEW_TITLE) && tools.ended.insert(id.clone())
         }
         return (status == .Some("completed") || status == .Some("failed")) && tools.started.contains(id) && tools.ended.insert(id.clone())
     }
