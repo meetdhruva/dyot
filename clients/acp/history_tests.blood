@@ -56,11 +56,24 @@ test "restoring a model selection validates its original protocol menu" {
     assert adapter.restore_model(.Some(chosen.clone())) && adapter.model_choice() == .Some(chosen.clone())
     assert !adapter.restore_model(.Some(ModelChoice { model: "missing", thinking: "low" }))
     assert !adapter.restore_model(.Some(ModelChoice { model: "vendor/b@v2", thinking: "high" }))
-    assert !adapter.restore_model(.None) && adapter.model_choice() == .Some(chosen.clone())
+    assert adapter.model_choice() == .Some(chosen.clone())
+    assert adapter.restore_model(.None) && adapter.model_choice() == .Some(model_menu().current)
     let plain = opened()
-    assert plain.restore_model(.None) && !plain.restore_model(.Some(chosen.clone()))
+    assert plain.restore_model(.None) && plain.restore_model(.Some(chosen.clone()))
+    assert plain.model_choice().is_none()
 }
 
+
+test "new editor sessions reset the previous model to the launch selection" {
+    let .Some(adapter) = Adapter.with_history(.Some(model_menu())) else { assert false; return }
+    let _ = adapter.accept(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":1}}"#)
+    let start = r#"{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/work","mcpServers":[]}}"#
+    assert adapter.accept(start) is .NewSession { .. }
+    assert adapter.open_session("first").is_some()
+    assert adapter.restore_model(.Some(ModelChoice { model: "vendor/b@v2", thinking: "low" }))
+    assert adapter.accept(start) is .NewSession { .. }
+    assert adapter.model_choice() == .Some(model_menu().current)
+}
 
 test "resume accepts the schema default empty server list while load requires it" {
     let adapter = history_adapter()

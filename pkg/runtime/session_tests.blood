@@ -37,6 +37,13 @@ test "a decision commits the exact pending review and a stop cannot erase a disp
     assert (try advance_session(observed, .Confirmed { saved: digest.clone(), verified: digest.clone() })).is_err()
     let confirmed = advance_session(observed, .Confirmed { saved: receipt.clone(), verified: identity.sha256("confirmed") })?
     assert confirmed.stopped && confirmed.status == "verified"
+    let followup = SessionRequest {
+        kind: .Investigate, scope: "scope", objective_id: "objective", expected_revision: observed.revision
+        input_sha256: identity.sha256("followup"), request_id: "followup", task: "Continue"
+        route: "work", project_sha256: observed.candidate_sha256.clone()
+    }
+    assert (try admit_request(scope_fixture(), followup, .Some(observed.clone()), fresh)).is_err()
+    assert admit_request(scope_fixture(), followup, .Some(confirmed.clone()), fresh)?.revision == confirmed.revision + 1
     let declined = advance_session(ready, .Decline(proposal.approval_sha256.clone()))?
     assert (try admit_request(scope_fixture(), request, .Some(declined.clone()), fresh)).is_err()
     request.approval = identity.sha256("other")
@@ -57,7 +64,11 @@ test "read-only work cannot turn into a save or inherit a new grant on continuat
         input_sha256: identity.sha256("second"), request_id: "second", task: "Continue"
         route: "other", project_sha256: original.baseline_sha256.clone()
     }
-    assert (try admit_request(scope_fixture(), request, .Some(original.clone()), fresh)).is_err()
+    let inherited = admit_request(scope_fixture(), request, .Some(original.clone()), fresh)?
+    assert inherited.read_only && inherited.revision == 2
+    assert (try advance_session(inherited, .Activity("patch"))).is_err()
+    assert (try advance_session(inherited, .Activity("check"))).is_err()
+    assert (try advance_session(inherited, .Offer { review: offer.clone(), digest: identity.sha256(std.json.encode(offer)) })).is_err()
     request.read_only = true
     let next = admit_request(scope_fixture(), request, .Some(original.clone()), fresh)?
     assert next.read_only && next.review_sha256.is_empty() && next.route == "other"

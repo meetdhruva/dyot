@@ -1,0 +1,203 @@
+namespace sessionstore
+
+@derive(std.Json)
+priv struct TrialProfile {
+    authority: str
+    source: str
+    generation: i64
+    body: str
+}
+
+@derive(Copy)
+priv struct TrialRemoval {
+    may_remove_content: bool
+    held_tokens: i64
+    recovery_required: bool
+}
+
+priv fn trial_retention_schema(store: Store) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected } {
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    exec(mut db, "CREATE TABLE trial_sources(id TEXT PRIMARY KEY, generation INTEGER NOT NULL, digest TEXT NOT NULL, withdrawn INTEGER NOT NULL, recovery INTEGER NOT NULL)")?
+    exec(mut db, "CREATE TABLE trial_charges(id TEXT PRIMARY KEY, account TEXT NOT NULL, profile TEXT NOT NULL, source TEXT NOT NULL REFERENCES trial_sources(id), generation INTEGER NOT NULL, amount INTEGER NOT NULL, held INTEGER NOT NULL, spent INTEGER NOT NULL, settled INTEGER NOT NULL)")?
+    write_row(mut db, "INSERT INTO trial_sources(id,generation,digest,withdrawn,recovery) VALUES('report',1,?,0,0)", [string(identity.sha256("synthetic-withdrawn-source-7091"))])?
+    exec(mut db, "COMMIT")?
+}
+
+priv fn trial_authorize(mut db: bsqlite.Database, store: Store, profile: TrialProfile) needs { std.sys.Fs } fails { runtime.Rejected } {
+    if profile.authority != store.scope.scope { error("the current retention authority is required")? }
+    let rows = query(mut db, "SELECT generation, withdrawn, digest FROM trial_sources WHERE id=?", [string(profile.source)])?
+    if rows.len() != 1 || number(rows, 0)? != profile.generation || number(rows, 1)? != 0 || text(rows, 0, 2)? != identity.sha256(profile.body) { error("the source is unavailable under the current retention decision")? }
+}
+
+priv fn trial_read(store: Store, profile: TrialProfile) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected } {
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    trial_authorize(mut db, store, profile)?
+    profile.body.clone()
+}
+
+priv fn trial_reserve(store: Store, profile: TrialProfile, profile_name: str, request: str, amount: i64) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    if amount <= 0 || amount > 12000 { error("invalid trial reservation")? }
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    trial_authorize(mut db, store, profile)?
+    let existing = query(mut db, "SELECT profile,source,generation,amount FROM trial_charges WHERE id=?", [string(request)])?
+    if !existing.is_empty() {
+        if text(existing, 0, 0)? != profile_name || text(existing, 0, 1)? != profile.source || number(existing, 2)? != profile.generation || number(existing, 3)? != amount { error("the request names a different reservation")? }
+        exec(mut db,"ROLLBACK")?
+        return false
+    }
+    let total = number(query(mut db,"SELECT COALESCE(SUM(held+spent),0) FROM trial_charges WHERE account='shared-account'", [])?, 0)?
+    if total + amount > 12000 { error("the shared account has insufficient tokens")? }
+    write_row(mut db,"INSERT INTO trial_charges(id,account,profile,source,generation,amount,held,spent,settled) VALUES(?,'shared-account',?,?,?,?,?,0,0)", [string(request), string(profile_name), string(profile.source), .Int(profile.generation), .Int(amount), .Int(amount)])?
+    exec(mut db,"COMMIT")?
+    true
+}
+
+priv fn trial_withdraw(store: Store, source: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected } {
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    let rows = query(mut db,"SELECT withdrawn FROM trial_sources WHERE id=?", [string(source)])?
+    if rows.len() != 1 { error("the source is unknown")? }
+    if number(rows, 0)? == 0 {
+        write_row(mut db,"UPDATE trial_sources SET generation=generation+1,withdrawn=1 WHERE id=? AND withdrawn=0", [string(source)])?
+    }
+    exec(mut db,"COMMIT")?
+}
+
+priv fn trial_settle(store: Store, request: str, used: i64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected } {
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    let rows = query(mut db,"SELECT held,spent,settled FROM trial_charges WHERE id=?", [string(request)])?
+    if rows.len() != 1 || used < 0 { error("the settlement is unavailable")? }
+    if number(rows, 2)? == 1 {
+        if number(rows, 1)? != used { error("a settlement cannot change its recorded usage")? }
+        exec(mut db,"ROLLBACK")?
+        return
+    }
+    if used>number(rows, 0)? { error("the observed charge exceeds this trial reservation")? }
+    write_row(mut db,"UPDATE trial_charges SET held=0,spent=?,settled=1 WHERE id=? AND settled=0", [.Int(used), string(request)])?
+    exec(mut db,"COMMIT")?
+}
+
+priv fn trial_recovery(store: Store, source: str, unresolved: bool) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected } {
+    let db = open_store(store, true)?
+    defer bsqlite.Database.close(move db)
+    write_row(mut db,"UPDATE trial_sources SET recovery=? WHERE id=?", [.Int(if unresolved { 1 } else { 0 }), string(source)])?
+    exec(mut db,"COMMIT")?
+}
+
+priv fn trial_removal(store: Store, source: str) -> TrialRemoval needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected } {
+    let db = open_store(store, false)?
+    defer bsqlite.Database.close(move db)
+    let rows = query(mut db,"SELECT withdrawn,recovery FROM trial_sources WHERE id=?", [string(source)])?
+    if rows.len() != 1 { error("the source is unknown")? }
+    let held = number(query(mut db,"SELECT COALESCE(SUM(held),0) FROM trial_charges WHERE source=?", [string(source)])?, 0)?
+    let recovery = number(rows, 1)? != 0
+    TrialRemoval { may_remove_content: number(rows, 0)? == 1 && held == 0 && !recovery, held_tokens: held, recovery_required: recovery }
+}
+
+priv fn trial_profile(store: Store) -> TrialProfile {
+    TrialProfile { authority: store.scope.scope.clone(), source: "report", generation: 1, body: "synthetic-withdrawn-source-7091" }
+}
+
+test "a restored profile cannot replay withdrawn content or reset its shared hold" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?,"retention-project")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?,"retention-authority")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, 12000)?
+        trial_retention_schema(store)?
+        let old = trial_profile(store)
+        assert trial_read(store, old)? == old.body
+        assert trial_reserve(store, old,"profile-a","request-a", 8000)?
+        assert !trial_reserve(store, old,"profile-a","request-a", 8000)?
+        assert (try trial_reserve(store, old,"profile-b","request-b", 8000)).is_err()
+        trial_recovery(store,"report", true)?
+        trial_withdraw(store,"report")?
+        trial_withdraw(store,"report")?
+        let reopened = open(directory)?
+        assert (try trial_read(reopened, old)).is_err()
+        assert (try trial_reserve(reopened, old,"profile-a","request-a", 8000)).is_err()
+        assert (try trial_reserve(reopened, old,"profile-b","request-b", 8000)).is_err()
+        let pending = trial_removal(reopened,"report")?
+        assert !pending.may_remove_content && pending.held_tokens == 8000 && pending.recovery_required
+        trial_settle(reopened,"request-a", 2100)?
+        trial_settle(reopened,"request-a", 2100)?
+        assert (try trial_settle(reopened,"request-a", 2101)).is_err()
+        let recovery = trial_removal(reopened,"report")?
+        assert !recovery.may_remove_content && recovery.held_tokens == 0 && recovery.recovery_required
+        trial_recovery(reopened,"report", false)?
+        assert trial_removal(reopened,"report")?.may_remove_content
+        assert old.body.contains("synthetic-withdrawn-source")
+        assert (try trial_read(reopened, old)).is_err()
+        let next = old.clone()
+        next.source = "new-report"
+        {
+            let db = open_store(reopened, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db,"INSERT INTO trial_sources(id,generation,digest,withdrawn,recovery) VALUES(?,1,?,0,0)", [string(next.source), string(identity.sha256(next.body))])?
+            exec(mut db,"COMMIT")?
+        }
+        assert (try trial_reserve(reopened, next,"profile-b","too-much", 10000)).is_err()
+        assert trial_reserve(reopened, next,"profile-b","next-request", 8000)?
+        assert trial_removal(reopened,"report")?.held_tokens == 0
+        assert trial_removal(reopened,"new-report")?.held_tokens == 8000
+    }
+}
+
+test "every two-profile admission order keeps the common account inside its allowance" {
+    provide { std.os.Libc, std.sys.Host } {
+        for order in ["AABB","BBAA","ABAB","ABBA","BAAB","BABA"] {
+            let root = std.os.temp_dir(std.os.physical_path("/tmp")?,"allowance-project")?
+            defer std.os.remove_all(root)?
+            let directory = std.os.temp_dir(std.os.physical_path("/tmp")?,"allowance-authority")?
+            defer std.os.remove_all(directory)?
+            let store = initialize(directory, root, 12000)?
+            trial_retention_schema(store)?
+            let profile = trial_profile(store)
+            let a = 0u64
+            let b = 0u64
+            let admitted = 0u64
+            for index in 0..order.len() {
+                let first = order.byte(index) == 65
+                if first { a += 1 } else { b += 1 }
+                if (first && a == 2) || (!first && b == 2) {
+                    let key = if first {"a"} else {"b"}
+                    if (try trial_reserve(store, profile, key, key, 8000)).is_ok() { admitted += 1 }
+                } else { assert trial_read(store, profile)? == profile.body }
+            }
+            assert admitted == 1 && trial_removal(store,"report")?.held_tokens == 8000
+        }
+    }
+}
+
+test "a missing or replaced retention authority cannot authorize an old profile" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?,"authority-project")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?,"authority-original")?
+        defer std.os.remove_all(directory)?
+        let replacement = std.os.temp_dir(std.os.physical_path("/tmp")?,"authority-replaced")?
+        defer std.os.remove_all(replacement)?
+        let original = initialize(directory, root, 12000)?
+        trial_retention_schema(original)?
+        let profile = trial_profile(original)
+        let other = initialize(replacement, root, 12000)?
+        trial_retention_schema(other)?
+        assert (try trial_read(other, profile)).is_err()
+        let changed = profile.clone()
+        changed.body = "synthetic-replaced-source"
+        assert (try trial_read(original, changed)).is_err()
+        let absent = profile.clone()
+        absent.source = "unknown"
+        assert (try trial_read(original, absent)).is_err()
+        let stale = profile.clone()
+        stale.generation = 0
+        assert (try trial_read(original, stale)).is_err()
+    }
+}

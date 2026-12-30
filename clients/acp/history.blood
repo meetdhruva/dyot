@@ -57,11 +57,10 @@ pub fn Adapter.loaded_session(mut adapter: Adapter, session_id: str) -> Option<s
 
 
 pub fn Adapter.restore_model(mut adapter: Adapter, choice: Option<ModelChoice>) -> bool {
-    if adapter.menu.is_none() { return choice.is_none() }
-    let .Some(picked) = choice else { return false }
-    let .Some(menu) = adapter.menu else { return false }
+    let .Some(menu) = adapter.menu else { return true }
+    let .Some(initial) = adapter.launch_choice else { return false }
     let current = menu.clone()
-    current.current = picked.clone()
+    current.current = if choice is .Some(picked) { picked.clone() } else { initial.clone() }
     if !current.valid() { return false }
     adapter.menu = .Some(move current)
     true

@@ -35,6 +35,7 @@ pub struct Adapter {
     pending_read: Option<Id> = .None
     pending_permission: Option<Id> = .None
     menu: Option<ModelMenu> = .None
+    launch_choice: Option<ModelChoice> = .None
     history_enabled: bool = false
 }
 
@@ -121,9 +122,10 @@ pub fn Adapter.accept(mut adapter: Adapter, line: str) -> Event {
             return .Reply(encode_error(id, -32602, "Additional roots, system prompts and configuration options are unsupported"))
         }
         let .Some(request_id) = id else { return .Ignore }
+        if !adapter.restore_model(.None) { return .Reply(encode_error(id, -32602, "The launch model is unavailable")) }
         adapter.pending_id = .Some(request_id.clone())
         adapter.phase = .Opening
-        return .NewSession { id: request_id, cwd }
+        return .NewSession { id: request_id.clone(), cwd }
     }
     if method == "session/set_config_option" { return set_config_option(mut adapter, node, params, id) }
     if method == "session/prompt" {

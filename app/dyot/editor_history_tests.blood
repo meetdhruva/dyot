@@ -49,7 +49,12 @@ test "a durable editor turn reopens with exact visible input and the same shared
             assert shared.session_id == context.session_id && shared.model_calls == 2 && shared.status == "explanation"
             assert session_view(reopened, shared, "show", false)?.project_state == "baseline"
             assert acpstdio.History.list(.Some(root.clone()), .None)?.sessions.len() == 1
-            let next = acpstdio.History.admit(context, [.Text("Check the next boundary")], .None)?
+            let next = {
+                provide { StoredEditorHistory(store, paths, false, sessionstore.EditorAttachment {}) } {
+                    acpstdio.History.admit(context, [.Text("Check the next boundary")], .None)?
+                }
+            }
+            assert sessionstore.show(store, next.objective_id)?.read_only
             assert next.revision == context.revision + 1 && next.objective_id == context.objective_id
             assert (try acpstdio.History.authorize(context)).is_err()
             assert (try acpstdio.History.record(context, acpstdio.HistoryItem { session_update: "{}" })).is_err()

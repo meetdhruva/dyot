@@ -169,6 +169,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         return move start
     }
     if !previous.pending.is_empty() { reject("an earlier action is unresolved. Inspect it before continuing")? }
+    if previous.status == "saved_unverified" { reject("verify the saved candidate before continuing this objective")? }
     if previous.revision == MAX_SESSION_REVISION { reject("objective revision exhausted")? }
     start.session_id = previous.session_id.clone()
     start.objective_id = previous.objective_id.clone()
@@ -195,7 +196,7 @@ pub fn admit_request(scope: SessionScope, input: SessionRequest, prior: Option<S
         start.changed_files = previous.changed_files.clone()
         start.summary = previous.summary.clone()
     }
-    if previous.read_only && !input.read_only { reject("a read-only objective cannot gain write access on resume")? }
+    start.read_only = previous.read_only || input.read_only
     move start
 }
 
