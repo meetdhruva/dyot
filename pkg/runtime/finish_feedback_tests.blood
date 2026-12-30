@@ -1,0 +1,123 @@
+namespace runtime
+
+layer FinishFeedbackModel(actions: Vec<AgentAction>, report: Option<DiagnosisReport>): Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let index = calls.fetch_add(1, .Relaxed)
+        assert index < actions.len()
+        if actions[index].op == "finish" && index > 0 && actions[index - 1].op == "patch" {
+            assert request.contains("\"all_suites_passed\":false")
+            if actions[index - 1].before == "absent" {
+                assert request.contains("Patch rejected") && request.contains("\"last_error_current\":true")
+            }
+            if actions.find_index(|action| action.op == "check").is_some() {
+                assert request.contains("\"current\":false")
+                assert request.contains("Boundary fails before and passes after")
+            }
+        }
+        let normalized = if report is .Some(confirmed) {
+            request.replace(",\"confirmed_report\":${std.json.encode(confirmed)}", "")
+        } else { request.clone() }
+        Completion { model: identity.sha256(normalized), content: std.json.encode(actions[index]), prompt_tokens: 31, output_tokens: 17 }
+    }
+}
+
+layer FinishFeedbackChecks(expected_checks: u64): Checks {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn check(tests: str, changes: Vec<domain.Change>) -> CheckResult {
+        assert calls.fetch_add(1, .Relaxed) < expected_checks
+        assert tests == "rules_tests.blood"
+        let fixed = changes.find_index(|change| change.path == "rules.blood" && change.after.contains("v < 1")).is_some()
+        CheckResult { verdict: if fixed { "ready_for_review" } else { "failed" }, summary: if fixed { "Boundary fails before and passes after" } else { "Boundary still fails" }, evidence: "PRIVATE_HOST_PROOF" }
+    }
+}
+
+priv fn finish_feedback_run(actions: Vec<AgentAction>, report: Option<DiagnosisReport>, expected_checks: u64) -> AgentResult fails { Rejected } {
+    provide { AgentFixtureSource, FinishFeedbackModel(actions, report), AgentProgress, FinishFeedbackChecks(expected_checks) } {
+        investigate("Boundary issue", agent_project(), report)?
+    }
+}
+
+priv fn assert_finish_feedback(actions: Vec<AgentAction>, expected_checks: u64, blocker: str) fails { Rejected } {
+    let report = diagnosis_fixture(false)
+    let confirmed = finish_feedback_run(actions, .Some(report.clone()), expected_checks)?
+    let ordinary = finish_feedback_run(actions, .None, expected_checks)?
+    assert confirmed.status == "blocked" && confirmed.evidence.is_empty()
+    assert confirmed.summary.starts_with("Confirmed repair remains unresolved.")
+    assert confirmed.summary.contains(blocker)
+    assert !confirmed.summary.contains("No repair needed")
+    assert ordinary.summary == "No repair needed"
+    assert confirmed.model_calls == actions.len() && ordinary.model_calls == actions.len()
+    assert confirmed.model == ordinary.model
+    assert confirmed.prompt_tokens == ordinary.prompt_tokens && confirmed.output_tokens == ordinary.output_tokens
+    assert confirmed.context.request_bytes == ordinary.context.request_bytes + actions.len() * ",\"confirmed_report\":${std.json.encode(report)}".len()
+    assert std.json.encode(confirmed.changes) == std.json.encode(ordinary.changes)
+    let offer = project_offer("/work", agent_project(), identity.sha256("compiler"), confirmed)?
+    assert offer.review.is_none() && offer.approval_sha256.is_empty()
+}
+
+test "confirmed repair finish names missing candidate without another model or check call" {
+    let finish = agent_action("finish")
+    finish.summary = "No repair needed"
+    assert_finish_feedback([finish], 0, "No repair is staged")?
+}
+
+test "confirmed repair finish retains the current failed check" {
+    let finish = agent_action("finish")
+    finish.summary = "No repair needed"
+    assert_finish_feedback([agent_read("rules_tests.blood"), agent_check(), finish], 1, "Boundary still fails")?
+}
+
+test "confirmed repair finish names a rejected patch and invalidated passing proof" {
+    let finish = agent_action("finish")
+    finish.summary = "No repair needed"
+    assert_finish_feedback([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        agent_edit("rules.blood", "absent", "replacement"), finish
+    ], 1, "Patch rejected")?
+    let result = finish_feedback_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        agent_edit("rules.blood", "absent", "replacement"), agent_action("finish")
+    ], .Some(diagnosis_fixture(false)), 1)?
+    assert result.summary.contains("Previous passing host check is no longer current")
+    assert result.summary.contains("rules_tests.blood")
+}
+
+test "confirmed repair finish names the check invalidated by an admitted edit" {
+    let finish = agent_action("finish")
+    finish.summary = "No repair needed"
+    assert_finish_feedback([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(),
+        agent_edit("rules.blood", "v < 1", "v == 1"), finish
+    ], 1, "Previous passing host check is no longer current")?
+}
+
+test "confirmed repair finish names the missing check for an unchecked candidate" {
+    let finish = agent_action("finish")
+    finish.summary = "No repair needed"
+    assert_finish_feedback([
+        agent_read("rules.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"), finish
+    ], 0, "No current host check proves the staged repair")?
+}
+
+test "current confirmed repair retains the model summary and call counts" {
+    let finish = agent_action("finish")
+    finish.summary = "Verified staged boundary repair"
+    let actions: Vec<AgentAction> = [agent_read("rules.blood"), agent_read("rules_tests.blood"), agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(), finish]
+    let confirmed = finish_feedback_run(actions, .Some(diagnosis_fixture(false)), 1)?
+    let ordinary = finish_feedback_run(actions, .None, 1)?
+    assert confirmed.status == "ready_for_review" && confirmed.summary == "Verified staged boundary repair"
+    assert confirmed.model_calls == 5 && confirmed.evidence == "PRIVATE_HOST_PROOF"
+    assert confirmed.model == ordinary.model && confirmed.summary == ordinary.summary
+}
+
+test "oversized host feedback stays inside the finish summary limit" {
+    let context = AgentContext { last_error: "x".repeat(MAX_SUMMARY_BYTES), last_error_current: true }
+    let summary = confirmed_repair_blocker(context, [])
+    assert summary.len() <= MAX_SUMMARY_BYTES
+    assert summary.contains("Confirmed repair remains unresolved")
+    assert summary.contains("Host feedback exceeds")
+}
