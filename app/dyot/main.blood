@@ -88,7 +88,7 @@ priv fn run(move launch: dyotcli.Options) -> u8
     fails { std.sys.IoError, runtime.Rejected, terminal.Refused, acpstdio.InvalidRoot, hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
     if launch.mode == .Help {
-        print_result(dyotcli.help(hosted.describe("")?))?
+        print_result(dyotcli.help(bundled_catalog(launch)?))?
         return 0
     }
     for binding in launch.bindings { hosted.validate_provider(binding.provider)? }

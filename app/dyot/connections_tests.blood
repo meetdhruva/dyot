@@ -1,5 +1,15 @@
 namespace dyot
 
+test "an offline catalog names each account and explains limits once" {
+    let args = ["models", "--bind", "work=openai", "--bind", "home=openai"]
+    let listing = bundled_catalog(dyotcli.parse(args)?)?
+    assert listing.contains("--connection work") && listing.contains("--connection home")
+    assert listing.contains("credential pipe required") && !listing.contains("--key-fd")
+    assert listing.split("--max-output-tokens").len() == 2
+    let .Err(hosted.InvalidSelection { message }) = try hosted.catalog_route("openai", false) else { assert false; return }
+    assert message.contains("--bind NAME=PROVIDER:FD") && message.contains("--key-fd FD with --provider")
+}
+
 test "every editor option round trips through the same resolver without replacing the connection" {
     for provider in ["opencode-go", "anthropic", "openai"] {
         let initial = hosted.resolve(hosted.Preferences { provider: provider.clone(), connection: "studio", max_output_tokens: "593" })?

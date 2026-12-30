@@ -10,21 +10,23 @@ priv fn preferences(options: dyotcli.Options) -> hosted.Preferences {
     }
 }
 
+priv fn bundled_catalog(options: dyotcli.Options) -> str fails { hosted.InvalidSelection } {
+    let listing = if options.bindings.is_empty() { hosted.describe(options.provider)? } else { "" }
+    for binding in options.bindings {
+        if !options.connection.is_empty() && options.connection != binding.name { continue }
+        if !listing.is_empty() { listing.push("\n") }
+        listing.push("Connection ${binding.name}   --connection ${binding.name}\n")
+        listing.push(hosted.describe(binding.provider)?)
+    }
+    listing.push(hosted.catalog_notice())
+    move listing
+}
+
 priv fn list_models(options: dyotcli.Options) -> str
     needs { std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.os.Libc }
     fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, inferencehttp.Error }
 {
-    if !options.live_catalog {
-        if options.bindings.is_empty() { return hosted.describe(options.provider)? }
-        let listing = ""
-        for binding in options.bindings {
-            if !options.connection.is_empty() && options.connection != binding.name { continue }
-            if !listing.is_empty() { listing.push("\n") }
-            listing.push("Connection ${binding.name}   --connection ${binding.name}\n")
-            listing.push(hosted.describe(binding.provider)?)
-        }
-        return listing
-    }
+    if !options.live_catalog { return bundled_catalog(options)? }
     let route = hosted.catalog_route(options.provider, options.key_fd >= inference.MIN_KEY_FD)?
     let body = if route.catalog_requires_key() {
         let connection = hosted.Connection { route, name: options.connection.clone() }

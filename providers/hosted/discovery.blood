@@ -28,8 +28,8 @@ pub fn Route.catalog_requires_key(route: Route) -> bool {
 pub fn catalog_route(provider: str, has_credential: bool) -> Route fails { InvalidSelection } {
     let route = provider_for(provider)?.route
     if route.catalog_requires_key() != has_credential {
-        if has_credential { fail InvalidSelection { message: "This model catalog is public. Omit --key-fd." } }
-        fail InvalidSelection { message: "This model catalog requires a credential pipe. Supply --key-fd." }
+        if has_credential { fail InvalidSelection { message: "This catalog is public. Omit the credential descriptor for this lookup." } }
+        fail InvalidSelection { message: "This catalog requires a credential pipe. Use --bind NAME=PROVIDER:FD for a named connection or --key-fd FD with --provider." }
     }
     route
 }
