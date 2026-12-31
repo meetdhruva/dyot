@@ -255,6 +255,60 @@ priv fn replacement_request(store: Store, previous: runtime.SessionState, key: s
     move request
 }
 
+test "retired text beyond the prompt allowance reopens without consuming active capacity" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-capacity-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-capacity-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = admit(store, writer, request_for(store, "first"))?.state.clone()
+        let second = continue_owner(store, writer, first, "second", "RETIRED_FIRST ${"λ".repeat(900)}")?
+        let third = admit(store, writer, replacement_request(store, second, "third", 2, "RETIRED_SECOND ${"🙂".repeat(450)}"))?.state.clone()
+        let fourth = admit(store, writer, replacement_request(store, third, "fourth", 3, "RETIRED_THIRD ${"x".repeat(1800)}"))?.state.clone()
+        let reopened = open(directory)?
+        let fifth_request = replacement_request(reopened, fourth, "fifth", 4, "current rule")
+        let fifth = admit(reopened, writer, fifth_request)?.state.clone()
+        let again = open(directory)?
+        let messages = read_owner_instructions(again, fifth)?
+        let retired_bytes = messages[1].text.len() + messages[2].text.len() + messages[3].text.len()
+        assert messages.len() == 5 && retired_bytes > runtime.MAX_TASK_BYTES
+        assert messages[1].text == second.instruction && messages[2].text == third.instruction && messages[3].text == fourth.instruction
+        let active = inspect_owner_instructions(again, fifth)?
+        assert active.len() == 2 && active[1].revision == 5
+        let prompt = runtime.assemble_owner_prompt(fifth, messages)?
+        assert prompt.len() < runtime.MAX_TASK_BYTES && prompt.contains(first.task) && prompt.contains("current rule") && !prompt.contains("RETIRED_")
+        let replay = admit(again, writer, fifth_request)?
+        assert replay.replay && replay.state.sequence == fifth.sequence
+        let oversized = replacement_request(again, fifth, "oversized-active", 5, "x".repeat(runtime.MAX_TASK_BYTES))
+        assert (try admit(again, writer, oversized)).is_err()
+        assert by_request(again, "oversized-active", "")?.is_none()
+        assert show(again, fifth.objective_id)?.sequence == fifth.sequence
+        {
+            let db = open_store(again, true)?
+            defer bsqlite.Database.close(move db)
+            let retired = runtime.session_entry(second, true)
+            retired.instruction = "λ".repeat(runtime.MAX_TASK_BYTES / 2)
+            write_row(mut db, "UPDATE events SET entry=? WHERE objective=? AND sequence=?", [string(std.json.encode(retired)), string(second.objective_id), .Int(second.sequence.to_i64())])?
+            exec(mut db, "COMMIT")?
+        }
+        assert read_owner_instructions(again, fifth)?[1].text.len() == runtime.MAX_TASK_BYTES
+        {
+            let db = open_store(again, true)?
+            defer bsqlite.Database.close(move db)
+            let retired = runtime.session_entry(second, true)
+            retired.instruction = "λ".repeat(runtime.MAX_TASK_BYTES / 2)
+            retired.instruction.push("x")
+            write_row(mut db, "UPDATE events SET entry=? WHERE objective=? AND sequence=?", [string(std.json.encode(retired)), string(second.objective_id), .Int(second.sequence.to_i64())])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try read_owner_instructions(again, fifth)).is_err()
+        assert (try inspect_owner_instructions(again, fifth)).is_err()
+    }
+}
+
 test "supersession reopens resolves chains and replays before validating inactive targets" {
     provide { std.os.Libc, std.sys.Host } {
         let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "owner-replace-root")?

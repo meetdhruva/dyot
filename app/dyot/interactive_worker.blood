@@ -82,9 +82,20 @@ needs { InteractiveWork, terminal.TermWakeSys, std.tasks.Tasks, std.sys.Clock } 
                         for message in controller.snapshot.messages { if message is .Status { .. } { has_status = true } }
                         if !has_status { let _ = interactive_notice(output, waker, .Status { text: "Ready for your next decision", busy: false }) }
                     }
-                    .Err(InteractiveFailure { message }) => {
-                        interactive_fault(output, waker, message)
-                        cancelled = true
+                    .Err(InteractiveFailure { message, rejected_before_admission }) => {
+                        if rejected_before_admission {
+                            interactive_invalidate(mut controller, output, waker)
+                            if controller.next_request is .Some(next) {
+                                if next.action is .Run(text) { let _ = interactive_notice(output, waker, .Draft(text.clone())) }
+                            }
+                            controller.next_request = .None
+                            if dispatched.action is .Run(text) { let _ = interactive_notice(output, waker, .Draft(text.clone())) }
+                            controller.queue_paused = true
+                            let _ = interactive_notice(output, waker, .ObservationContext(std.json.encode(controller.snapshot.context)))
+                            interactive_fault(output, waker, message)
+                            let text = if dispatched.action is .Apply(_) { "No change saved. Reopen the review before approving again." } else { "No work started. Check your draft before sending again." }
+                            let _ = interactive_notice(output, waker, .Status { text: move text, busy: false })
+                        } else { interactive_fault(output, waker, message); cancelled = true }
                     }
                 }
                 break

@@ -186,7 +186,7 @@ priv fn go_model(item: std.json.Cursor, id: str) -> Option<Model> fails { Invali
 priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
     if catalog_string(item, "type")? != .Some("model") || catalog_string(item, "lifecycle")? != .Some("active") { return .None }
     let .Some(line) = catalog_string(item, "line")? else { return .None }
-    if line != "haiku" && line != "sonnet" && line != "opus" { return .None }
+    if !anthropic_lines().contains(line) { return .None }
     if !valid_model_id(id) { fail invalid_catalog() }
     if !id.starts_with("${ANTHROPIC_MODEL_PREFIX}$line-") { return .None }
     let .Some(capabilities) = catalog_object(item, "capabilities")? else { return .None }

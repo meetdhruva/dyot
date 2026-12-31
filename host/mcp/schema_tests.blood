@@ -18,8 +18,6 @@ test "unsupported schema semantics never become successful validation" {
         r#"{"type":"object","properties":{},"additionalProperties":true}"#,
         r#"{"type":"object","properties":{},"additionalProperties":false,"required":["missing"]}"#,
         r#"{"type":"object","properties":{"x":{"type":"string","pattern":"x"}},"additionalProperties":false}"#,
-        r#"{"type":["string","null"]}"#,
-        r#"{"type":"string","enum":["x"]}"#,
         r#"{"type":"string","$ref":"https://example.invalid/schema"}"#,
         r#"{"type":"array","items":{"type":"string"},"minItems":3,"maxItems":2}"#,
         r#"{"type":"object","properties":{},"additionalProperties":false,"required":["x","x"]}"#
@@ -61,4 +59,141 @@ test "unsupported numeric bound shapes never bypass validation" {
         r#"{"type":"integer","minimum":1,"minimum":2}"#, r#"{"type":"number","minimum":0}"#,
         r#"{"type":"string","maximum":8}"#, r#"{"type":"integer","exclusiveMinimum":0}"#
     ] { assert (try validate_schema(schema)).is_err() }
+}
+
+
+test "local schema profile rejects unsupported branches before validation" {
+    for schema in [
+        r##"{"type":["string","integer","null"]}"##,
+        r##"{"type":["object","null"],"properties":{},"additionalProperties":false}"##,
+        r##"{"type":["null","null"]}"##,
+        r##"{"type":"string","enum":[]}"##,
+        r##"{"type":"string","enum":["x","x"]}"##,
+        r##"{"type":"string","enum":["x",null]}"##,
+        r##"{"type":"string","enum":["x",1]}"##,
+        r##"{"type":"string","anyOf":[{"type":"string"},{"type":"null"}]}"##,
+        r##"{"$ref":"#/$defs/missing","$defs":{}}"##,
+        r##"{"$ref":"#/$defs/x","$defs":{"x":{"$ref":"#/$defs/x"}}}"##,
+        r##"{"$ref":"#/$defs/x","$defs":{"x":{"$ref":"#/$defs/y"},"y":{"$ref":"#/$defs/x"}}}"##,
+        r##"{"$ref":"#/$defs/x/properties/y","$defs":{"x":{"type":"string"}}}"##,
+        r##"{"$ref":"#/$defs/x~2","$defs":{"x~2":{"type":"string"}}}"##,
+        r##"{"$ref":"file:///tmp/schema"}"##,
+        r##"{"$ref":"https://example.invalid/schema"}"##,
+        r##"{"$ref":"#/$defs/x","type":"string","$defs":{"x":{"type":"integer"}}}"##,
+        r##"{"type":"string","$defs":{"unused":{"type":"string","pattern":"x"}}}"##,
+        r##"{"type":"string","$defs":{"unused":{"$ref":"#/$defs/unused"}}}"##,
+        r##"{"type":"string","$defs":[]}"##,
+        r##"{"type":"array","items":{"type":"string","$defs":{"x":{"type":"string"}}}}"##,
+        r##"{"type":"string","$schema":"https://json-schema.org/draft-07/schema"}"##
+    ] {
+        let .Err(reason) = try validate_schema(schema) else { assert false; return }
+        assert reason.kind == .UnsupportedSchema && reason.execution == .NotStarted
+        assert !reason.message.is_empty()
+    }
+}
+
+priv const LOCAL_SCHEMA: str = r##"{"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"Choice":{"type":"string","enum":["ready","READY","café",""]},"Label":{"$ref":"#/$defs/Choice"},"Record":{"type":"object","properties":{"label":{"$ref":"#/$defs/Label"},"score":{"type":["integer","null"],"minimum":1,"maximum":4}},"required":["label","score"],"additionalProperties":false},"Unused":{"type":"boolean"}},"type":"object","properties":{"records":{"type":"array","items":{"$ref":"#/$defs/Record"},"minItems":1},"optional":{"type":["null","string"]}},"required":["records"],"additionalProperties":false}"##
+
+test "local definitions chains nested records and choices share argument validation" {
+    validate_schema(LOCAL_SCHEMA)?
+    for value in [
+        r#"{"records":[{"label":"ready","score":null}]}"#,
+        r#"{"records":[{"label":"READY","score":4},{"label":"café","score":1}],"optional":null}"#,
+        r#"{"records":[{"label":"","score":2}],"optional":"text"}"#,
+        r#"{"records":[{"label":"\u0063\u0061\u0066\u00e9","score":1}]}"#
+    ] { validate_arguments(LOCAL_SCHEMA, value)? }
+    for value in [
+        r#"{"records":[{"label":"Ready","score":null}]}"#,
+        r#"{"records":[{"label":"ready ","score":null}]}"#,
+        r#"{"records":[{"label":null,"score":1}]}"#,
+        r#"{"records":[{"label":"ready"}]}"#,
+        r#"{"records":[{"label":"ready","score":0}]}"#,
+        r#"{"records":[{"label":"ready","score":5}]}"#,
+        r#"{"records":[{"label":"ready","score":1.5}]}"#,
+        r#"{"records":[{"label":"ready","score":null,"extra":true}]}"#,
+        r#"{"records":[{"label":"ready","score":null},null]}"#,
+        r#"{"records":[]}"#,
+        r#"{"records":[{"label":"ready","score":null}],"optional":1}"#,
+        r#"{}"#
+    ] {
+        let .Err(reason) = try validate_arguments(LOCAL_SCHEMA, value) else { assert false; return }
+        assert reason.kind == .InvalidArguments && reason.execution == .NotStarted
+    }
+}
+
+test "nullable primitive pairs preserve every other constraint" {
+    for primitive in ["string", "integer", "number", "boolean"] {
+        for types in ["[\"$primitive\",\"null\"]", "[\"null\",\"$primitive\"]"] {
+            let schema = "{\"type\":$types}"
+            validate_arguments(schema, "null")?
+            assert (try validate_arguments(schema, "{}")).is_err()
+            assert (try validate_arguments(schema, "[]")).is_err()
+        }
+    }
+    validate_arguments(r#"{"type":["boolean","null"]}"#, "false")?
+    validate_arguments(r#"{"type":["number","null"]}"#, "1.25")?
+    validate_arguments(r#"{"type":["string","null"]}"#, "\"text\"")?
+    validate_arguments(r#"{"type":["integer","null"],"minimum":1}"#, "null")?
+    assert (try validate_arguments(r#"{"type":["integer","null"],"minimum":1}"#, "0")).is_err()
+    assert (try validate_arguments(r#"{"type":["string","null"],"enum":["x"]}"#, "null")).is_err()
+    validate_arguments(r#"{"type":["string","null"],"enum":["x"]}"#, "\"x\"")?
+    assert (try validate_schema(r#"{"type":["integer","null"],"minimum":2,"maximum":1}"#)).is_err()
+}
+
+test "local pointer escapes address exact definition names" {
+    let schema = r##"{"$defs":{"a/b~c":{"type":"string","enum":["accepted"]}},"$ref":"#/$defs/a~1b~0c","title":"choice"}"##
+    validate_arguments(schema, "\"accepted\"")?
+    assert (try validate_arguments(schema, "\"other\"")).is_err()
+    for pointer in ["#", "#/\u{24}defs", "#/\u{24}defs/", "#/\u{24}defs/a~", "#/\u{24}defs/a~3", "#/\u{24}defs/a%2Fb", "#/\u{24}defs/a/b", "#/\u{24}defs/missing", "../schema", "https://invalid.example/schema"] {
+        let schema = "{\"\\u0024defs\":{\"a\":{\"type\":\"string\"}},\"\\u0024ref\":${std.json.encode(pointer)}}"
+        assert (try validate_schema(schema)).is_err()
+    }
+}
+
+test "local profile bounds references definitions expansion and enum work" {
+    let long_name = ""
+    for _ in 0..1016 { long_name.push("x") }
+    for suffix in ["", "x"] {
+        let name = "$long_name$suffix"
+        let schema = "{\"\\u0024ref\":\"#/\\u0024defs/$name\",\"\\u0024defs\":{\"$name\":{\"type\":\"string\"}}}"
+        if suffix.is_empty() { validate_schema(schema)? } else { assert (try validate_schema(schema)).is_err() }
+    }
+    let definitions = ""
+    let choices = ""
+    for index in 0..129 {
+        if index == 128 {
+            validate_schema("{\"type\":\"string\",\"\\u0024defs\":{$definitions}}")?
+            validate_schema("{\"type\":\"string\",\"enum\":[$choices]}")?
+        }
+        if index != 0 { definitions = "$definitions,"; choices = "$choices," }
+        definitions = "$definitions\"d$index\":{\"type\":\"string\"}"
+        choices = "$choices\"c$index\""
+    }
+    assert (try validate_schema("{\"type\":\"string\",\"\\u0024defs\":{$definitions}}")).is_err()
+    assert (try validate_schema("{\"type\":\"string\",\"enum\":[$choices]}")).is_err()
+    let nested = r#"{"type":"string"}"#
+    for _ in 0..13 { nested = "{\"type\":\"array\",\"items\":$nested}" }
+    assert (try validate_schema(nested)).is_err()
+    let properties = ""
+    for index in 0..128 {
+        if index != 0 { properties = "$properties," }
+        properties = "$properties\"p$index\":{\"\\u0024ref\":\"#/\\u0024defs/leaf\"}"
+    }
+    let repeated = "{\"type\":\"object\",\"properties\":{$properties},\"additionalProperties\":false}"
+    let branches = ""
+    for index in 0..8 {
+        if index != 0 { branches = "$branches," }
+        branches = "$branches\"b$index\":$repeated"
+    }
+    let expansive = "{\"\\u0024defs\":{\"leaf\":{\"type\":\"string\"}},\"type\":\"object\",\"properties\":{$branches},\"additionalProperties\":false}"
+    assert (try validate_schema(expansive)).is_err()
+}
+
+test "reference matching retains the cumulative validation work limit" {
+    let schema = r##"{"$defs":{"flag":{"type":"boolean"}},"type":"array","items":{"$ref":"#/$defs/flag"}}"##
+    let elements = "true"
+    for _ in 1..4095 { elements = "$elements,true" }
+    validate_arguments(schema, "[$elements]")?
+    let .Err(reason) = try validate_arguments(schema, "[$elements,true]") else { assert false; return }
+    assert reason.kind == .InvalidArguments && reason.message.contains("effort limit")
 }

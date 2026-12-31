@@ -88,7 +88,7 @@ priv fn invoke_connected(mut child: std.sys.IoChild, mut client: mcp.client.Clie
         let schema = checked_document(tool.output_schema, .UnsupportedSchema, MAX_RESULT_BYTES)?
         let value = checked_document(structured.as_str(), .InvalidResult, MAX_RESULT_BYTES)?
         let visited = 0u64
-        match_schema(schema.root(), value.root(), 0, mut visited, .InvalidResult)?
+        match_schema(schema.root(), schema.root(), value.root(), 0, mut visited, .InvalidResult)?
     }
     check_installation(installation)?
     drain_diagnostics(mut child, mut pump)

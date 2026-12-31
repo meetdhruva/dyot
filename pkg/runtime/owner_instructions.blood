@@ -22,7 +22,6 @@ pub fn resolve_owner_instructions(state: SessionState, instructions: Vec<OwnerIn
         reject("the original owner admission is missing")?
     }
     let revision = 0u64
-    let text_bytes = 0u64
     let requests: Set<str> = Set.new()
     let active: Vec<OwnerInstruction> = []
     for item in instructions {
@@ -30,8 +29,6 @@ pub fn resolve_owner_instructions(state: SessionState, instructions: Vec<OwnerIn
         if item.text.trim().is_empty() || item.revision <= revision || item.revision > state.revision || !valid_request_key(item.request_id) || !requests.insert(item.request_id.clone()) {
             reject("owner instruction identity or order is invalid")?
         }
-        text_bytes += item.text.len()
-        if text_bytes > MAX_TASK_BYTES { reject("the complete owner instructions exceed their read limit. Start a new objective with an explicit restatement")? }
         if item.supersedes_revision != 0 {
             if item.supersedes_revision <= 1 || item.supersedes_revision >= item.revision { reject("supersession requires an earlier active follow-up")? }
             let target = active.len()

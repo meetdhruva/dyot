@@ -4,9 +4,9 @@ test "each offered model has one spelling and each provider has one explicit def
     let routes = Set.new<str>()
     let all = describe("")?
     for provider in providers() {
-        assert routes.insert(provider.id.clone())
+        assert routes.insert(provider.route.provider_id())
         let names = Set.new<str>()
-        let listing = describe(provider.id)?
+        let listing = describe(provider.route.provider_id())?
         assert all.contains(listing.split("\n")[0])
         let defaults: u64 = 0
         for model in provider.models {
@@ -15,14 +15,14 @@ test "each offered model has one spelling and each provider has one explicit def
             assert !model.modes.is_empty()
             if model.preferred {
                 defaults += 1
-                assert resolve(Preferences { provider: provider.id.clone() })?.model_id() == model.id
+                assert resolve(Preferences { provider: provider.route.provider_id() })?.model_id() == model.id
                 assert listing.contains("${model.id} (default)")
             }
             let modes = Set.new<str>()
             for level in model.modes {
                 let value = inference.effort_name(level)
                 assert modes.insert(value.clone())
-                let selected = resolve(Preferences { provider: provider.id.clone(), model: model.id.clone(), thinking: value.clone() })?
+                let selected = resolve(Preferences { provider: provider.route.provider_id(), model: model.id.clone(), thinking: value.clone() })?
                 assert selected.route() == provider.route
                 assert selected.model_id() == model.id
                 assert selected.thinking_mode() == level

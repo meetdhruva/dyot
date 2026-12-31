@@ -24,11 +24,11 @@ priv fn confirm_report_executable(path: str, build: runtime.BuildEvidence) needs
     if measured != build.executable_sha256 { fail runtime.Rejected { message: "The report executable differs from the measured bytes." } }
 }
 
-priv fn investigate_input(instruction: str, input: CapturedProject) -> runtime.AgentResult
+priv fn investigate_input(instruction: str, input: CapturedProject, previous: Option<runtime.AssistantExplanation> = .None) -> runtime.AgentResult
     needs { runtime.Source, runtime.Model, runtime.Checks, runtime.AgentEvents, runtime.CandidateObservations } fails { runtime.Rejected }
 {
     let report: Option<runtime.DiagnosisReport> = if input.report_json.is_empty() { .None } else { .Some(runtime.read_diagnosis_report(input.report_json)?) }
-    runtime.investigate_with_observation(instruction, input.files.manifest(), input.paths.allow_verifier_observation, report)?
+    runtime.investigate_with_observation(instruction, input.files.manifest(), input.paths.allow_verifier_observation, report, previous)?
 }
 
 priv fn classified_report_result(diagnosis: runtime.Diagnosis) -> runtime.AgentResult fails { runtime.Rejected } {

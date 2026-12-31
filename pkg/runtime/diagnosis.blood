@@ -232,14 +232,14 @@ priv fn validate_diagnosis(diagnosis: Diagnosis, project_sha256: str) fails { Re
     if diagnosis.disposition == .StaleExecutable && diagnosis.evidence_ids.len() != 4 { reject("a stale executable requires confirmed build lineage")? }
 }
 
-priv fn investigate_report(instruction: str, project: identity.ProjectInputs, report: DiagnosisReport, observation_allowed: bool)
+priv fn investigate_report(instruction: str, project: identity.ProjectInputs, report: DiagnosisReport, observation_allowed: bool, previous: Option<AssistantExplanation>)
     -> AgentResult needs { Source, Model, Checks, AgentEvents, CandidateObservations } fails { Rejected }
 {
     validate_text(instruction, MAX_TASK_BYTES)?
     if instruction.trim().is_empty() { reject("provide a nonempty issue")? }
     let diagnosis = diagnose_report(project, report)?
     if diagnosis.disposition == .Repair {
-        let result = investigate_context(instruction, project, .Some(report.clone()), observation_allowed)?
+        let result = investigate_context(instruction, project, .Some(report.clone()), observation_allowed, previous)?
         if result.status != "ready_for_review" { result.status = "blocked" }
         result.diagnosis = .Some(diagnosis.clone())
         return move result

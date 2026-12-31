@@ -1,0 +1,246 @@
+namespace sessionstore
+
+priv fn explanation_route() -> runtime.Attribution {
+    runtime.Attribution { connection: "work", provider: "example-host", protocol: "messages", requested_model: "offline", thinking: "high", max_output_tokens: 768, catalog: "bundled" }
+}
+
+priv fn explanation_completion(store: Store, state: runtime.SessionState, summary: str) -> runtime.SessionState
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let manifest = runtime.prepare_request_manifest(state, manifest_fixture_request(), runtime.observation_system_prompt(false), runtime.observation_action_schema(false), 4096, .Some(explanation_route()))?
+    let held = record(store, state, .Reserve(4096), std.json.encode(manifest))?
+    let received = record(store, held, .Settle(inference.TokenUsage { input_tokens: 20, output_tokens: 4 }))?
+    let finished = record(store, received, .Activity("finish"))?
+    let offer = runtime.ProjectOffer { status: "explanation", summary: summary.clone(), model: "offline", model_calls: 1, prompt_tokens: 20, output_tokens: 4, route: .Some(explanation_route()), context: runtime.ContextAccounting { requests: 1, request_bytes: 100 }, review: .None, approval_sha256: "" }
+    let body = std.json.encode(offer)
+    record(store, finished, .Offer { review: offer, digest: identity.sha256(body) }, body)?
+}
+
+priv fn explanation_start(store: Store, writer: Writer, key: str) -> runtime.SessionState
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } fails { runtime.Rejected }
+{
+    let request = request_for(store, key)
+    request.disclosure = .Some(runtime.DisclosureRoute { connection: "work", provider: "example-host" })
+    admit(store, writer, request)?.state.clone()
+}
+
+test "retained explanation reopens selects only the immediate predecessor and fences dispatch" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let first = explanation_start(store, writer, "first")?
+        assert read_retained_input(store, first, .Some(explanation_route()))?.previous.is_none()
+        let completed = explanation_completion(store, first, "A: first. B: second.")?
+        let second = continue_owner(store, writer, completed, "second", "Use option B")?
+        let reopened = open(directory)?
+        let input = read_retained_input(reopened, second, .Some(explanation_route()))?
+        assert input.instructions.len() == 2
+        let .Some(previous) = input.previous else { assert false; return }
+        assert previous.revision == 1 && previous.sequence == completed.sequence && previous.text == completed.summary
+        assert read_retained_input(reopened, second, .None)?.previous.is_none()
+        let second_completed = explanation_completion(reopened, second, "SECOND_ONLY")?
+        let third = continue_owner(reopened, writer, second_completed, "third", "Explain that choice")?
+        let .Some(latest) = read_retained_input(open(directory)?, third, .Some(explanation_route()))?.previous else { assert false; return }
+        assert latest.revision == 2 && latest.text == "SECOND_ONLY"
+        assert (try read_retained_input(reopened, second, .Some(explanation_route()))).is_err()
+        let third_completed = explanation_completion(reopened, third, "DO_NOT_RETAIN_AFTER_STOP")?
+        let stopped = record(reopened, third_completed, .Stop)?
+        let fourth = continue_owner(reopened, writer, stopped, "fourth", "Use option B")?
+        assert read_retained_input(reopened, fourth, .Some(explanation_route()))?.previous.is_none()
+        let cancelled = record(reopened, fourth, .Stop)?
+        assert (try read_retained_input(reopened, cancelled, .Some(explanation_route()))).is_err()
+    }
+}
+
+test "retained explanation omits mismatched destinations baselines forks supersession and operational barriers" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-policy-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-policy-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let completed = explanation_completion(store, explanation_start(store, writer, "first")?, "SOURCE")?
+        let second = continue_owner(store, writer, completed, "second", "Use option B")?
+        for field in ["connection", "provider", "protocol", "model", "thinking"] {
+            let route = explanation_route()
+            match field {
+                "connection" => route.connection = "other",
+                "provider" => route.provider = "other",
+                "protocol" => route.protocol = "responses",
+                "model" => route.requested_model = "other",
+                _ => route.thinking = "low"
+            }
+            assert read_retained_input(store, second, .Some(route))?.previous.is_none()
+        }
+        let db = open_store(store, false)?
+        defer bsqlite.Database.close(move db)
+        let events = read_owner_history(mut db, second, true)?.entries
+        for field in ["baseline", "fork", "supersession"] {
+            let current = second.clone()
+            if field == "baseline" { current.baseline_sha256 = identity.sha256("changed") }
+            else if field == "fork" { current.parent_id = "parent" }
+            else { current.supersedes_revision = 1 }
+            assert previous_explanation(mut db, current, events, .Some(explanation_route()), store.scope.token_limit)?.is_none()
+        }
+        for activity in ["stopped", "failed", "approval", "saved", "reconcile", "patch", "check", "observe", "candidate_observed", "completed"] {
+            let changed = events.clone()
+            changed[2].activity = activity.clone()
+            assert previous_explanation(mut db, second, changed, .Some(explanation_route()), store.scope.token_limit)?.is_none()
+        }
+        for field in ["request", "attempt", "report", "save", "disclosure", "manifest", "summary", "status", "pending", "usage"] {
+            let changed = events.clone()
+            match field {
+                "request" => changed[3].request_id = "other",
+                "attempt" => changed[3].attempt_id = "other",
+                "report" => changed[0].report_sha256 = identity.sha256("report"),
+                "save" => changed[3].save_sha256 = identity.sha256("save"),
+                "disclosure" => changed[0].disclosure = .None,
+                "manifest" => changed[3].request_manifest_sha256 = "",
+                "summary" => changed[4].summary = "forged",
+                "status" => changed[4].status = "verified",
+                "pending" => changed[4].pending = "model",
+                _ => changed[2].observed_usage = .None
+            }
+            assert previous_explanation(mut db, second, changed, .Some(explanation_route()), store.scope.token_limit)?.is_none()
+        }
+    }
+}
+
+priv fn replace_explanation_offer(mut db: bsqlite.Database, events: Vec<runtime.SessionEntry>, offer: runtime.ProjectOffer) -> Vec<runtime.SessionEntry>
+    needs { std.sys.Fs } fails { runtime.Rejected }
+{
+    let entries = events.clone()
+    let body = std.json.encode(offer)
+    let digest = identity.sha256(body)
+    attach(mut db, digest, body)?
+    entries[4].review_sha256 = digest
+    entries[4].summary = offer.summary.clone()
+    move entries
+}
+
+test "retained explanation validates optional artifacts text bounds and final manifest without failing owner history" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-artifact-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-artifact-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let completed = explanation_completion(store, explanation_start(store, writer, "first")?, "SOURCE")?
+        let second = continue_owner(store, writer, completed, "second", "Use option B")?
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            let events = read_owner_history(mut db, second, true)?.entries
+            let offer = explanation_offer(recorded(mut db, completed.review_sha256)?)?
+            for summary in ["", "   ", "x".repeat(4097), "λ".repeat(2049), "bad\u{1}"] {
+                let changed = offer.clone()
+                changed.summary = summary.clone()
+                let entries = replace_explanation_offer(mut db, events, changed)?
+                assert previous_explanation(mut db, second, entries, .Some(explanation_route()), store.scope.token_limit)?.is_none()
+            }
+            let exact = offer.clone()
+            exact.summary = "λ".repeat(2048)
+            let exact_entries = replace_explanation_offer(mut db, events, exact)?
+            assert previous_explanation(mut db, second, exact_entries, .Some(explanation_route()), store.scope.token_limit)?.is_some()
+            for field in ["status", "approval", "required_verifier", "calls", "model", "route", "context", "failure", "diagnosis", "review"] {
+                let changed = offer.clone()
+                match field {
+                    "status" => changed.status = "blocked",
+                    "approval" => changed.approval_sha256 = identity.sha256("approval"),
+                    "required_verifier" => changed.required_verifier = .Some("proof"),
+                    "calls" => changed.model_calls = 0,
+                    "model" => changed.model = "other",
+                    "route" => changed.route = .None,
+                    "failure" => changed.model_failure = .Some(.UnknownUsage),
+                    "diagnosis" => changed.diagnosis = .Some(runtime.Diagnosis { project_sha256: identity.sha256("project"), report_sha256: identity.sha256("report"), requirement_sha256: identity.sha256("requirement"), disposition: .InsufficientEvidence, evidence_ids: [], missing_fields: [], summary: "diagnosis" }),
+                    "review" => changed.review = .Some(runtime.RepairPlan { root: root.clone(), project_sha256: identity.sha256("project"), compiler_sha256: identity.sha256("compiler"), tests: "tests.blood", changes: [], evidence: runtime.ProjectProof { baseline_sha256: identity.sha256("project"), candidate_sha256: identity.sha256("candidate"), suites: [], tests: [], failed_before: [] } }),
+                    _ => changed.context.requests = 0
+                }
+                let entries = replace_explanation_offer(mut db, events, changed)?
+                assert (previous_explanation(mut db, second, entries, .Some(explanation_route()), store.scope.token_limit) catch { runtime.Rejected { .. } => .None }).is_none()
+            }
+            let manifest = runtime.read_request_manifest(recorded(mut db, completed.request_manifest_sha256)?)?
+            for field in ["permission", "baseline", "objective", "attempt", "revision", "sequence", "ordinal", "route", "report", "allowance"] {
+                let changed = manifest.clone()
+                match field {
+                    "permission" => changed.allow_verifier_observation = true,
+                    "baseline" => changed.baseline_sha256 = identity.sha256("other"),
+                    "objective" => changed.objective_id = "other",
+                    "attempt" => changed.attempt_id = "other",
+                    "revision" => changed.revision += 1,
+                    "sequence" => changed.reservation_sequence += 1,
+                    "ordinal" => changed.ordinal += 1,
+                    "route" => changed.route = .None,
+                    "report" => changed.inputs.push(runtime.RequestInputIdentity { kind: "confirmed_report", sha256: identity.sha256("report"), bytes: 1 }),
+                    _ => changed.reserved_tokens += 1
+                }
+                let body = std.json.encode(changed)
+                let digest = identity.sha256(body)
+                attach(mut db, digest, body)?
+                let entries = events.clone()
+                for index in 1..5 { entries[index].request_manifest_sha256 = digest.clone() }
+                assert (previous_explanation(mut db, second, entries, .Some(explanation_route()), store.scope.token_limit) catch { runtime.Rejected { .. } => .None }).is_none()
+            }
+            write_row(mut db, "UPDATE artifacts SET body=? WHERE digest=?", [string("damaged"), string(completed.review_sha256)])?
+            exec(mut db, "COMMIT")?
+        }
+        assert read_retained_input(store, second, .Some(explanation_route()))?.previous.is_none()
+        assert read_owner_instructions(store, second)?.len() == 2
+        {
+            let db = open_store(store, true)?
+            defer bsqlite.Database.close(move db)
+            write_row(mut db, "DELETE FROM events WHERE objective=? AND sequence=1", [string(second.objective_id)])?
+            exec(mut db, "COMMIT")?
+        }
+        assert (try read_retained_input(store, second, .Some(explanation_route()))).is_err()
+    }
+}
+
+test "retained explanation omits missing optional records and rejects replaced checkout access" {
+    provide { std.os.Libc, std.sys.Host } {
+        let root = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-access-root")?
+        defer std.os.remove_all(root)?
+        let directory = std.os.temp_dir(std.os.physical_path("/tmp")?, "explanation-access-history")?
+        defer std.os.remove_all(directory)?
+        let store = initialize(directory, root, runtime.MAX_SESSION_TOKENS)?
+        let writer = acquire(store)?
+        defer Writer.release(move writer)
+        let completed = explanation_completion(store, explanation_start(store, writer, "first")?, "SOURCE")?
+        let second = continue_owner(store, writer, completed, "second", "Use option B")?
+        for digest in [completed.review_sha256.clone(), completed.request_manifest_sha256.clone()] {
+            let body = artifact(store, digest)?
+            {
+                let db = open_store(store, true)?
+                defer bsqlite.Database.close(move db)
+                write_row(mut db, "DELETE FROM artifacts WHERE digest=?", [string(digest)])?
+                exec(mut db, "COMMIT")?
+            }
+            assert read_retained_input(open(directory)?, second, .Some(explanation_route()))?.previous.is_none()
+            assert read_owner_instructions(store, second)?.len() == 2
+            {
+                let db = open_store(store, true)?
+                defer bsqlite.Database.close(move db)
+                attach(mut db, digest, body)?
+                exec(mut db, "COMMIT")?
+            }
+        }
+        assert read_retained_input(store, second, .Some(explanation_route()))?.previous.is_some()
+        let held = record(store, second, .Reserve(4096), std.json.encode(runtime.prepare_request_manifest(second, manifest_fixture_request(), runtime.observation_system_prompt(false), runtime.observation_action_schema(false), 4096, .Some(explanation_route()))?))?
+        assert (try read_retained_input(store, held, .Some(explanation_route()))).is_err()
+        let settled = record(store, held, .Settle(inference.TokenUsage { input_tokens: 1, output_tokens: 1 }))?
+        let moved = "${root}-moved"
+        std.os.rename(root, moved)?
+        defer std.os.remove_all(moved)?
+        std.os.mkdir(root, 448)?
+        assert (try read_retained_input(store, settled, .Some(explanation_route()))).is_err()
+    }
+}

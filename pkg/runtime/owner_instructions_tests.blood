@@ -167,7 +167,7 @@ test "supersession metadata is limited to retained investigation admissions" {
     assert session_entry(state, true).supersedes_revision == 0
 }
 
-test "replaced instructions still consume retained text and admission limits" {
+test "replaced instructions preserve individual text and admission limits" {
     let state = instruction_state()
     let messages = owner_messages()
     state.revision = 4
@@ -189,6 +189,30 @@ test "replaced instructions still consume retained text and admission limits" {
     state.supersedes_revision = 64
     bounded.push(OwnerInstruction { revision: 65, request_id: "request-65", text: "x", supersedes_revision: 64 })
     assert (try resolve_owner_instructions(state, bounded)).is_err()
+}
+
+test "retired instruction bytes do not consume the active framed prompt allowance" {
+    let state = instruction_state()
+    state.task = "Repair the report"
+    state.instruction = "current rule"
+    state.revision = 5
+    state.request_id = "five"
+    state.supersedes_revision = 4
+    let messages: Vec<OwnerInstruction> = [
+        OwnerInstruction { revision: 1, request_id: "one", text: state.task.clone() },
+        OwnerInstruction { revision: 2, request_id: "two", text: "RETIRED_FIRST ${"λ".repeat(900)}" },
+        OwnerInstruction { revision: 3, request_id: "three", text: "RETIRED_SECOND ${"🙂".repeat(450)}", supersedes_revision: 2 },
+        OwnerInstruction { revision: 4, request_id: "four", text: "RETIRED_THIRD ${"x".repeat(1800)}", supersedes_revision: 3 },
+        OwnerInstruction { revision: 5, request_id: "five", text: state.instruction.clone(), supersedes_revision: 4 }
+    ]
+    let active = resolve_owner_instructions(state, messages)?
+    assert active.len() == 2 && active[1].revision == 5
+    let prompt = assemble_owner_prompt(state, messages)?
+    assert prompt.len() < MAX_TASK_BYTES && prompt.contains(state.task) && prompt.contains("current rule") && !prompt.contains("RETIRED_")
+    messages[1].text = "λ".repeat(MAX_TASK_BYTES / 2)
+    assert assemble_owner_prompt(state, messages)? == prompt
+    messages[1].text.push("x")
+    assert (try resolve_owner_instructions(state, messages)).is_err()
 }
 
 test "resolved prompt enforces the exact framed byte limit" {

@@ -1,0 +1,51 @@
+namespace hosted
+
+priv const DEFAULT_OUTPUT_TOKENS: u64 = 4096
+priv const DEEPSEEK_DEFAULT_THINKING: inference.Thinking = .High
+
+priv struct Model {
+    id: str
+    preferred: bool = false
+    protocol: inference.Protocol = .ChatCompletions
+    default_thinking: inference.Thinking
+    modes: Vec<inference.Thinking>
+    max_output_tokens: u64 = inference.MAX_OUTPUT_TOKENS
+}
+
+priv struct Provider {
+    route: Route
+    models: Vec<Model>
+}
+
+priv fn anthropic_lines() -> Vec<str> { ["haiku", "sonnet", "opus"] }
+
+priv fn providers() -> Vec<Provider> {
+    [
+        Provider {
+            route: .OpenCodeGo
+            models: [
+                Model { id: "deepseek-v4.1-flash", default_thinking: DEEPSEEK_DEFAULT_THINKING, preferred: true, modes: [.Off, .Low, .High, .Max] },
+                Model { id: "deepseek-v4-pro", default_thinking: DEEPSEEK_DEFAULT_THINKING, modes: [.Off, .High, .Max] },
+                Model { id: "deepseek-v4.1-flash-fast", default_thinking: DEEPSEEK_DEFAULT_THINKING, modes: [.Off, .Low, .High, .Max] },
+                Model { id: "claude-haiku-5-5", protocol: .Messages, default_thinking: .Medium, modes: [.Off, .Low, .Medium, .High, .Xhigh, .Max] }
+            ]
+        },
+        Provider {
+            route: .Anthropic
+            models: [
+                Model { protocol: .Messages, default_thinking: .Default, id: "claude-sonnet-5-6", preferred: true, modes: [.Low, .Medium, .High, .Xhigh, .Max] },
+                Model { protocol: .Messages, default_thinking: .Default, id: "claude-haiku-5-5", modes: [.Off, .Low, .Medium, .High, .Xhigh, .Max] },
+                Model { protocol: .Messages, default_thinking: .Default, id: "claude-opus-5-6", modes: [.Low, .Medium, .High, .Xhigh, .Max] }
+            ]
+        },
+        Provider {
+            route: .OpenAI
+            models: [
+                Model { id: "gpt-6.2-sol", preferred: true, protocol: .Responses, default_thinking: .Medium, modes: [.Low, .Medium, .High, .Xhigh, .Max] },
+                Model { id: "gpt-6.3-astra", protocol: .Responses, default_thinking: .Medium, modes: [.Low, .Medium, .High, .Xhigh, .Max] },
+                Model { id: "gpt-6-luna", protocol: .Responses, default_thinking: .Medium, modes: [.None, .Low, .Medium, .High, .Xhigh, .Max] },
+                Model { id: "gpt-6.1-terra", protocol: .Responses, default_thinking: .Medium, modes: [.None, .Low, .Medium, .High, .Xhigh, .Max] }
+            ]
+        }
+    ]
+}

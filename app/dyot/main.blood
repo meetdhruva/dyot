@@ -127,30 +127,27 @@ priv fn run(move launch: dyotcli.Options) -> u8
             let state = recover_retained_session(store, launch)?
             return session_result(store, runtime.Admission { state: move state, replay: false }, launch.json, started)?
         }
-        if launch.mode == .Acp {
-            validate_paths(launch)?
-            let store = sessionstore.open(launch.session_dir)?
-            require_scope(store, launch)?
-            let plan = hosted.prepare(preferences(launch), false)?
-            let .Ready(selection) = plan else { fail hosted.InvalidSelection { message: "Retained editor sessions use the bundled catalog." } }
-            let session: Option<inferencehttp.Session> = if launch.key_fd == -1 { .None } else { .Some(start_session(plan, launch)?) }
-            serve_stored_project(launch, store, selection, session)?
-            return 0
-        }
-        if launch.mode == .Tui {
-            if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) {
+        if launch.mode is .Acp | .Tui {
+            if launch.mode == .Tui && (!std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32)) {
                 fail runtime.Rejected { message: "tui requires a terminal. Use sessions, show or run --json on a pipe." }
             }
             validate_paths(launch)?
             let store = sessionstore.open(launch.session_dir)?
             require_scope(store, launch)?
-            let session: Option<inferencehttp.Session> = if launch.key_fd == -1 {
-                .None
+            let plan = hosted.prepare(preferences(launch), launch.live_catalog)?
+            let session: Option<inferencehttp.Session> = if launch.key_fd == -1 { .None } else { .Some(start_session(plan, launch)?) }
+            let selection = if session is .Some(active) {
+                active.selection()
             } else {
-                .Some(start_session(hosted.prepare(preferences(launch), false)?, launch)?)
+                let .Ready(bundled) = plan else { fail hosted.InvalidSelection { message: "A live lookup requires the selected connection's credential descriptor." } }
+                bundled.clone()
+            }
+            if launch.mode == .Acp {
+                serve_stored_project(launch, store, selection, session)?
+                return 0
             }
             prepare_terminal_signals()?
-            return serve_persistent_interactive(launch, session)?
+            return serve_persistent_interactive(launch, store, selection, session)?
         }
         fail runtime.Rejected { message: "this client does not support a session directory" }
     }

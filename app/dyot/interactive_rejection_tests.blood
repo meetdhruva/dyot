@@ -1,0 +1,88 @@
+namespace dyot
+
+test "offline terminal rejection retains the exact follow-up before admission" {
+    provide { std.os.Libc, std.sys.Host, QuietProgress, ReadThenExplain, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+        let project = std.os.temp_dir(std.os.physical_path("/tmp")?, "draft-project")?
+        defer std.os.remove_all(project)?
+        let records = std.os.temp_dir(std.os.physical_path("/tmp")?, "draft-records")?
+        defer std.os.remove_all(records)?
+        let scratch = std.os.temp_dir(std.os.physical_path("/tmp")?, "draft-scratch")?
+        defer std.os.remove_all(scratch)?
+        fixture_project(project)?
+        let store = sessionstore.initialize(records, project, runtime.MAX_SESSION_TOKENS)?
+        let options = dyotcli.parse(["--help"])?
+        options.mode = .Tui
+        options.root = project.clone()
+        options.scratch = scratch.clone()
+        options.compiler = std.os.physical_path("/usr/bin/true")?
+        options.provider = "opencode-go"
+        let state = investigate_session(store, project_paths(options), runtime.SessionRequest {
+            kind: .Investigate, scope: store.scope.scope.clone(), request_id: "seed-draft"
+            input_sha256: identity.sha256("seed-draft"), task: "Explain", route: "offline", read_only: true
+        }, 4096)?.state
+        let history_before = sessionstore.history(store, state.objective_id, 0)?.len()
+        let selection = hosted.resolve(preferences(options))?
+        let cache = std.sync.Mutex.new<InteractiveDispatch>(InteractiveDispatch {})
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let commands = std.sync.Channel.new<interactive.Command>(32)
+        defer { commands.close(); std.sync.Channel.release(move commands) }
+        let output = std.sync.Channel.new<interactive.Message>(128)
+        defer { output.close(); std.sync.Channel.release(move output) }
+        provide { PersistentInteractive(options, store, selection, .None, move cache) } {
+            let initial = InteractiveWork.initial()?
+            let preview = InteractiveWork.inspect(initial.context, state.objective_id)?
+            let selected = InteractiveWork.accept(preview.context, preview.context.session_id)?
+            let text = "Follow up 中\n  preserve spacing\n"
+            let correction = "Correction 中\n  keep this too\n"
+            for scenario in 0..3u64 {
+                let ui = interactive.State.new()
+                let _ = interactive.paste(mut ui, text)
+                let _ = interactive.event(mut ui, .Key { code: 'g', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"", commands)
+                assert ui.composer.is_empty()
+                let .Ok(.Submit(submitted)) = commands.try_recv() else { assert false; return }
+                assert submitted == text
+                let controller = InteractiveController { snapshot: selected.clone(), queued: ["Later follow-up"] }
+                let request = InteractiveRequest { context: selected.context.clone(), action: .Run(submitted) }
+                if scenario == 1 { ui.composer.set_text("Newer draft 中\n") }
+                if scenario == 2 {
+                    controller.next_request = .Some(InteractiveRequest { context: selected.context.clone(), action: .Run(correction.clone()), correction: true })
+                }
+                interactive_job(mut controller, request, commands, output, wake.waker())
+                let restored = false
+                let ready = false
+                let corrected = false
+                while output.try_recv() is .Ok(message) {
+                    if message is .Status { text: status, busy } { ready = !busy && status.contains("No work started") }
+                    if message is .Draft(value) { restored = restored || value == text; corrected = corrected || value == correction }
+                    let _ = interactive.update(mut ui, message)
+                }
+                assert restored && ready
+                assert !controller.reconciliation_required && controller.queue_paused && controller.next_request.is_none()
+                assert controller.snapshot.review_id.is_empty() && controller.snapshot.context.binding_id.is_empty()
+                assert controller.queued == ["Later follow-up"] && !ui.busy
+                if scenario == 0 { assert ui.composer.text() == text }
+                else if scenario == 1 {
+                    assert ui.composer.text() == "Newer draft 中\n"
+                    assert ui.activity.contains("Retained unsent input · $text")
+                } else {
+                    assert corrected && ui.composer.text() == correction
+                    assert ui.activity.contains("Retained unsent input · $text")
+                }
+                assert std.json.encode(sessionstore.show(store, state.objective_id)?) == std.json.encode(state)
+                assert sessionstore.history(store, state.objective_id, 0)?.len() == history_before
+            }
+            let conservative = InteractiveController { snapshot: selected.clone() }
+            conservative.snapshot.context.binding_id = identity.sha256("unavailable-review")
+            let request = InteractiveRequest { context: conservative.snapshot.context.clone(), action: .Apply(conservative.snapshot.context.binding_id.clone()) }
+            interactive_job(mut conservative, request, commands, output, wake.waker())
+            assert conservative.reconciliation_required && conservative.queue_paused
+            while output.try_recv() is .Ok(message) {
+                assert !(message is .Draft(_))
+                if message is .Status { text: status, .. } { assert !status.contains("No work started") && !status.contains("No change saved") }
+            }
+            assert std.json.encode(sessionstore.show(store, state.objective_id)?) == std.json.encode(state)
+            assert sessionstore.history(store, state.objective_id, 0)?.len() == history_before
+        }
+    }
+}

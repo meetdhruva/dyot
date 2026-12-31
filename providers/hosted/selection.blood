@@ -42,6 +42,7 @@ pub struct Connection {
     name: str = ""
 }
 
+@derive(std.Eq)
 pub struct Selection {
     priv connection: Connection
     priv protocol: inference.Protocol
@@ -66,80 +67,13 @@ pub fn Selection.model_id(selection: Selection) -> str { selection.model.clone()
 pub fn Selection.thinking_mode(selection: Selection) -> inference.Thinking { selection.thinking }
 pub fn Selection.output_limit(selection: Selection) -> u64 { selection.max_output_tokens }
 
-priv const DEFAULT_OUTPUT_TOKENS: u64 = 4096
-priv const DEEPSEEK_DEFAULT_THINKING: inference.Thinking = .High
-
-priv struct Model {
-    id: str
-    preferred: bool = false
-    protocol: inference.Protocol = .ChatCompletions
-    default_thinking: inference.Thinking
-    modes: Vec<inference.Thinking>
-    max_output_tokens: u64 = inference.MAX_OUTPUT_TOKENS
-}
-
-priv struct Provider {
-    id: str
-    route: Route
-    models: Vec<Model>
-}
-
-priv fn responses_efforts(allow_none: bool) -> Vec<inference.Thinking> {
-    if !allow_none { return inference.available_efforts(.Responses) }
-    let modes: Vec<inference.Thinking> = [.None]
-    for mode in inference.available_efforts(.Responses) { modes.push(mode) }
-    modes
-}
-
-priv fn with_off(efforts: Vec<inference.Thinking>) -> Vec<inference.Thinking> {
-    let modes: Vec<inference.Thinking> = [.Off]
-    for effort in efforts { modes.push(effort) }
-    modes
-}
-
-priv fn providers() -> Vec<Provider> {
-    let flash = with_off(inference.available_efforts(.ChatCompletions))
-    let adaptive = inference.available_efforts(.Messages)
-    [
-        Provider {
-            id: "opencode-go"
-            route: .OpenCodeGo
-            models: [
-                Model { id: "deepseek-v4.1-flash", default_thinking: DEEPSEEK_DEFAULT_THINKING, preferred: true, modes: flash.clone() },
-                Model { id: "deepseek-v4-pro", default_thinking: DEEPSEEK_DEFAULT_THINKING, modes: [.Off, .High, .Max] },
-                Model { id: "deepseek-v4.1-flash-fast", default_thinking: DEEPSEEK_DEFAULT_THINKING, modes: move flash },
-                Model { id: "claude-haiku-5-5", protocol: .Messages, default_thinking: .Medium, modes: with_off(adaptive) }
-            ]
-        },
-        Provider {
-            id: "anthropic"
-            route: .Anthropic
-            models: [
-                Model { protocol: .Messages, default_thinking: .Default, id: "claude-sonnet-5-6", preferred: true, modes: adaptive.clone() },
-                Model { protocol: .Messages, default_thinking: .Default, id: "claude-haiku-5-5", modes: with_off(adaptive) },
-                Model { protocol: .Messages, default_thinking: .Default, id: "claude-opus-5-6", modes: adaptive.clone() }
-            ]
-        },
-        Provider {
-            id: "openai"
-            route: .OpenAI
-            models: [
-                Model { id: "gpt-6.2-sol", preferred: true, protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(false) },
-                Model { id: "gpt-6.3-astra", protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(false) },
-                Model { id: "gpt-6-luna", protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(true) },
-                Model { id: "gpt-6.1-terra", protocol: .Responses, default_thinking: .Medium, modes: responses_efforts(true) }
-            ]
-        }
-    ]
-}
-
 priv fn unknown_provider() -> InvalidSelection {
     InvalidSelection { message: "Unknown --provider. Use dyot models to list supported providers." }
 }
 
 priv fn provider_for(id: str) -> Provider fails { InvalidSelection } {
     for provider in providers() {
-        if provider.id == id { return provider.clone() }
+        if provider.route.provider_id() == id { return provider.clone() }
     }
     fail unknown_provider()
 }
@@ -207,16 +141,16 @@ pub fn resolve(preferences: Preferences) -> Selection fails { InvalidSelection }
         } else if model.id != preferences.model { continue }
         return bind(provider, model, preferences)?
     }
-    fail InvalidSelection { message: "Unknown --model for ${provider.id}. Use dyot models --provider ${provider.id} to list supported models." }
+    fail InvalidSelection { message: "Unknown --model for ${provider.route.provider_id()}. Use dyot models --provider ${provider.route.provider_id()} to list supported models." }
 }
 
 pub fn describe(provider: str) -> str fails { InvalidSelection } {
     let text = ""
     for entry in providers() {
-        if !provider.is_empty() && entry.id != provider { continue }
+        if !provider.is_empty() && entry.route.provider_id() != provider { continue }
         if !text.is_empty() { text.push("\n") }
         let access = if entry.route.catalog_requires_key() { "credential pipe required" } else { "anonymous" }
-        text.push("${entry.id}   (live listing: $access)\n")
+        text.push("${entry.route.provider_id()}   (live listing: $access)\n")
         for model in entry.models {
             let preferred = if model.preferred { " (default)" } else { "" }
             text.push("  ${model.id}$preferred   --thinking ${choices(model)}   (${model.protocol.id()}, ${default_thinking_label(model)}, output ${model.protocol.minimum_output_tokens()}..${model.max_output_tokens})\n")
