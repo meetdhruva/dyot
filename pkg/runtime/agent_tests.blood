@@ -809,3 +809,96 @@ test "rejected patch recovery consumes the inspection correction allowance" {
     assert result.changes.is_empty() && result.evidence.is_empty()
     assert result.summary.contains("Duplicate recovery unavailable")
 }
+
+test "agent repeated invalid patch identity excludes summary" {
+    let first = agent_edit("rules.blood", "v <= 1", "v <= 1")
+    let second = first.clone()
+    second.summary = "Try the same patch again"
+    let result = agent_run([first, second, agent_action("finish")])?
+    assert result.model_calls == 2
+    assert result.status == "blocked"
+    assert result.summary.starts_with("Repeated invalid action without progress.")
+    assert result.summary.contains("patch before and after are identical")
+}
+
+layer AgentInvalidWireOrder: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let count = calls.fetch_add(1, .Relaxed)
+        let content = if count == 0 {
+            std.json.encode(agent_edit("rules.blood", "v <= 1", "v <= 1"))
+        } else {
+            r#"{"line_count":0,"start_line":0,"summary":"Try again","tests":"","after":"v <= 1","before":"v <= 1","text":"","path":"rules.blood","op":"patch"}"#
+        }
+        Completion { model: "offline", content, prompt_tokens: 1, output_tokens: 1 }
+    }
+}
+
+test "agent repeated invalid patch identity excludes wire field order" {
+    provide { AgentFixtureSource, AgentInvalidWireOrder, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.model_calls == 2
+        assert result.status == "blocked"
+        assert result.summary.starts_with("Repeated invalid action without progress.")
+    }
+}
+
+test "agent invalid action identity preserves parameters and changed diagnostics" {
+    let first = agent_edit("rules.blood", "v <= 1", "v <= 1")
+    let different = agent_edit("rules.blood", "v == 1", "v == 1")
+    let result = agent_run([first, different, agent_action("finish")])?
+    assert result.model_calls == 3 && result.status == "explanation"
+    let missing_summary = agent_edit("rules.blood", "v <= 1", "v <= 1")
+    missing_summary.summary = ""
+    let result = agent_run([missing_summary, agent_edit("rules.blood", "v <= 1", "v <= 1"), agent_action("finish")])?
+    assert result.model_calls == 3 && result.status == "explanation"
+}
+
+test "agent corrects an invalid action and proves the changed candidate" {
+    let result = agent_run([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v <= 1"),
+        agent_edit("rules.blood", "v <= 1", "v < 1"), agent_check(), agent_action("finish")
+    ])?
+    assert result.model_calls == 6
+    assert result.status == "ready_for_review"
+    assert result.changes.len() == 1 && result.evidence == "PRIVATE_HOST_PROOF"
+}
+
+layer AgentMissingCount: Model {
+    let calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn complete(request: str) -> Completion {
+        let content = if calls.fetch_add(1, .Relaxed) == 0 {
+            r#"{"op":"read","path":"rules.blood","start_line":1,"before":"","after":"","tests":"","summary":"Read","text":""}"#
+        } else {
+            r#"{"summary":"Retry","text":"","tests":"","after":"","before":"","start_line":1,"path":"rules.blood","op":"read"}"#
+        }
+        Completion { model: "offline", content, prompt_tokens: 1, output_tokens: 1 }
+    }
+}
+
+test "an omitted action field cannot consume another attempt by changing the summary and key order" {
+    provide { AgentFixtureSource, AgentMissingCount, AgentProgress, AgentFixtureChecks } {
+        let result = investigate("Boundary issue", agent_project())?
+        assert result.status == "blocked" && result.model_calls == 2
+        assert result.summary.contains("Repeated invalid action without progress.")
+        assert result.summary.contains("expected all nine action fields")
+    }
+}
+
+priv fn rejected_identity(text: str) -> str {
+    let .Err(InvalidAgentAction { fingerprint, .. }) = try prepare_agent_action(text) else { return "" }
+    move fingerprint
+}
+
+test "schema rejection identity retains offending fields, types and array order" {
+    let first = r#"{"op":"read","start_line":"1","summary":"read","extra":{"a":1,"b":[2,3]}}"#
+    let reordered = r#"{"summary":"again","extra":{"b":[2, 3], "a":1},"op":"re\u0061d","start_line":"1"}"#
+    let key = rejected_identity(first)
+    assert !key.is_empty() && key == rejected_identity(reordered)
+    assert key != rejected_identity(first.replace("[2,3]", "[3,2]"))
+    assert key != rejected_identity(first.replace("extra", "unknown"))
+    assert key != rejected_identity(first.replace("\"1\"", "1"))
+    assert key != rejected_identity(first.replace("\"summary\":\"read\"", "\"summary\":1"))
+    assert rejected_identity("bad-json") != rejected_identity("bad-json-2")
+}

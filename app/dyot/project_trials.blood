@@ -73,12 +73,18 @@ priv fn suite_diagnostic(suite: str, error: bloodchecks.CheckError) -> str {
     "Cannot verify $suite. $reason"
 }
 
+priv fn compiler_source_paths(project: identity.ProjectInputs) -> Vec<str> {
+    let paths: Vec<str> = []
+    for file in project.files { if file.path.ends_with(".blood") { paths.push(file.path.clone()) } }
+    move paths
+}
+
 priv fn run_suites(input: CapturedProject, suites: Vec<str>, directory: str, changes: Vec<domain.Change>)
     -> runtime.ProjectRun needs { std.os.Libc, std.sys.Process, std.sys.Clock }
     fails { localfiles.Refused, std.os.Errno, runtime.Rejected }
 {
     check_cancellation()?
-    let observed = bloodchecks.observe_suites(input.paths.compiler, directory, suites) catch {
+    let observed = bloodchecks.observe_suites(input.paths.compiler, directory, suites, compiler_source_paths(input.files.manifest())) catch {
         std.sys.IoError { .. } => fail runtime.Rejected { message: "cannot run the Blood VM" },
         error => return runtime.ProjectRun { results: [], diagnostic: suite_diagnostic("selected suites", error) }
     }

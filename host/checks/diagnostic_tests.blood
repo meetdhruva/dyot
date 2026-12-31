@@ -49,3 +49,75 @@ test "compiler refusal diagnostic rejects statuses unrelated paths and incomplet
 test "syntax diagnostic exposes only the first verified allowlisted code" {
     assert observe_report(DIAGNOSTIC_SYNTAX, 2, "rules_tests.blood")?.diagnostic == "Compiler reported unclosed_delimiter"
 }
+
+test "compiler refusal attributes one declared location without accepting a test result" {
+    for text in [DIAGNOSTIC_UNBOUND, DIAGNOSTIC_TYPE, DIAGNOSTIC_TYPE.replace(" --> ", "  --> ")] {
+        let result = observe_report(text, 2, "rules_tests.blood", ["rules.blood", "rules_tests.blood"])?
+        assert result.results.is_empty()
+        assert result.diagnostic.ends_with(" at rules.blood:2:26")
+        assert !result.diagnostic.contains("missing")
+        assert !result.diagnostic.contains("expected")
+        assert (try parse_trial(text, 2, "rules_tests.blood")).is_err()
+    }
+}
+
+test "declared compiler locations fall back when attribution is incomplete or unsafe" {
+    let paths: Vec<str> = ["rules.blood", "rules_tests.blood"]
+    for text in [
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "other.blood:2:26"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "/private/rules.blood:2:26"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "../rules.blood:2:26"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "rules.blood:0:26"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "rules.blood:02:26"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "rules.blood:2:0"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "rules.blood:2:262145"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "rules.blood:2:99999999999999999999"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "rules.blood:2:26:4"),
+        DIAGNOSTIC_UNBOUND.replace("rules.blood:2:26", "rules.blood:2:+26"),
+        DIAGNOSTIC_UNBOUND.replace(" --> rules.blood:2:26", " --> rules.blood:3:26"),
+        DIAGNOSTIC_UNBOUND.replace(" --> rules.blood:2:26", " --> rules.blood:2:26 extra"),
+        DIAGNOSTIC_UNBOUND.replace(" --> rules.blood:2:26", " --> rules.blood:2:26\\n --> rules.blood:2:26"),
+        DIAGNOSTIC_UNBOUND.replace("missing (rules.blood)", "missing \\u001b[31m (rules.blood)"),
+        DIAGNOSTIC_UNBOUND.replace("missing (rules.blood)", "missing \\r (rules.blood)"),
+        DIAGNOSTIC_UNBOUND.replace(" --> rules.blood:2:26", "no location"),
+        DIAGNOSTIC_UNBOUND.replace(" --> rules.blood:2:26", "   --> rules.blood:2:26"),
+        DIAGNOSTIC_UNBOUND.replace(" --> rules.blood:2:26", " --> rules.blood:2:26\\n[check] rejected type_mismatch: incomplete"),
+        DIAGNOSTIC_UNBOUND.replace(" at rules.blood:2:26", " near rules.blood:2:26")
+    ] {
+        let result = observe_report(text, 2, "rules_tests.blood", paths)?
+        assert result.results.is_empty()
+        assert result.diagnostic == "Compiler reported unbound_name"
+    }
+    assert observe_report(DIAGNOSTIC_UNBOUND, 2, "rules_tests.blood", [])?.diagnostic == "Compiler reported unbound_name"
+    assert observe_report(DIAGNOSTIC_UNBOUND, 2, "rules_tests.blood", ["rules_tests.blood"])?.diagnostic == "Compiler reported unbound_name"
+    assert observe_report(DIAGNOSTIC_UNBOUND, 2, "rules_tests.blood", ["rules.blood", "rules.blood"])?.diagnostic == "Compiler reported unbound_name"
+    assert observe_report(DIAGNOSTIC_UNBOUND, 2, "rules_tests.blood", ["rules.blood", "../private.blood"])?.diagnostic == "Compiler reported unbound_name"
+    assert observe_report(DIAGNOSTIC_SYNTAX, 2, "rules_tests.blood", paths)?.diagnostic == "Compiler reported unclosed_delimiter"
+    let oversized = DIAGNOSTIC_UNBOUND.replace("missing (rules.blood)", "x".repeat(16385))
+    assert observe_report(oversized, 2, "rules_tests.blood", paths)?.diagnostic == "Compiler reported unbound_name"
+}
+
+test "declared compiler locations accept one syntax location and retain nested identity" {
+    let text = DIAGNOSTIC_UNBOUND.replace("unbound_name:", "unclosed_delimiter:").replace("rules.blood", "src/rules.blood")
+    let result = observe_report(text, 2, "rules_tests.blood", ["src/rules.blood"])?
+    assert result.results.is_empty()
+    assert result.diagnostic == "Compiler reported unclosed_delimiter at src/rules.blood:2:26"
+}
+
+
+priv fn location_refusals(second: str) -> str {
+    let first = std.json.encode("[check] rejected type_mismatch: withheld at rules.blood:2:26\n --> rules.blood:2:26")
+    let next = std.json.encode(second)
+    let choice = "{\"path\":\"rules_tests.blood\",\"cached\":false,\"observation\":null,\"refusal\":"
+    "{\"route\":\"query-v2\",\"requested_engine\":\"vm\",\"listing\":false,\"ok\":false,\"exit_code\":2,\"listed\":0,\"executed\":0,\"cached\":0,\"passed\":0,\"failed\":0,\"skipped\":0,\"omitted\":0,\"picked\":2,\"refused\":2,\"choices\":[${choice}${first}},${choice}${next}}],\"refusals\":[{\"name\":\"first\",\"why\":${first}},{\"name\":\"second\",\"why\":${next}}]}"
+}
+
+test "compiler locations require complete agreement across refusals" {
+    let reason = "[check] rejected type_mismatch: withheld at rules.blood:2:26\n --> rules.blood:2:26"
+    assert observe_report(location_refusals(reason), 2, "rules_tests.blood", ["rules.blood"])?.diagnostic == "Compiler reported type_mismatch at rules.blood:2:26"
+    for other in [reason.replace(":2:26", ":3:26"), reason.replace(" --> rules.blood:2:26", ""), reason.replace("rules.blood", "other.blood")] {
+        let result = observe_report(location_refusals(other), 2, "rules_tests.blood", ["rules.blood"])?
+        assert result.results.is_empty()
+        assert result.diagnostic == "Compiler reported type_mismatch"
+    }
+}

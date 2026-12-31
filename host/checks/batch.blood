@@ -9,7 +9,7 @@ priv fn valid_suites(suites: Vec<str>) -> bool {
     true
 }
 
-pub fn observe_suites(compiler: str, stage: str, suites: Vec<str>) -> TrialReport
+pub fn observe_suites(compiler: str, stage: str, suites: Vec<str>, declared_paths: Vec<str> = []) -> TrialReport
     needs { std.sys.Process, std.sys.Clock } fails { CheckError, std.sys.IoError }
 {
     if !valid_suites(suites) { fail .InvalidInput }
@@ -26,7 +26,7 @@ pub fn observe_suites(compiler: str, stage: str, suites: Vec<str>) -> TrialRepor
             TrialReport { results: results.clone(), diagnostic: if failures > 0 { "Regression failures $failures${assertion_diagnostic(report.text)}" } else { "" } }
         },
         .Err(error) => {
-            let diagnostic = observe_report(report.text, report.status, suites[0]) catch { _ => fail error }
+            let diagnostic = observe_report(report.text, report.status, suites[0], declared_paths) catch { _ => fail error }
             if !diagnostic.results.is_empty() { fail error }
             move diagnostic
         }

@@ -63,20 +63,63 @@ pub fn agent_operation_name(operation: AgentOperation) -> str {
 
 priv struct PreparedAgentAction { action: AgentAction, operation: AgentOperation }
 
+priv struct InvalidAgentAction { message: str, fingerprint: str }
+
 pub fn read_agent_action(text: str) -> AgentAction fails { Rejected } {
-    prepare_agent_action(text)?.action.clone()
+    let prepared = prepare_agent_action(text) catch {
+        InvalidAgentAction { message, .. } => fail Rejected { message }
+    }
+    prepared.action.clone()
 }
 
-priv fn prepare_agent_action(text: str) -> PreparedAgentAction fails { Rejected } {
-    let doc = object(text)?
-    let node = doc.root()
+priv fn parse_agent_action(node: std.json.DocNode) -> AgentAction fails { Rejected } {
     if node.len() != 9 { reject("expected all nine action fields")? }
     let action = AgentAction {
         op: field(node, "op")?, path: field(node, "path")?, text: field(node, "text")?
         before: field(node, "before")?, after: field(node, "after")?, tests: field(node, "tests")?
         summary: field(node, "summary")?, start_line: count_tokens(node, "start_line")?, line_count: count_tokens(node, "line_count")?
     }
-    let operation = prepare_agent_operation(action)?
+    move action
+}
+
+priv fn rejected_action_value(node: std.json.DocNode, root: bool = false) -> str {
+    if node.is_array() {
+        let elements = node.elems()
+        let items: Vec<str> = []
+        loop {
+            let .Some(item) = elements.next(node) else { break }
+            items.push(rejected_action_value(item))
+        }
+        return "[${std.text.join(items, ",")}]"
+    }
+    if !node.is_object() { return node.encode() }
+    let fields = node.fields()
+    let entries: Vec<str> = []
+    loop {
+        let .Some(entry) = fields.next(node) else { break }
+        let name = entry.key_str()
+        let value = if root && name == "summary" && entry.value.as_str().is_some() { "\"\"" } else { rejected_action_value(entry.value) }
+        entries.push("${std.json.encode(name)}:$value")
+    }
+    entries.sort_by { a, b => std.text.cmp(a, b) }
+    "{${std.text.join(entries, ",")}}"
+}
+
+priv fn invalid_agent_action(node: std.json.DocNode, message: str) -> InvalidAgentAction {
+    let fingerprint = identity.sha256("${rejected_action_value(node, true)}:${std.json.encode(message)}")
+    InvalidAgentAction { message: message.clone(), fingerprint }
+}
+
+priv fn prepare_agent_action(text: str) -> PreparedAgentAction fails { InvalidAgentAction } {
+    let doc = object(text) catch {
+        Rejected { message } => fail InvalidAgentAction { message, fingerprint: identity.sha256(text) }
+    }
+    let action = parse_agent_action(doc.root()) catch {
+        Rejected { message } => fail invalid_agent_action(doc.root(), message)
+    }
+    let operation = prepare_agent_operation(action) catch {
+        Rejected { message } => fail invalid_agent_action(doc.root(), message)
+    }
     PreparedAgentAction { action: move action, operation: move operation }
 }
 
