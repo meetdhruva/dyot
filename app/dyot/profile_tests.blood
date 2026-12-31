@@ -1,0 +1,46 @@
+namespace dyot
+
+priv fn sample_profiles() -> str {
+    r#"{"version":1,"connections":[{"name":"studio","provider":"opencode-go"},{"name":"other","provider":"anthropic"}],"profiles":[{"name":"brief","connection":"studio","thinking":"high","max_output_tokens":700},{"name":"primary","connection":"other"},{"name":"obsolete","connection":"studio","model":"unavailable-model"}]}"#
+}
+
+test "offline profile preview explains inheritance and flag precedence without an account secret" {
+    let base = ["models", "--connections", "/private/accounts.json", "--profile", "brief"]
+    let saved = bundled_catalog(dyotcli.with_connections(dyotcli.parse(base)?, sample_profiles())?)?
+    for expected in ["Profile brief", "studio (opencode-go)", "(offering default)", "high (profile)", "700 tokens including thinking (profile)"] {
+        assert saved.contains(expected)
+    }
+    assert saved.contains("--thinking ") && saved.contains("--max-output-tokens 1..")
+    assert !saved.contains("/private") && !saved.contains("obsolete") && !saved.contains("other")
+    let flags = ["models", "--connections", "/private/accounts.json", "--profile", "brief", "--thinking", "off", "--max-output-tokens", "1000"]
+    let changed = bundled_catalog(dyotcli.with_connections(dyotcli.parse(flags)?, sample_profiles())?)?
+    assert changed.contains("off (command line)") && changed.contains("1000 tokens including thinking (command line)")
+    let direct = ["models", "--connections", "/private/accounts.json", "--profile", "primary"]
+    let delegated = bundled_catalog(dyotcli.with_connections(dyotcli.parse(direct)?, sample_profiles())?)?
+    assert delegated.contains("provider default") && delegated.contains("(Dyot default)")
+    let reset = ["models", "--connections", "/private/accounts.json", "--profile", "primary", "--thinking", "default"]
+    let pinned = sample_profiles().replace(r#""name":"primary""#, r#""name":"primary","thinking":"high""#)
+    assert bundled_catalog(dyotcli.with_connections(dyotcli.parse(reset)?, pinned)?)? == delegated
+}
+
+test "a stale or incompatible profile cannot select a substitute offering" {
+    let stale = ["models", "--connections", "/private/accounts.json", "--profile", "obsolete"]
+    assert (try bundled_catalog(dyotcli.with_connections(dyotcli.parse(stale)?, sample_profiles())?)).is_err()
+    let incompatible = ["models", "--connections", "/private/accounts.json", "--profile", "brief", "--thinking", "xhigh"]
+    assert (try bundled_catalog(dyotcli.with_connections(dyotcli.parse(incompatible)?, sample_profiles())?)).is_err()
+    let list = ["models", "--connections", "/private/accounts.json", "--connection", "studio"]
+    let catalog = bundled_catalog(dyotcli.with_connections(dyotcli.parse(list)?, sample_profiles())?)?
+    assert catalog.contains("--profile obsolete") && catalog.contains("--profile brief")
+    assert !catalog.contains("--profile primary")
+}
+
+test "request identity uses resolved profile preferences and ignores their source" {
+    let named = ["solve", "--root", "/work", "--compiler", "/compiler", "--scratch", "/scratch", "--prompt", "Fix", "--connections", "/private/accounts.json", "--profile", "brief", "--key-fd", "3"]
+    let explicit = ["solve", "--root", "/work", "--compiler", "/compiler", "--scratch", "/scratch", "--prompt", "Fix", "--bind", "studio=opencode-go:4", "--connection", "studio", "--thinking", "high", "--max-output-tokens", "700"]
+    let requested = dyotcli.with_connections(dyotcli.parse(named)?, sample_profiles())?
+    let direct = dyotcli.parse(explicit)?
+    assert hosted.resolve(preferences(requested))? == hosted.resolve(preferences(direct))?
+    assert request_digest(requested) == request_digest(direct)
+    let changed = dyotcli.with_connections(dyotcli.parse(named)?, sample_profiles().replace("700", "800"))?
+    assert request_digest(requested) != request_digest(changed)
+}

@@ -1,0 +1,87 @@
+namespace dyotcli
+
+priv const PROFILE_FILE: str = r#"{"version":1,"connections":[{"name":"primary","provider":"opencode-go"},{"name":"backup","provider":"opencode-go"}],"profiles":[{"name":"daily","connection":"primary","model":"example-model","thinking":"high","max_output_tokens":600},{"name":"spare","connection":"backup"}]}"#
+
+priv fn profile_args(name: str) -> Vec<str> {
+    let args = without_flag(without_flag(session_solve_args(), "--provider"), "--key-fd")
+    set_session_flag(set_session_flag(args, "--connections", "/private/accounts.json"), "--profile", name)
+}
+
+test "every retained client resolves one profile before selecting a credential" {
+    let args = profile_args("daily")
+    for client in ["solve", "tui", "acp"] {
+        let launch = if client == "solve" { args.clone() } else { without_flag(without_flag(args, "--request-id"), "--prompt") }
+        launch[0] = client.clone()
+        if client == "acp" { launch.push("--agent") }
+        for binding in ["backup=opencode-go:3", "primary=opencode-go:4"] {
+            launch.push("--bind")
+            launch.push(binding.clone())
+        }
+        let selected = with_connections(parse(launch)?, PROFILE_FILE)?
+        assert selected.connection == "primary" && selected.key_fd == 4 && selected.provider == "opencode-go"
+        assert selected.model == "example-model" && selected.thinking == "high" && selected.max_output_tokens == "600"
+        assert selected.scope == SESSION_SCOPE && !selected.live_catalog && selected.profile.is_empty()
+        assert selected.profile_listing.names.is_empty()
+    }
+}
+
+test "profiles inherit omitted settings and command line overrides are independent" {
+    let args = set_session_flag(profile_args("daily"), "--key-fd", "5")
+    let model = with_connections(parse(set_session_flag(args, "--model", "replacement"))?, PROFILE_FILE)?
+    assert model.model == "replacement" && model.thinking == "high" && model.max_output_tokens == "600"
+    let effort = with_connections(parse(set_session_flag(args, "--thinking", "off"))?, PROFILE_FILE)?
+    assert effort.model == "example-model" && effort.thinking == "off" && effort.max_output_tokens == "600"
+    let reset = with_connections(parse(set_session_flag(args, "--thinking", "default"))?, PROFILE_FILE)?
+    assert reset.thinking.is_empty() && reset.model == "example-model" && reset.max_output_tokens == "600"
+    let limit = with_connections(parse(set_session_flag(args, "--max-output-tokens", "512"))?, PROFILE_FILE)?
+    assert limit.model == "example-model" && limit.thinking == "high" && limit.max_output_tokens == "512"
+    let spare = with_connections(parse(set_session_flag(args, "--profile", "spare"))?, PROFILE_FILE)?
+    assert spare.connection == "backup" && spare.provider == "opencode-go" && spare.key_fd == 5
+    assert spare.model.is_empty() && spare.thinking.is_empty() && spare.max_output_tokens.is_empty()
+    assert spare.bindings[0].key_fd == -1 && spare.bindings[1].key_fd == 5
+}
+
+test "selection cannot override a profile account or use another connection's descriptor" {
+    let args = profile_args("daily")
+    assert (try parse(without_flag(args, "--connections"))).is_err()
+    assert (try parse(set_session_flag(args, "--connection", "primary"))).is_err()
+    assert (try parse(set_session_flag(args, "--provider", "opencode-go"))).is_err()
+    assert (try parse(set_session_flag(args, "--port", "8080"))).is_err()
+    assert (try parse(set_session_flag(args, "--profile", "../bad"))).is_err()
+    let picker = set_session_flag(args, "--bind", "primary=opencode-go:3")
+    picker.push("--review")
+    picker.push("--pick")
+    assert (try parse(picker)).is_err()
+    assert (try with_connections(parse(args)?, PROFILE_FILE)).is_err()
+    let unknown = set_session_flag(profile_args("missing"), "--key-fd", "3")
+    assert (try with_connections(parse(unknown)?, PROFILE_FILE)).is_err()
+    for binding in ["primary=anthropic:3", "backup=opencode-go:3", "unknown=opencode-go:3"] {
+        let supplied = set_session_flag(args, "--bind", binding)
+        assert (try with_connections(parse(supplied)?, PROFILE_FILE)).is_err()
+    }
+}
+
+test "live inference requires an exact model from a profile or a flag" {
+    let args = set_session_flag(set_session_flag(profile_args("daily"), "--catalog", "live"), "--key-fd", "3")
+    let live = with_connections(parse(args)?, PROFILE_FILE)?
+    assert live.live_catalog && live.model == "example-model"
+    let spare = set_session_flag(args, "--profile", "spare")
+    assert (try with_connections(parse(spare)?, PROFILE_FILE)).is_err()
+    let explicit = with_connections(parse(set_session_flag(spare, "--model", "new-model"))?, PROFILE_FILE)?
+    assert explicit.model == "new-model" && explicit.live_catalog && explicit.connection == "backup"
+}
+
+test "listing profiles never selects a preference or authorizes credentials implicitly" {
+    let args: Vec<str> = ["models", "--connections", "/private/accounts.json"]
+    let all = with_connections(parse(args)?, PROFILE_FILE)?
+    assert all.profile_listing.names.len() == 2 && all.profile.is_empty() && all.model.is_empty()
+    let one = with_connections(parse(set_session_flag(args, "--connection", "backup"))?, PROFILE_FILE)?
+    assert one.profile_listing.names.len() == 1 && one.profile_listing.names[0].name == "spare"
+    assert (try parse(set_session_flag(args, "--model", "something"))).is_err()
+    let saved = set_session_flag(args, "--profile", "daily")
+    assert (try with_connections(parse(set_session_flag(saved, "--key-fd", "3"))?, PROFILE_FILE)).is_err()
+    let live = set_session_flag(saved, "--catalog", "live")
+    assert (try with_connections(parse(set_session_flag(live, "--bind", "backup=opencode-go:3"))?, PROFILE_FILE)).is_err()
+    assert (try parse(["models", "--profile", "daily"])).is_err()
+    assert (try parse(["doctor", "--profile", "daily"])).is_err()
+}

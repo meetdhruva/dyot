@@ -125,9 +125,9 @@ test "unsafe offered IDs are rejected without reflecting them" {
         let entry = synthetic_go().replace("\"id\":\"deepseek-next\"", "\"id\":${std.json.encode(id)}")
         assert (try compatible_models(.OpenCodeGo, go_catalog([entry.clone()]))).is_err()
     }
-    assert !valid_model_id("")
-    assert !valid_model_id("https://invalid.example/model")
-    assert valid_model_id("claude-haiku-9-9")
+    assert !inference.valid_model_id("")
+    assert !inference.valid_model_id("https://invalid.example/model")
+    assert inference.valid_model_id("claude-haiku-9-9")
 }
 
 test "output limits are positive numeric and never expand the local cap" {
@@ -153,9 +153,9 @@ test "partial pages unknown envelopes and continuation URLs reject" {
 test "catalog and ID lengths are bounded" {
     let id = "a"
     for _ in 0..255 { id.push("a") }
-    assert valid_model_id(id)
+    assert inference.valid_model_id(id)
     id.push("a")
-    assert !valid_model_id(id)
+    assert !inference.valid_model_id(id)
     let entries: Vec<str> = []
     for index in 0..1001 { entries.push("{\"id\":\"other-$index\"}") }
     assert (try compatible_models(.OpenCodeGo, go_catalog(entries))).is_err()

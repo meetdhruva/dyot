@@ -16,6 +16,8 @@ pub struct Options {
     provider: str,
     connection: str,
     connections_path: str,
+    profile: str = ""
+    profile_listing: ProfileListing = ProfileListing {}
     bindings: Vec<inference.Binding>,
     pick: bool,
     allow_model_switch: bool = false,
@@ -114,8 +116,9 @@ priv fn allows(mode: Mode, flag: str) -> bool {
         "--require-verifier" => mode is .Solve | .Apply | .Acp | .Tui | .Recover,
         "--approval" => mode is .Apply | .Reassess | .Recover,
         "--rerun-tests" => mode == .Reassess,
-        "--connections" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models | .Solve | .Tui,
-        "--model" | "--port" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp | .Solve | .Tui,
+        "--connections" | "--profile" | "--bind" | "--connection" | "--provider" | "--catalog" | "--key-fd" => mode is .Run | .Edit | .Acp | .Models | .Solve | .Tui,
+        "--port" => mode is .Run | .Edit | .Acp | .Solve | .Tui,
+        "--model" | "--thinking" | "--max-output-tokens" => mode is .Run | .Edit | .Acp | .Solve | .Tui | .Models,
         "--prompt" => mode is .Run | .Edit | .Solve,
         "--tests" | "--output" => mode is .Verify | .CheckReceipt | .Edit,
         "--compiler" | "--scratch" => mode is .Verify | .CheckReceipt | .Edit | .Solve | .Apply | .Reassess | .Acp | .Tui | .Recover,
@@ -214,6 +217,7 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
             "--file" => options.file = value.clone(),
             "--model" => options.model = value.clone(),
             "--connections" => options.connections_path = value.clone(),
+            "--profile" => options.profile = value.clone(),
             "--bind" => {
                 if binding_values.len() >= inference.MAX_BINDINGS { fail Invalid { message: "Too many named connections." } }
                 binding_values.push(value.clone())
@@ -280,6 +284,17 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
     options.bindings = inference.parse_bindings(binding_values) catch { inference.InvalidBinding(error) => { fail Invalid { message: error } } }
     let reads_file = !options.connections_path.is_empty()
     let named = reads_file || !options.bindings.is_empty()
+    let profiled = !options.profile.is_empty()
+    if profiled {
+        if !reads_file || !inference.is_connection_name(options.profile) {
+            fail Invalid { message: "--profile requires a valid profile name and an explicit --connections file." }
+        }
+        if !options.connection.is_empty() || options.pick {
+            fail Invalid { message: "--profile selects one connection and excludes --connection and --pick." }
+        }
+    } else if options.mode == .Models && (seen.contains("--model") || seen.contains("--thinking") || seen.contains("--max-output-tokens")) {
+        fail Invalid { message: "Use --profile to preview model, thinking or output overrides with models." }
+    }
     if reads_file && (!is_absolute(options.connections_path) || options.connections_path == "/") {
         fail Invalid { message: "--connections must be an absolute physical file path without aliases." }
     }
@@ -302,8 +317,8 @@ pub fn parse(args: [str]) -> Options fails { Invalid } {
         let available = false
         for binding in options.bindings { if binding.key_fd != -1 { available = true } }
         if !available { fail Invalid { message: "--pick requires at least one connection with a descriptor." } }
-    } else if named && (options.mode != .Models || options.live_catalog || options.key_fd != -1) && options.connection.is_empty() {
-        fail Invalid { message: "Named inference and live catalogs require --connection." }
+    } else if named && !profiled && (options.mode != .Models || options.live_catalog || options.key_fd != -1) && options.connection.is_empty() {
+        fail Invalid { message: "Named inference and live catalogs require --connection or --profile." }
     }
     if !reads_file { options = select_options(move options)? }
     if options.mode == .Models { return move options }
@@ -380,14 +395,16 @@ priv fn select_options(move options: Options) -> Options fails { Invalid } {
         return move options
     }
     if options.live_catalog && (options.provider.is_empty() || options.key_fd == -1 || options.model.is_empty()) {
-        fail Invalid { message: "Live catalog inference requires a provider, credential descriptor and explicit --model." }
+        fail Invalid { message: "Live catalog inference requires a provider, credential descriptor and an explicit model ID from --model or --profile." }
     }
     move options
 }
 
 pub fn with_connections(move options: Options, text: str) -> Options fails { Invalid } {
     if options.connections_path.is_empty() { fail Invalid { message: "A connections file must be selected explicitly." } }
-    let entries = inference.parse_connections(text) catch { inference.InvalidBinding(message) => { fail Invalid { message } } }
+    let file = inference.parse_connections(text) catch { inference.InvalidBinding(message) => { fail Invalid { message } } }
+    apply_launch_profile(mut options, file.profiles)?
+    let entries = move file.bindings
     for supplied in options.bindings {
         let selected = inference.binding_index(entries, supplied.name) catch { inference.InvalidBinding(message) => { fail Invalid { message } } }
         if entries[selected].provider != supplied.provider { fail Invalid { message: "A credential binding cannot replace a file connection's provider." } }

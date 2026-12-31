@@ -50,11 +50,11 @@ test "registry descriptor parsing shares exact decimal bounds" {
 priv fn connections_fixture() -> str { "{\"version\":1,\"connections\":[{\"name\":\"work\",\"provider\":\"anthropic\"},{\"name\":\"home\",\"provider\":\"anthropic\"}]}" }
 
 test "connections files preserve separate accounts and accept decoded valid names" {
-    let entries = parse_connections(connections_fixture())?
+    let entries = parse_connections(connections_fixture())?.bindings
     assert entries.len() == 2 && entries[0].name == "work" && entries[1].name == "home"
     assert entries[0].key_fd == -1 && entries[1].key_fd == -1
-    assert parse_connections(connections_fixture().replace("work", "w\\u006frk"))?[0].name == "work"
-    assert parse_connections(" \n${connections_fixture()}\t")?.len() == 2
+    assert parse_connections(connections_fixture().replace("work", "w\\u006frk"))?.bindings[0].name == "work"
+    assert parse_connections(" \n${connections_fixture()}\t")?.bindings.len() == 2
 }
 
 test "connections files enforce exact fields types duplicates escapes and bounds" {
@@ -70,7 +70,7 @@ test "connections files enforce exact fields types duplicates escapes and bounds
     }
     let padded = base.clone()
     while padded.len() < MAX_CONNECTIONS_BYTES { padded.push(" ") }
-    assert parse_connections(padded)?.len() == 2
+    assert parse_connections(padded)?.bindings.len() == 2
     padded.push(" ")
     assert (try parse_connections(padded)).is_err()
     let many = "{\"version\":1,\"connections\":["
@@ -78,6 +78,6 @@ test "connections files enforce exact fields types duplicates escapes and bounds
         if index != 0 { many.push(",") }
         many.push("{\"name\":\"account-${index}\",\"provider\":\"anthropic\"}")
     }
-    assert parse_connections("${many}]}")?.len() == MAX_BINDINGS
+    assert parse_connections("${many}]}")?.bindings.len() == MAX_BINDINGS
     assert (try parse_connections("${many},{\"name\":\"extra\",\"provider\":\"anthropic\"}]}")).is_err()
 }

@@ -11,15 +11,6 @@ priv fn invalid_catalog() -> InvalidSelection {
     InvalidSelection { message: "Model catalog is malformed, incomplete, or has no compatible models." }
 }
 
-priv fn valid_model_id(value: str) -> bool {
-    if value.is_empty() || value.len() > inference.MAX_MODEL_ID_BYTES { return false }
-    for byte in std.bytes.of_str(value) {
-        if !((byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 46 || byte == 95) { return false }
-    }
-    let first = value.byte(0)
-    (first >= 97 && first <= 122) || (first >= 48 && first <= 57)
-}
-
 priv fn catalog_object(root: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { InvalidSelection, std.json.Bad } {
     let .Some(value) = root.get_field(key)? else { return .None }
     if value.kind()? == .Null { return .None }
@@ -82,7 +73,7 @@ priv fn go_deepseek_model(item: std.json.Cursor, id: str) -> Option<Model> fails
     if !family.starts_with(GO_MODEL_PREFIX) { return .None }
     let .Some(canonical) = catalog_string(item, "canonical_id")? else { return .None }
     if !canonical.starts_with(GO_VENDOR) { return .None }
-    if !valid_model_id(id) || !valid_model_id(canonical[GO_VENDOR.len()..canonical.len()]) { fail invalid_catalog() }
+    if !inference.valid_model_id(id) || !inference.valid_model_id(canonical[GO_VENDOR.len()..canonical.len()]) { fail invalid_catalog() }
     if !canonical[GO_VENDOR.len()..canonical.len()].starts_with(GO_MODEL_PREFIX) { return .None }
     if catalog_string(item, "object")? != .Some("model") || catalog_string(item, "type")? != .Some("chat") { return .None }
     let .Some(api) = catalog_object(item, "api")? else { return .None }
@@ -110,7 +101,8 @@ priv fn go_deepseek_model(item: std.json.Cursor, id: str) -> Option<Model> fails
     for mode in positive { modes.push(mode) }
     let modes = adapter_modes(adapter, modes)?
     if modes.is_empty() { return .None }
-    .Some(Model { id: id.clone(), default_thinking: DEEPSEEK_DEFAULT_THINKING, modes, max_output_tokens })
+    let catalog_effort = catalog_default(reasoning, modes) catch { InvalidSelection { .. } => .None, _ => ? }
+    .Some(Model { id: id.clone(), default_thinking: DEEPSEEK_DEFAULT_THINKING, modes, max_output_tokens, catalog_effort })
 }
 
 priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails { InvalidSelection, std.json.Bad } {
@@ -118,7 +110,7 @@ priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     let .Some(family) = catalog_string(item, "family")? else { return .None }
     if family != "claude-haiku" { return .None }
     if catalog_string(item, "canonical_id")? != .Some("anthropic/$id") { return .None }
-    if !valid_model_id(id) { fail invalid_catalog() }
+    if !inference.valid_model_id(id) { fail invalid_catalog() }
     if catalog_string(item, "object")? != .Some("model") || catalog_string(item, "type")? != .Some("chat") { return .None }
     let .Some(api) = catalog_object(item, "api")? else { return .None }
     let .Some(adapter) = catalog_object(api, "messages")? else { return .None }
@@ -139,17 +131,18 @@ priv fn go_claude_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     let .Some(limit) = catalog_object(item, "limit")? else { return .None }
     let .Some(max_output_tokens) = catalog_limit(limit, "output")? else { return .None }
     let modes = adapter_modes(adapter, modes)?
-    let default_thinking = catalog_default(reasoning, .Medium)?
+    let catalog_effort = catalog_default(reasoning, modes)?
+    let default_thinking = catalog_effort.unwrap_or(.Medium)
     if !modes.contains(default_thinking) { return .None }
-    .Some(Model { id: id.clone(), protocol: .Messages, default_thinking, modes, max_output_tokens })
+    .Some(Model { id: id.clone(), protocol: .Messages, default_thinking, modes, max_output_tokens, catalog_effort })
 }
 
-priv fn catalog_default(reasoning: std.json.Cursor, fallback: inference.Thinking) -> inference.Thinking fails { InvalidSelection, std.json.Bad } {
-    let .Some(value) = catalog_object(reasoning, "default")? else { return fallback }
+priv fn catalog_default(reasoning: std.json.Cursor, modes: Vec<inference.Thinking>) -> Option<inference.Thinking> fails { InvalidSelection, std.json.Bad } {
+    let .Some(value) = catalog_object(reasoning, "default")? else { return .None }
     if catalog_string(value, "type")? != .Some("effort") { fail invalid_catalog() }
     let .Some(name) = catalog_string(value, "value")? else { fail invalid_catalog() }
-    for mode in inference.available_efforts(.Messages) {
-        if inference.effort_name(mode) == name { return mode }
+    for mode in modes {
+        if mode != .Off && inference.effort_name(mode) == name { return .Some(mode) }
     }
     fail invalid_catalog()
 }
@@ -187,7 +180,7 @@ priv fn anthropic_model(item: std.json.Cursor, id: str) -> Option<Model> fails {
     if catalog_string(item, "type")? != .Some("model") || catalog_string(item, "lifecycle")? != .Some("active") { return .None }
     let .Some(line) = catalog_string(item, "line")? else { return .None }
     if !anthropic_lines().contains(line) { return .None }
-    if !valid_model_id(id) { fail invalid_catalog() }
+    if !inference.valid_model_id(id) { fail invalid_catalog() }
     if !id.starts_with("${ANTHROPIC_MODEL_PREFIX}$line-") { return .None }
     let .Some(capabilities) = catalog_object(item, "capabilities")? else { return .None }
     if !catalog_support(capabilities, "structured_outputs")? { return .None }

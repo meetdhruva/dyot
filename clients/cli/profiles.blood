@@ -1,0 +1,47 @@
+namespace dyotcli
+
+pub struct ProfileName { name: str, connection: str }
+
+pub struct ProfileListing {
+    names: Vec<ProfileName> = []
+    saved_model: bool = false
+    saved_thinking: bool = false
+    saved_output_limit: bool = false
+}
+
+priv fn apply_launch_profile(mut options: Options, profiles: [inference.LaunchProfile]) fails { Invalid } {
+    if options.profile.is_empty() {
+        if options.mode == .Models && !options.live_catalog {
+            for profile in profiles {
+                if options.connection.is_empty() || options.connection == profile.connection {
+                    options.profile_listing.names.push(ProfileName { name: profile.name.clone(), connection: profile.connection.clone() })
+                }
+            }
+        }
+        return
+    }
+    for profile in profiles {
+        if profile.name != options.profile { continue }
+        options.connection = profile.connection.clone()
+        if options.model.is_empty() && !profile.model.is_empty() {
+            options.model = profile.model.clone()
+            options.profile_listing.saved_model = true
+        }
+        if options.thinking == inference.effort_name(.Default) {
+            options.thinking = ""
+        } else if options.thinking.is_empty() && profile.thinking is .Some(mode) {
+            options.thinking = inference.effort_name(mode)
+            options.profile_listing.saved_thinking = true
+        }
+        if options.max_output_tokens.is_empty() && profile.max_output_tokens is .Some(limit) {
+            options.max_output_tokens = std.text.show(limit)
+            options.profile_listing.saved_output_limit = true
+        }
+        if options.mode != .Models {
+            options.profile = ""
+            options.profile_listing = ProfileListing {}
+        }
+        return
+    }
+    fail Invalid { message: "Unknown --profile. Run dyot models with the selected --connections file to see profile names." }
+}

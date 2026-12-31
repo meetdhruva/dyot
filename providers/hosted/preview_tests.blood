@@ -1,0 +1,51 @@
+namespace hosted
+
+priv fn with_catalog_effort(value: str) -> str {
+    synthetic_go().replace("\"supported\":true", "\"supported\":true,\"default\":{\"type\":\"effort\",\"value\":\"$value\"}")
+}
+
+test "a compatible catalog default is distinct from the chosen effort and the local default" {
+    let preferences = Preferences { provider: "opencode-go", model: "deepseek-next" }
+    let .Discover(query) = prepare(preferences, true)? else { assert false; return }
+    let inherited = query.preview(go_catalog([synthetic_go()]))?
+    assert inherited.selection.thinking_mode() == .High
+    assert !inherited.controls().contains("catalog default")
+    let body = go_catalog([with_catalog_effort("low")])
+    let reported = query.preview(body)?
+    assert reported.selection == inherited.selection
+    assert reported.controls().contains("default high, catalog default low")
+    assert describe_live(.OpenCodeGo, body)?.contains("catalog default low")
+    preferences.thinking = "max"
+    let .Discover(explicit) = prepare(preferences, true)? else { assert false; return }
+    let override = explicit.preview(body)?
+    assert override.selection == explicit.select(body)?
+    assert override.selection.thinking_mode() == .Max && override.controls() == reported.controls()
+}
+
+test "unknown or adapter excluded hints cannot expand the active controls" {
+    let .Discover(query) = prepare(Preferences { provider: "opencode-go", model: "deepseek-next" }, true)? else { assert false; return }
+    let narrowed = with_catalog_effort("low").replace(r#""sdk":"ignored""#, r#""capabilities":{"reasoning":{"effort":["high"],"toggle":false}}"#)
+    let restricted = query.preview(go_catalog([narrowed.clone()]))?
+    assert restricted.controls().contains("--thinking high (default high)")
+    for entry in [with_catalog_effort("future"), with_catalog_effort("off"), narrowed] {
+        let result = query.preview(go_catalog([entry.clone()]))?
+        assert result.selection.thinking_mode() == .High
+        assert !result.controls().contains("catalog default") && !result.controls().contains("future")
+    }
+}
+
+test "reported, deferred and bundled defaults have distinct previews" {
+    let go = Preferences { provider: "opencode-go", model: "claude-haiku-5-5" }
+    let .Discover(query) = prepare(go, true)? else { assert false; return }
+    let served = query.preview(go_catalog([synthetic_go_haiku()]))?
+    assert served.controls().contains("catalog default medium")
+    assert served.selection.thinking_mode() == .Medium
+    let bundled = preview(go)?
+    assert bundled.selection == resolve(go)?
+    assert !bundled.controls().contains("catalog default")
+    let direct = preview(Preferences { provider: "anthropic", model: go.model.clone() })?
+    assert direct.controls().contains("provider default") && direct.selection.thinking_mode() == .Default
+    let responses = preview(Preferences { provider: "openai" })?
+    assert responses.controls().contains("--max-output-tokens 16..")
+    assert !responses.controls().contains("catalog default")
+}

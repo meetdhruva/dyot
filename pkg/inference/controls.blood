@@ -54,3 +54,12 @@ pub fn Protocol.effort(protocol: Protocol, name: str) -> Option<Thinking> {
     }
     .None
 }
+
+pub fn valid_model_id(value: str) -> bool {
+    if value.is_empty() || value.len() > MAX_MODEL_ID_BYTES { return false }
+    for byte in std.bytes.of_str(value) {
+        if !((byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 45 || byte == 46 || byte == 95) { return false }
+    }
+    let first = value.byte(0)
+    (first >= 97 && first <= 122) || (first >= 48 && first <= 57)
+}
