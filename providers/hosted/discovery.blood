@@ -44,7 +44,7 @@ priv fn live_protocol(provider: Provider, id: str) -> inference.Protocol fails {
             if id.starts_with(GO_HAIKU_PREFIX) && id.len() > GO_HAIKU_PREFIX.len() { return .Messages }
         }
         if provider.route == .Anthropic {
-            for line in ["haiku", "sonnet", "opus"] {
+            for line in anthropic_lines() {
                 let prefix = "${ANTHROPIC_MODEL_PREFIX}$line-"
                 if id.starts_with(prefix) && id.len() > prefix.len() { return .Messages }
             }
