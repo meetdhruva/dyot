@@ -123,12 +123,8 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
     if explicit_directory && (options.mode == .Tui || options.mode == .Acp) && options.scope.is_empty() {
         fail Invalid { message: "An explicit session directory requires --scope for this client." }
     }
-    if options.mode == .Tui && options.live_catalog { fail Invalid { message: "The terminal client requires the bundled model catalog." } }
-    if options.mode == .Acp {
-        if options.live_catalog { fail Invalid { message: "Persistent ACP requires the bundled model catalog." } }
-        if !options.agent {
-            fail Invalid { message: "Persistent ACP requires --agent." }
-        }
+    if options.mode == .Acp && !options.agent {
+        fail Invalid { message: "Persistent ACP requires --agent." }
     }
     if options.mode == .Recover && (options.scope.is_empty() || options.objective.is_empty() || options.revision == 0) {
         fail Invalid { message: "Retained recovery requires --scope, --resume and --revision." }
@@ -143,8 +139,8 @@ priv fn validate_session_options(options: Options, seen: Vec<str>) fails { Inval
         if options.mode == .Apply && options.objective.is_empty() {
             fail Invalid { message: "Persistent apply requires --resume and --revision." }
         }
-        if options.pick || options.review || options.live_catalog {
-            fail Invalid { message: "Persistent work excludes --pick, --review and --catalog live." }
+        if options.pick || options.review {
+            fail Invalid { message: "Persistent work excludes --pick and --review." }
         }
         if options.mode == .Solve && options.stdin_prompt == !options.prompt.is_empty() {
             fail Invalid { message: "Persistent solve requires exactly one --prompt or stdin operand -." }

@@ -6,8 +6,13 @@ priv fn backend_context(state: runtime.SessionState, route: str) -> InteractiveC
 
 priv fn backend_route_id(choice: acp.ModelChoice) -> str { "${choice.model}|${choice.thinking}" }
 
+priv fn backend_current_route(selection: hosted.Selection) -> str {
+    backend_route_id(acp.ModelChoice { model: selection.model_id(), thinking: inference.effort_name(selection.thinking_mode()) })
+}
+
 priv fn backend_selection(initial: hosted.Selection, route: str) -> hosted.Selection fails { InteractiveFailure } {
-    if route.is_empty() { return initial.clone() }
+    if route.is_empty() || route == backend_current_route(initial) { return initial.clone() }
+    if !initial.is_bundled() { fail InteractiveFailure { message: "A live selection fixes the model and effort at launch." } }
     let menu = editor_models(initial) catch { hosted.InvalidSelection { message } => fail InteractiveFailure { message } }
     for option in menu.options {
         for effort in option.modes {
@@ -120,12 +125,16 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } fails { Interac
 layer PersistentInteractive(options: dyotcli.Options, store: sessionstore.Store, initial: hosted.Selection, session: Option<inferencehttp.Session>, move last_request: std.sync.Mutex<InteractiveDispatch>): InteractiveWork
 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, terminal.TermWakeSys } {
     fn initial() -> InteractiveSnapshot fails { InteractiveFailure } {
-        let menu = editor_models(initial) catch { hosted.InvalidSelection { message } => fail InteractiveFailure { message } }
+        let route = backend_current_route(initial)
         let routes: Vec<interactive.Choice> = []
-        for option in menu.options {
-            for effort in option.modes { routes.push(interactive.Choice { id: backend_route_id(acp.ModelChoice { model: option.model.clone(), thinking: effort.clone() }), label: "${option.name} / $effort" }) }
+        if initial.is_bundled() {
+            let menu = editor_models(initial) catch { hosted.InvalidSelection { message } => fail InteractiveFailure { message } }
+            for option in menu.options {
+                for effort in option.modes { routes.push(interactive.Choice { id: backend_route_id(acp.ModelChoice { model: option.model.clone(), thinking: effort.clone() }), label: "${option.name} / $effort" }) }
+            }
+        } else {
+            routes.push(interactive.Choice { id: route.clone(), label: "${selection_label(initial)} (live, fixed at launch)" })
         }
-        let route = backend_route_id(menu.current)
         let snapshot = InteractiveSnapshot {
             context: InteractiveContext { route_id: route.clone() }
             inspect_objective: options.objective.clone()
@@ -257,13 +266,10 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
     }
 }
 
-pub fn serve_persistent_interactive(options: dyotcli.Options, session: Option<inferencehttp.Session>) -> u8
+priv fn serve_persistent_interactive(options: dyotcli.Options, store: sessionstore.Store, initial: hosted.Selection, session: Option<inferencehttp.Session>) -> u8
 needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Random, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup }
-fails { runtime.Rejected, hosted.InvalidSelection } {
+fails { runtime.Rejected } {
     if options.scope.is_empty() { fail runtime.Rejected { message: "Select an explicit session scope before opening the terminal." } }
-    let store = sessionstore.open(options.session_dir)?
-    require_scope(store, options)?
-    let initial = hosted.resolve(preferences(options))?
     let last_request = std.sync.Mutex.new<InteractiveDispatch>(InteractiveDispatch {})
     let result = provide { PersistentInteractive(options, store, initial, session, move last_request) } { interactive_terminal()? }
     result

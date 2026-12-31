@@ -42,6 +42,7 @@ pub struct Connection {
     name: str = ""
 }
 
+@derive(std.Eq)
 pub struct Selection {
     priv connection: Connection
     priv protocol: inference.Protocol

@@ -300,3 +300,28 @@ test "model observation requires separate explicit authorization and a selected 
     apply.push("--allow-verifier-observation")
     assert (try parse(apply)).is_err()
 }
+
+test "retained work accepts an explicit live model on exactly one bound connection" {
+    let args = omit_session_flag(omit_session_flag(session_solve_args(), "--provider"), "--key-fd")
+    args.push("--bind")
+    args.push("primary=opencode-go:3")
+    args.push("--bind")
+    args.push("backup=opencode-go")
+    let chosen = set_session_flag(set_session_flag(args, "--connection", "primary"), "--catalog", "live")
+    let complete = set_session_flag(chosen, "--model", "deepseek-next")
+    for client in ["solve", "tui", "acp"] {
+        let launch = if client == "solve" { complete.clone() } else { omit_session_flag(omit_session_flag(complete, "--request-id"), "--prompt") }
+        launch[0] = client.clone()
+        if client == "acp" { launch.push("--agent") }
+        let selected = parse(launch)?
+        assert selected.live_catalog && selected.model == "deepseek-next" && selected.key_fd == 3
+        assert selected.provider == "opencode-go" && selected.connection == "primary"
+        assert !selected.ephemeral && selected.scope == SESSION_SCOPE
+        assert (try parse(omit_session_flag(launch, "--model"))).is_err()
+        assert (try parse(set_session_flag(launch, "--connection", "backup"))).is_err()
+        if client == "acp" {
+            launch.push("--allow-model-switch")
+            assert (try parse(launch)).is_err()
+        }
+    }
+}

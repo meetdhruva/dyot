@@ -3,6 +3,8 @@ namespace dyot
 @derive(std.Json)
 priv struct RequestBody {
     @std.Json(omit_empty)
+    catalog: Option<str> = .None
+    @std.Json(omit_empty)
     supersedes_revision: Option<u64> = .None
     allow_verifier_observation: bool
     verifier: runtime.VerifierBinding
@@ -28,6 +30,7 @@ priv struct RequestBody {
 
 priv fn request_digest(options: dyotcli.Options) -> str {
     identity.sha256(std.json.encode(RequestBody {
+        catalog: if options.live_catalog { .Some("live") } else { .None }
         supersedes_revision: if options.supersedes_revision == 0 { .None } else { .Some(options.supersedes_revision) }
         allow_verifier_observation: options.allow_verifier_observation
         verifier: options.verifier.clone()
@@ -204,7 +207,7 @@ priv fn run_persistent(move options: dyotcli.Options) -> u8
             return session_result(store, result, options.json, start_ns)?
         }
     }
-    let plan = hosted.prepare(preferences(options), false)?
+    let plan = hosted.prepare(preferences(options), options.live_catalog)?
     let session = start_session(plan, options)?
     validate_private_task(session, request.task)?
     if !report.is_empty() { validate_private_task(session, report)? }

@@ -67,3 +67,27 @@ test "the picker and exact launch resolve the same account model and effort" {
     assert available == 2 * hosted.offerings("opencode-go")?.len()
     assert unavailable == hosted.offerings("anthropic")?.len()
 }
+
+test "a retained request distinguishes live discovery from the same bundled arguments" {
+    let options = dyotcli.parse(["doctor"])?
+    options.model = "deepseek-next"
+    let bundled = request_digest(options)
+    options.live_catalog = true
+    assert request_digest(options) != bundled
+    options.live_catalog = false
+    assert request_digest(options) == bundled
+}
+
+test "terminal route changes cannot replace an offering fixed by live discovery" {
+    let preferences = hosted.Preferences { provider: "opencode-go", connection: "work", model: "deepseek-next", thinking: "high" }
+    assert (try hosted.resolve(preferences)).is_err()
+    let .Discover(query) = hosted.prepare(preferences, true)? else { assert false; return }
+    let body = r#"{"object":"list","data":[{"id":"deepseek-next","object":"model","type":"chat","family":"deepseek-synthetic","canonical_id":"deepseek/deepseek-next","modalities":{"input":["text"],"output":["text"]},"capabilities":{"structured_output":true,"reasoning":{"supported":true,"toggle":true,"effort":["low","high"]}},"limit":{"output":20000},"api":{"chat-completions":{}}}]}"#
+    let selected = query.select(body)?
+    let route = backend_selection(selected, "deepseek-next|high")?
+    assert !route.is_bundled() && route.connection().name == "work"
+    assert route.model_id() == selected.model_id() && route.thinking_mode() == selected.thinking_mode()
+    assert (try backend_selection(selected, "deepseek-next|low")).is_err()
+    assert (try backend_selection(selected, "deepseek-other|high")).is_err()
+    assert (try editor_models(selected)).is_err()
+}

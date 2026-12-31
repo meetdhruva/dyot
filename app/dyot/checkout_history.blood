@@ -53,7 +53,7 @@ priv fn resolve_session_history(move options: dyotcli.Options, home: str) -> dyo
     require_separate_history(options.scratch, directory)?
     if !implicit { return move options }
     if options.mode is .Tui | .Acp {
-        let _ = hosted.prepare(preferences(options), false)?
+        let _ = hosted.prepare(preferences(options), options.live_catalog)?
         if options.mode == .Tui && (!std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32)) {
             fail runtime.Rejected { message: "tui requires a terminal. Use sessions, show or run --json on a pipe." }
         }
