@@ -54,27 +54,34 @@ pub fn binding_index(bindings: [Binding], name: str) -> u64 fails { InvalidBindi
 
 pub const MAX_CONNECTIONS_BYTES: u64 = 16384
 
-priv fn connections_fields(cursor: std.json.Cursor, expected: Vec<str>) fails { InvalidBinding, std.json.Bad } {
+priv fn connections_fields(cursor: std.json.Cursor, required: Vec<str>, optional: Vec<str> = []) fails { InvalidBinding, std.json.Bad } {
     if cursor.kind()? != .Object { fail InvalidBinding { message: "The connections file must contain the exact versioned schema." } }
     let fields = cursor
     let keys: Vec<str> = []
     loop {
         let .Some(field) = fields.next_field()? else { break }
         let key = field.key_str()?
-        if !expected.contains(key) || keys.contains(key) { fail InvalidBinding { message: "The connections file contains unknown or repeated fields." } }
+        if (!required.contains(key) && !optional.contains(key)) || keys.contains(key) { fail InvalidBinding { message: "The connections file contains unknown or repeated fields." } }
         keys.push(key)
     }
-    if keys.len() != expected.len() { fail InvalidBinding { message: "The connections file is missing required fields." } }
+    for key in required {
+        if !keys.contains(key) { fail InvalidBinding { message: "The connections file is missing required fields." } }
+    }
 }
 
-pub fn parse_connections(text: str) -> Vec<Binding> fails { InvalidBinding } {
+pub struct ConnectionFile {
+    bindings: Vec<Binding>
+    profiles: Vec<LaunchProfile>
+}
+
+pub fn parse_connections(text: str) -> ConnectionFile fails { InvalidBinding } {
     if text.is_empty() || text.len() > MAX_CONNECTIONS_BYTES { fail InvalidBinding { message: "The connections file must contain 1 through ${MAX_CONNECTIONS_BYTES} bytes." } }
     try {
         let validation = std.json.Cursor.new(std.bytes.of_str(text))
         validation.skip_value()?
         if !validation.at_end() { fail InvalidBinding { message: "The connections file must contain one JSON object." } }
         let root = std.json.Cursor.new(std.bytes.of_str(text))
-        connections_fields(root, ["version", "connections"])?
+        connections_fields(root, ["version", "connections"], ["profiles"])?
         if root.field("version")?.as_u64()? != 1 { fail InvalidBinding { message: "The connections file version is unsupported." } }
         let entries = root.field("connections")?
         if entries.kind()? != .Array { fail InvalidBinding { message: "The connections file requires a connections array." } }
@@ -89,6 +96,8 @@ pub fn parse_connections(text: str) -> Vec<Binding> fails { InvalidBinding } {
             values.push("${name}=${provider}")
         }
         if values.is_empty() { fail InvalidBinding { message: "The connections file must declare at least one connection." } }
-        parse_bindings(values)?
+        let bindings = parse_bindings(values)?
+        let profiles = read_profiles(root, bindings)?
+        ConnectionFile { bindings: move bindings, profiles: move profiles }
     } catch { std.json.Bad { .. } => fail InvalidBinding { message: "The connections file is malformed JSON or has invalid field types." }, _ => ? }
 }

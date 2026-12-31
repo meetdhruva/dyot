@@ -10,13 +10,44 @@ priv fn preferences(options: dyotcli.Options) -> hosted.Preferences {
     }
 }
 
+priv fn preference_source(saved: bool, value: str, inherited: str) -> str {
+    if saved { return "profile" }
+    if value.is_empty() { return inherited.clone() }
+    "command line"
+}
+
+priv fn describe_profile(options: dyotcli.Options, preview: hosted.SelectionPreview) -> str {
+    let selection = preview.selection
+    let saved = options.profile_listing
+    let model = preference_source(saved.saved_model, options.model, "offering default")
+    let thinking = preference_source(saved.saved_thinking, options.thinking, "offering default")
+    let limit = preference_source(saved.saved_output_limit, options.max_output_tokens, "Dyot default")
+    let effort = if selection.thinking_mode() == .Default { "provider default" } else {
+        "${inference.effort_name(selection.thinking_mode())} ($thinking)"
+    }
+    let text = "Profile ${options.profile}   ${selection.catalog_source()} catalog\n"
+    text.push("  Connection  ${selection.connection().name} (${selection.provider_id()})\n")
+    text.push("  Model       ${selection.model_id()} ($model)\n")
+    text.push("  Protocol    ${selection.protocol_id()}\n")
+    text.push("  Thinking    $effort\n")
+    text.push("  Output      ${selection.output_limit()} tokens including thinking ($limit)\n")
+    text.push("  Controls    ${preview.controls()}\n")
+    text.push("Account access and inference have not been tested.\n")
+    move text
+}
+
 priv fn bundled_catalog(options: dyotcli.Options) -> str fails { hosted.InvalidSelection } {
+    if !options.profile.is_empty() { return describe_profile(options, hosted.preview(preferences(options))?) }
     let listing = if options.bindings.is_empty() { hosted.describe(options.provider)? } else { "" }
     for binding in options.bindings {
         if !options.connection.is_empty() && options.connection != binding.name { continue }
         if !listing.is_empty() { listing.push("\n") }
         listing.push("Connection ${binding.name}   --connection ${binding.name}\n")
         listing.push(hosted.describe(binding.provider)?)
+    }
+    if !options.profile_listing.names.is_empty() {
+        listing.push("\nSaved profiles\n")
+        for entry in options.profile_listing.names { listing.push("  --profile ${entry.name}   connection ${entry.connection}\n") }
     }
     listing.push(hosted.catalog_notice())
     move listing
@@ -27,6 +58,12 @@ priv fn list_models(options: dyotcli.Options) -> str
     fails { hosted.InvalidSelection, hosted.CatalogError, inferencehttp.CredentialError, runtime.Rejected }
 {
     if !options.live_catalog { return bundled_catalog(options)? }
+    let preview: Option<hosted.LiveQuery> = if options.profile.is_empty() { .None } else {
+        let .Discover(query) = hosted.prepare(preferences(options), true)? else {
+            fail hosted.InvalidSelection { message: "A live profile requires an exact model ID." }
+        }
+        .Some(query.clone())
+    }
     let route = hosted.catalog_route(options.provider, options.key_fd >= inference.MIN_KEY_FD)?
     let body = if route.catalog_requires_key() {
         let connection = hosted.Connection { route, name: options.connection.clone() }
@@ -35,6 +72,7 @@ priv fn list_models(options: dyotcli.Options) -> str
     } else {
         inferencehttp.public_catalog(route) catch { reason => fail runtime.Rejected { message: catalog_error(reason) } }
     }
+    if preview is .Some(query) { return describe_profile(options, query.preview(body)?) }
     let listing = hosted.describe_live(route, body)?
     if options.connection.is_empty() { return listing }
     "Connection ${options.connection}   ${route.provider_id()}\n$listing"

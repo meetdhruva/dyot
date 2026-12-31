@@ -46,7 +46,14 @@ priv fn assert_finish_feedback(actions: Vec<AgentAction>, expected_checks: u64, 
     assert confirmed.summary.starts_with("Confirmed repair remains unresolved.")
     assert confirmed.summary.contains(blocker)
     assert !confirmed.summary.contains("No repair needed")
-    assert ordinary.summary == "No repair needed"
+    if ordinary.changes.is_empty() {
+        assert ordinary.status == "explanation" && ordinary.summary == "No repair needed"
+    } else {
+        assert ordinary.status == "blocked" && ordinary.evidence.is_empty()
+        assert ordinary.summary.starts_with("Repair remains unresolved.")
+        assert ordinary.summary.contains(blocker)
+        assert !ordinary.summary.contains("No repair needed")
+    }
     assert confirmed.model_calls == actions.len() && ordinary.model_calls == actions.len()
     assert confirmed.model == ordinary.model
     assert confirmed.prompt_tokens == ordinary.prompt_tokens && confirmed.output_tokens == ordinary.output_tokens
@@ -66,6 +73,15 @@ test "confirmed repair finish retains the current failed check" {
     let finish = agent_action("finish")
     finish.summary = "No repair needed"
     assert_finish_feedback([agent_read("rules_tests.blood"), agent_check(), finish], 1, "Boundary still fails")?
+}
+
+test "blocked candidate finish retains the current failed check" {
+    let finish = agent_action("finish")
+    finish.summary = "No repair needed"
+    assert_finish_feedback([
+        agent_read("rules.blood"), agent_read("rules_tests.blood"),
+        agent_edit("rules.blood", "v <= 1", "v == 1"), agent_check(), finish
+    ], 1, "Boundary still fails")?
 }
 
 test "confirmed repair finish names a rejected patch and invalidated passing proof" {
@@ -116,8 +132,23 @@ test "current confirmed repair retains the model summary and call counts" {
 
 test "oversized host feedback stays inside the finish summary limit" {
     let context = AgentContext { last_error: "x".repeat(MAX_SUMMARY_BYTES), last_error_current: true }
-    let summary = confirmed_repair_blocker(context, [])
-    assert summary.len() <= MAX_SUMMARY_BYTES
-    assert summary.contains("Confirmed repair remains unresolved")
-    assert summary.contains("Host feedback exceeds")
+    for confirmed in [false, true] {
+        let summary = repair_blocker(context, [], confirmed)
+        assert summary.len() <= MAX_SUMMARY_BYTES
+        assert summary.contains(if confirmed { "Confirmed repair remains unresolved" } else { "Repair remains unresolved" })
+        assert summary.contains("Host feedback exceeds")
+    }
+}
+
+test "ordinary no change and read only explanations preserve the model answer" {
+    let finish = agent_action("finish")
+    finish.summary = "No repair needed"
+    for instruction in ["Explain the boundary", "Read-only investigation. Explain the boundary"] {
+        provide { AgentFixtureSource, FinishFeedbackModel([agent_read("rules.blood"), finish.clone()], .None), AgentProgress, FinishFeedbackChecks(0) } {
+            let result = investigate(instruction, agent_project())?
+            assert result.status == "explanation" && result.summary == "No repair needed"
+            assert result.changes.is_empty() && result.evidence.is_empty()
+            assert result.model_calls == 2 && result.prompt_tokens == 62 && result.output_tokens == 34
+        }
+    }
 }

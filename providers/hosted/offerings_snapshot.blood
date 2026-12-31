@@ -8,6 +8,7 @@ priv struct Model {
     preferred: bool = false
     protocol: inference.Protocol = .ChatCompletions
     default_thinking: inference.Thinking
+    catalog_effort: Option<inference.Thinking> = .None
     modes: Vec<inference.Thinking>
     max_output_tokens: u64 = inference.MAX_OUTPUT_TOKENS
 }

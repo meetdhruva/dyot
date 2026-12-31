@@ -93,8 +93,9 @@ priv fn agent_observe(query: ReadOperation, project: identity.ProjectInputs, mut
     observation
 }
 
-priv fn confirmed_repair_blocker(context: AgentContext, changes: Vec<domain.Change>) -> str {
-    let summary = "Confirmed repair remains unresolved."
+priv fn repair_blocker(context: AgentContext, changes: Vec<domain.Change>, confirmed: bool) -> str {
+    let prefix = if confirmed { "Confirmed repair remains unresolved." } else { "Repair remains unresolved." }
+    let summary = prefix.clone()
     if context.last_error_current { summary.push(" ${context.last_error}") }
     if context.latest_check is .Some(check) && !check.current && check.verdict == "ready_for_review" {
         summary.push(" Previous passing host check is no longer current for ${std.json.encode(check.tests)}. Fresh host proof is required before review.")
@@ -102,7 +103,7 @@ priv fn confirmed_repair_blocker(context: AgentContext, changes: Vec<domain.Chan
         summary.push(if changes.is_empty() { " No repair is staged." } else { " No current host check proves the staged repair." })
     }
     if summary.len() > MAX_SUMMARY_BYTES {
-        return "Confirmed repair remains unresolved. Host feedback exceeds the summary limit. A fresh passing check is required before review."
+        return "$prefix Host feedback exceeds the summary limit. A fresh passing check is required before review."
     }
     move summary
 }
@@ -182,11 +183,10 @@ priv fn investigate_context(instruction: str, project: identity.ProjectInputs, r
         let total = result.prompt_tokens.checked_add(result.output_tokens) catch { std.Overflow { .. } => fail Rejected { message: "total token counts overflow" } }
         if total > MAX_AGENT_TOKENS { result.status = "blocked"; result.evidence = ""; result.summary = "Reported token limit exceeded. No action dispatched"; break }
         let prepared = prepare_agent_action(completion.content) catch {
-            Rejected { message } => {
+            InvalidAgentAction { message, fingerprint } => {
                 result.status = "blocked"
                 result.evidence = ""
                 invalidate_context_check(mut context)
-                let fingerprint = identity.sha256(completion.content)
                 if !seen.insert("invalid:$fingerprint") {
                     result.summary = "Repeated invalid action without progress. $message"
                     break
@@ -241,8 +241,8 @@ priv fn investigate_context(instruction: str, project: identity.ProjectInputs, r
         AgentEvents.before(agent_operation_name(operation))?
         if operation is .Finish {
             if result.status != "ready_for_review" { result.status = if result.changes.is_empty() { "explanation" } else { "blocked" } }
-            result.summary = if report.is_some() && result.status != "ready_for_review" {
-                confirmed_repair_blocker(context, result.changes)
+            result.summary = if result.status != "ready_for_review" && (report.is_some() || !result.changes.is_empty()) {
+                repair_blocker(context, result.changes, report.is_some())
             } else { action.summary.clone() }
             result.context = context.accounting
             return move result

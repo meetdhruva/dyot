@@ -133,13 +133,28 @@ priv fn bind(provider: Provider, model: Model, preferences: Preferences) -> Sele
     Selection { connection, protocol: model.protocol, model: model.id.clone(), thinking, max_output_tokens: limit }
 }
 
+pub struct SelectionPreview {
+    selection: Selection
+    priv model: Model
+}
+
+pub fn SelectionPreview.controls(preview: SelectionPreview) -> str {
+    let model = preview.model
+    "--thinking ${choices(model)} (${default_thinking_label(model)})   --max-output-tokens ${model.protocol.minimum_output_tokens()}..${model.max_output_tokens}"
+}
+
 pub fn resolve(preferences: Preferences) -> Selection fails { InvalidSelection } {
+    let result = preview(preferences)?
+    move result.selection
+}
+
+pub fn preview(preferences: Preferences) -> SelectionPreview fails { InvalidSelection } {
     let provider = provider_for(preferences.provider)?
     for model in provider.models {
         if preferences.model.is_empty() {
             if !model.preferred { continue }
         } else if model.id != preferences.model { continue }
-        return bind(provider, model, preferences)?
+        return SelectionPreview { selection: bind(provider, model, preferences)?, model: model.clone() }
     }
     fail InvalidSelection { message: "Unknown --model for ${provider.route.provider_id()}. Use dyot models --provider ${provider.route.provider_id()} to list supported models." }
 }
@@ -166,8 +181,14 @@ pub fn catalog_notice() -> str {
 
 priv fn default_thinking_label(model: Model) -> str {
     if model.default_thinking == .Default { return "provider default" }
-    if !model.modes.contains(model.default_thinking) { return "choose a mode" }
-    "default ${inference.effort_name(model.default_thinking)}"
+    let label = if model.modes.contains(model.default_thinking) {
+        "default ${inference.effort_name(model.default_thinking)}"
+    } else { "choose a mode" }
+    if model.catalog_effort is .Some(effort) {
+        if effort == model.default_thinking { return "catalog default ${inference.effort_name(effort)}" }
+        label.push(", catalog default ${inference.effort_name(effort)}")
+    }
+    move label
 }
 
 pub struct Offering {

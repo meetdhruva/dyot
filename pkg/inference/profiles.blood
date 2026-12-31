@@ -1,0 +1,57 @@
+namespace inference
+
+pub const MAX_PROFILES: u64 = 32
+
+pub struct LaunchProfile {
+    name: str
+    connection: str
+    model: str = ""
+    thinking: Option<Thinking> = .None
+    max_output_tokens: Option<u64> = .None
+}
+
+priv fn profile_thinking(value: str) -> Thinking fails { InvalidBinding } {
+    for protocol in [Protocol.ChatCompletions, Protocol.Messages, Protocol.Responses] {
+        if protocol.effort(value) is .Some(mode) { return mode }
+    }
+    fail InvalidBinding { message: "Invalid profile thinking mode. Omit thinking to inherit the model default." }
+}
+
+priv fn read_profile(entry: std.json.Cursor, bindings: [Binding]) -> LaunchProfile fails { InvalidBinding, std.json.Bad } {
+    connections_fields(entry, ["name", "connection"], ["model", "thinking", "max_output_tokens"])?
+    let name = entry.field("name")?.as_str()?
+    if !is_connection_name(name) { fail InvalidBinding { message: "A profile must use a valid name." } }
+    let connection = entry.field("connection")?.as_str()?
+    let _ = binding_index(bindings, connection)?
+    let profile = LaunchProfile { name, connection }
+    if entry.get_field("model")? is .Some(value) {
+        profile.model = value.as_str()?
+        if !valid_model_id(profile.model) { fail InvalidBinding { message: "Invalid hosted model ID in profile." } }
+    }
+    if entry.get_field("thinking")? is .Some(value) {
+        profile.thinking = .Some(profile_thinking(value.as_str()?)?)
+    }
+    if entry.get_field("max_output_tokens")? is .Some(value) {
+        let limit = value.as_u64()?
+        if limit == 0 || limit > MAX_OUTPUT_TOKENS {
+            fail InvalidBinding { message: "Profile max_output_tokens must be an integer from 1 through $MAX_OUTPUT_TOKENS." }
+        }
+        profile.max_output_tokens = .Some(limit)
+    }
+    move profile
+}
+
+priv fn read_profiles(root: std.json.Cursor, bindings: [Binding]) -> Vec<LaunchProfile> fails { InvalidBinding, std.json.Bad } {
+    let .Some(entries) = root.get_field("profiles")? else { return [] }
+    if entries.kind()? != .Array { fail InvalidBinding { message: "Profiles must be an array." } }
+    let profiles: Vec<LaunchProfile> = []
+    let names = Set.new<str>()
+    loop {
+        let .Some(entry) = entries.next_elem()? else { break }
+        if profiles.len() >= MAX_PROFILES { fail InvalidBinding { message: "The connections file has too many profiles." } }
+        let profile = read_profile(entry, bindings)?
+        if !names.insert(profile.name.clone()) { fail InvalidBinding { message: "Each profile name must be unique." } }
+        profiles.push(move profile)
+    }
+    move profiles
+}

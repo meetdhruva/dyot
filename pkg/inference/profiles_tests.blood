@@ -1,0 +1,58 @@
+namespace inference
+
+priv fn connection_file_with(profiles: str) -> str {
+    "{\"version\":1,\"connections\":[{\"name\":\"work\",\"provider\":\"anthropic\"}],\"profiles\":$profiles}"
+}
+
+test "saved choices use typed optional controls and reference a declared account" {
+    let file = parse_connections(connection_file_with(r#"[{"name":"careful","connection":"work","model":"claude-example","thinking":"high","max_output_tokens":1000},{"connection":"work","name":"quick"}]"#))?
+    assert file.bindings.len() == 1 && file.bindings[0].key_fd == -1
+    assert file.profiles.len() == 2 && file.profiles[0].name == "careful"
+    assert file.profiles[0].connection == "work" && file.profiles[0].model == "claude-example"
+    assert file.profiles[0].thinking == .Some(Thinking.High)
+    assert file.profiles[0].max_output_tokens == .Some(1000)
+    assert file.profiles[1].model.is_empty() && file.profiles[1].thinking.is_none()
+    assert file.profiles[1].max_output_tokens.is_none()
+    assert parse_connections(connection_file_with("[]"))?.profiles.is_empty()
+    assert parse_connections(connections_fixture())?.profiles.is_empty()
+}
+
+test "profile schema rejects secrets authority extra keys and ambiguous settings" {
+    let base = r#"{"name":"daily","connection":"work"}"#
+    for value in [
+        "null", "{}", "1", "[null]", "[{}]", "[$base,$base]",
+        r#"[{"name":"bad name","connection":"work"}]"#,
+        r#"[{"connection":"work"}]"#, r#"[{"name":"daily"}]"#,
+        r#"[{"name":"daily","connection":"other"}]"#,
+        r#"[{"name":"daily","connection":"work","n\u0061me":"two"}]"#,
+        r#"[{"name":"daily","connection":"work"},{"name":"d\u0061ily","connection":"work"}]"#
+    ] {
+        assert (try parse_connections(connection_file_with(value))).is_err()
+    }
+    for field in [
+        r#""model":"https://example.invalid""#, r#""model":"""#, r#""model":null"#, r#""model":1"#,
+        r#""thinking":"default""#, r#""thinking":"""#, r#""thinking":null"#, r#""thinking":"heavy""#,
+        r#""max_output_tokens":null"#, r#""max_output_tokens":"1024""#, r#""max_output_tokens":1.5"#,
+        r#""max_output_tokens":-1"#, r#""max_output_tokens":0"#, "\"max_output_tokens\":${MAX_OUTPUT_TOKENS + 1}",
+        r#""provider":"openai""#, r#""key":"sensitive-example-value""#, r#""key_fd":3"#,
+        r#""scope":"other""#, r#""approval":true"#, r#""catalog":"live""#,
+        r#""thinking":"high","thinking":"low""#
+    ] {
+        let raw = connection_file_with("[{\"name\":\"daily\",\"connection\":\"work\",$field}]")
+        let .Err(error) = try parse_connections(raw) else { assert false; return }
+        assert !error.message.contains("sensitive-example-value")
+    }
+    let repeated = connection_file_with("[]").replace("\"profiles\":", "\"profiles\":[],\"profiles\":")
+    assert (try parse_connections(repeated)).is_err()
+}
+
+test "profile count is bounded independently of the connection count" {
+    let rows = "["
+    for index in 0..MAX_PROFILES {
+        if index > 0 { rows.push(",") }
+        rows.push("{\"name\":\"role-$index\",\"connection\":\"work\",\"max_output_tokens\":$MAX_OUTPUT_TOKENS}")
+    }
+    assert parse_connections(connection_file_with("${rows}]"))?.profiles.len() == MAX_PROFILES
+    rows.push(",{\"name\":\"extra\",\"connection\":\"work\"}]")
+    assert (try parse_connections(connection_file_with(rows))).is_err()
+}

@@ -35,7 +35,7 @@ pub fn catalog_route(provider: str, has_credential: bool) -> Route fails { Inval
 }
 
 priv fn live_protocol(provider: Provider, id: str) -> inference.Protocol fails { InvalidSelection } {
-    if valid_model_id(id) {
+    if inference.valid_model_id(id) {
         for model in provider.models {
             if model.id == id { return model.protocol }
         }
@@ -76,12 +76,17 @@ priv fn read_catalog(route: Route, body: str) -> Vec<Model> fails { CatalogError
 }
 
 pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { InvalidSelection, CatalogError } {
+    let result = query.preview(body)?
+    move result.selection
+}
+
+pub fn LiveQuery.preview(query: LiveQuery, body: str) -> SelectionPreview fails { InvalidSelection, CatalogError } {
     let route = query.connection.route
     for model in read_catalog(route, body)? {
         if model.id != query.model { continue }
         let thinking = query.thinking.unwrap_or(model.default_thinking)
         check_model(model, thinking, query.max_output_tokens)?
-        return Selection {
+        let selection = Selection {
             connection: query.connection.clone()
             live_catalog: true
             protocol: model.protocol
@@ -89,6 +94,7 @@ pub fn LiveQuery.select(query: LiveQuery, body: str) -> Selection fails { Invali
             thinking
             max_output_tokens: query.max_output_tokens
         }
+        return SelectionPreview { selection, model: model.clone() }
     }
     fail InvalidSelection { message: "The selected ID is absent or incompatible. Inspect the selected connection with dyot models --catalog live." }
 }

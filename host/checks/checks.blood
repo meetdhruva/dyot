@@ -73,7 +73,7 @@ priv fn assertion_diagnostic(text: str) -> str {
     ""
 }
 
-priv fn observe_report(text: str, status: u64, suite: str) -> TrialReport fails { CheckError } {
+priv fn observe_report(text: str, status: u64, suite: str, declared_paths: Vec<str> = []) -> TrialReport fails { CheckError } {
     if !valid_suite(suite) || text.len() > MAX_REPORT_BYTES { fail .InvalidReport }
     let strict = try parse_trial(text, status, suite)
     if strict is .Ok(results) {
@@ -102,6 +102,9 @@ priv fn observe_report(text: str, status: u64, suite: str) -> TrialReport fails 
     if !choices.is_array() || !refusals.is_array() || refusals.len() == 0 || refusals.len() > 512 || refused.as_u64() != .Some(refusals.len()) || picked.as_u64() != .Some(choices.len()) { fail original_error }
     if choices.len() != 0 && choices.len() != refusals.len() { fail original_error }
     let code = ""
+    let identities = source_identities(declared_paths)
+    let location = ""
+    let location_complete = true
     for index in 0..refusals.len() {
         let .Some(refusal) = refusals.at(index) else { fail original_error }
         let .Some(name) = refusal.get("name") else { fail original_error }
@@ -110,6 +113,10 @@ priv fn observe_report(text: str, status: u64, suite: str) -> TrialReport fails 
         let .Some(current) = diagnostic_code(reason) else { fail original_error }
         if code.is_empty() { code = current.clone() }
         if code != current { fail original_error }
+        let current_location = declared_location(reason, identities)
+        if current_location.is_empty() { location_complete = false }
+        if index == 0 { location = current_location.clone() }
+        if current_location != location { location_complete = false }
         if choices.len() == 0 {
             if refusals.len() != 1 || name.as_str() != .Some("request") { fail original_error }
         } else {
@@ -122,7 +129,7 @@ priv fn observe_report(text: str, status: u64, suite: str) -> TrialReport fails 
             if cached.as_bool() != .Some(false) || !observation.is_null() || refusal_text.as_str() != .Some(reason) { fail original_error }
         }
     }
-    TrialReport { results: [], diagnostic: "Compiler reported $code" }
+    TrialReport { results: [], diagnostic: "Compiler reported $code${if location_complete { location } else { "" }}" }
 }
 
 priv fn parse_trial(text: str, status: u64, suite: str) -> Vec<domain.TestResult> fails { CheckError } {

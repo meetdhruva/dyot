@@ -1,0 +1,53 @@
+namespace bloodchecks
+
+priv const MAX_LOCATION_REASON_BYTES: u64 = 16384
+
+priv fn location_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 6 || text.starts_with("0") { return .None }
+    for byte in std.bytes.of_str(text) { if byte < 48 || byte > 57 { return .None } }
+    let number = std.num.parse_u64(text) catch { std.Malformed | std.Overflow => return .None }
+    if number > domain.MAX_PROJECT_INPUT_BYTES { return .None }
+    .Some(number)
+}
+
+priv fn source_identities(paths: Vec<str>) -> Set<str> {
+    let identities: Set<str> = Set.new()
+    if paths.len() > domain.MAX_PROJECT_FILES { return move identities }
+    for path in paths {
+        if !domain.is_project_path(path) || !path.ends_with(".blood") || !identities.insert(path.clone()) {
+            return Set.new<str>()
+        }
+    }
+    move identities
+}
+
+priv fn declared_location(reason: str, identities: Set<str>) -> str {
+    if reason.len() > MAX_LOCATION_REASON_BYTES || identities.is_empty() { return "" }
+    for byte in std.bytes.of_str(reason) { if (byte < 32 && byte != 10) || byte == 127 { return "" } }
+    let lines = reason.split("\n")
+    let arrow = ""
+    for index in 0..lines.len() {
+        let line = lines[index]
+        if index > 0 && line.starts_with("[") { return "" }
+        if line.trim().starts_with("-->") && !line.starts_with(" --> ") && !line.starts_with("  --> ") { return "" }
+        if line.starts_with(" --> ") || line.starts_with("  --> ") {
+            if !arrow.is_empty() { return "" }
+            arrow = if line.starts_with("  --> ") { line[6..].clone() } else { line[5..].clone() }
+        }
+    }
+    let parts = arrow.split(":")
+    if parts.len() != 3 { return "" }
+    let .Some(line) = location_number(parts[1]) else { return "" }
+    let .Some(column) = location_number(parts[2]) else { return "" }
+    let header = lines[0].split(" at ")
+    if header.len() != 2 { return "" }
+    if header[1] != arrow {
+        let suffix = header[1].split(" (expr ")
+        if suffix.len() != 2 || suffix[0] != arrow || !suffix[1].ends_with(")") { return "" }
+        let expression = suffix[1][..suffix[1].len() - 1]
+        if expression.is_empty() || expression.len() > 6 { return "" }
+        for byte in std.bytes.of_str(expression) { if byte < 48 || byte > 57 { return "" } }
+    }
+    if !identities.contains(parts[0]) { return "" }
+    " at ${parts[0]}:${line}:${column}"
+}

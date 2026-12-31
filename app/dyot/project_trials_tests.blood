@@ -1,0 +1,14 @@
+namespace dyot
+
+test "compiler location identities preserve declared paths and exclude the lockfile" {
+    let project = identity.ProjectInputs {
+        layout: "package"
+        files: [
+            identity.FileDigest { path: "package.lock", sha256: identity.sha256("lock") },
+            identity.FileDigest { path: "package.blood", sha256: identity.sha256("manifest") },
+            identity.FileDigest { path: "src/rules.blood", sha256: identity.sha256("source") },
+            identity.FileDigest { path: "src/rules_tests.blood", sha256: identity.sha256("tests") }
+        ]
+    }
+    assert compiler_source_paths(project) == ["package.blood", "src/rules.blood", "src/rules_tests.blood"]
+}
