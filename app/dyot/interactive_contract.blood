@@ -34,7 +34,7 @@ pub struct InteractiveSnapshot {
     timeout_ns: u64 = 180000000000
 }
 
-pub struct InteractiveFailure { message: str }
+pub struct InteractiveFailure { message: str, rejected_before_admission: bool = false }
 
 pub enum InteractiveProgressEvent { Activity(str), Usage(str) }
 

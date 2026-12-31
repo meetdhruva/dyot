@@ -206,45 +206,54 @@ needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Random,
     }
 
     fn execute(request: InteractiveRequest, progress: InteractiveProgress) -> InteractiveSnapshot fails { InteractiveFailure } {
-        if !request.context.objective_id.is_empty() {
-            let state = sessionstore.show(store, request.context.objective_id) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-            backend_validate(state, request.context)?
-        }
-        let turn = options.clone()
-        turn.allow_verifier_observation = options.allow_verifier_observation && request.allow_verifier_observation && !request.correction && request.supersedes_revision == 0
-        if request.allow_verifier_observation && !turn.allow_verifier_observation { fail InteractiveFailure { message: "Observation submission was not enabled at launch." } }
-        turn.supersedes_revision = request.supersedes_revision
-        turn.objective = request.context.objective_id.clone()
-        turn.revision = request.context.revision
-        turn.scope = store.scope.scope.clone()
-        turn.request_id = sessionstore.random_id() catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-        let selected = backend_selection(initial, request.context.route_id)?
-        turn.model = selected.model_id()
-        turn.thinking = inference.effort_name(selected.thinking_mode())
-        let action = match request.action {
-            .Run(text) => { turn.mode = .Solve; turn.prompt = text.clone(); turn.read_only = options.read_only; runtime.RequestKind.Investigate }
-            .Apply(digest) => {
-                if request.supersedes_revision != 0 { fail InteractiveFailure { message: "An approval cannot supersede an owner instruction." } }
-                if digest.is_empty() || digest != request.context.binding_id { fail InteractiveFailure { message: "Explicit approval does not match this task's saved proposal." } }
-                turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
+        let admission_started = false
+        try {
+            if !request.context.objective_id.is_empty() {
+                let state = sessionstore.show(store, request.context.objective_id) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+                backend_validate(state, request.context)?
             }
-        }
-        let command = runtime.SessionRequest { supersedes_revision: turn.supersedes_revision, disclosure: identify_disclosure_route(selected), allow_verifier_observation: action == .Investigate && turn.allow_verifier_observation, verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, expected_sequence: request.context.sequence, input_sha256: identity.sha256("${request_digest(turn)}\n${std.json.encode(request.context)}"), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
-        last_request.with() { mut value => { value = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() } } }
-        let admission = if action == .Apply {
-            let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-            apply_session(store, state, project_paths(turn), command) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-        } else {
-            let .Some(account) = session else { fail InteractiveFailure { message: "No provider session was authorized at launch. History remains available. Restart with an approved credential descriptor to investigate." } }
-            let active = account.for_turn(selected) catch { inferencehttp.CredentialError { message } => fail InteractiveFailure { message } }
-            validate_private_task(active, command.task) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
-            provide { BackendProgress(progress), TerminalTransfers(progress) } {
-                provide { UseHostedSession(active, turn.allow_verifier_observation) } {
-                    investigate_session(store, project_paths(turn), command, selected.output_limit()) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            let turn = options.clone()
+            turn.allow_verifier_observation = options.allow_verifier_observation && request.allow_verifier_observation && !request.correction && request.supersedes_revision == 0
+            if request.allow_verifier_observation && !turn.allow_verifier_observation { fail InteractiveFailure { message: "Observation submission was not enabled at launch." } }
+            turn.supersedes_revision = request.supersedes_revision
+            turn.objective = request.context.objective_id.clone()
+            turn.revision = request.context.revision
+            turn.scope = store.scope.scope.clone()
+            turn.request_id = sessionstore.random_id() catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            let selected = backend_selection(initial, request.context.route_id)?
+            turn.model = selected.model_id()
+            turn.thinking = inference.effort_name(selected.thinking_mode())
+            let action = match request.action {
+                .Run(text) => { turn.mode = .Solve; turn.prompt = text.clone(); turn.read_only = options.read_only; runtime.RequestKind.Investigate }
+                .Apply(digest) => {
+                    if request.supersedes_revision != 0 { fail InteractiveFailure { message: "An approval cannot supersede an owner instruction." } }
+                    if digest.is_empty() || digest != request.context.binding_id { fail InteractiveFailure { message: "Explicit approval does not match this task's saved proposal." } }
+                    turn.mode = .Apply; turn.approval = digest.clone(); runtime.RequestKind.Apply
                 }
             }
+            let command = runtime.SessionRequest { supersedes_revision: turn.supersedes_revision, disclosure: identify_disclosure_route(selected), allow_verifier_observation: action == .Investigate && turn.allow_verifier_observation, verifier: turn.verifier.clone(), kind: action, scope: turn.scope.clone(), request_id: turn.request_id.clone(), objective_id: turn.objective.clone(), expected_revision: turn.revision, expected_sequence: request.context.sequence, input_sha256: identity.sha256("${request_digest(turn)}\n${std.json.encode(request.context)}"), task: turn.prompt.clone(), read_only: turn.read_only, approval: turn.approval.clone(), route: selection_label(selected) }
+            let dispatch = InteractiveDispatch { dispatch_id: request.dispatch_id, request_id: command.request_id.clone(), input_sha256: command.input_sha256.clone() }
+            let admission = if action == .Apply {
+                let state = sessionstore.show(store, turn.objective) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+                last_request.with() { mut value => { value = dispatch.clone() } }
+                admission_started = true
+                apply_session(store, state, project_paths(turn), command) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+            } else {
+                let .Some(account) = session else { fail InteractiveFailure { message: "No provider session was authorized at launch. History remains available. Restart with an approved credential descriptor to investigate." } }
+                let active = account.for_turn(selected) catch { inferencehttp.CredentialError { message } => fail InteractiveFailure { message } }
+                validate_private_task(active, command.task) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+                last_request.with() { mut value => { value = dispatch.clone() } }
+                admission_started = true
+                provide { BackendProgress(progress), TerminalTransfers(progress) } {
+                    provide { UseHostedSession(active, turn.allow_verifier_observation) } {
+                        investigate_session(store, project_paths(turn), command, selected.output_limit()) catch { runtime.Rejected { message } => fail InteractiveFailure { message } }
+                    }
+                }
+            }
+            backend_snapshot(store, admission.state, request.context.route_id, true)?
+        } catch {
+            InteractiveFailure { message, .. } => fail InteractiveFailure { message, rejected_before_admission: !admission_started }
         }
-        backend_snapshot(store, admission.state, request.context.route_id, true)?
     }
 }
 
